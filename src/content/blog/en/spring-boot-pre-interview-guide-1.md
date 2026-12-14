@@ -401,13 +401,18 @@ class ProductController(
 
     @DeleteMapping
     fun deleteProducts(
-        @Valid @Size(min = 1) @RequestParam productIds: Set<Long>,
+        @Size(min = 1) @RequestParam productIds: Set<Long>,
     ): CommonResponse<Unit> {
         productService.deleteProducts(productIds)
         return CommonResponse.success()
     }
 }
 ```
+
+> <strong>Note — Serializing `Page<T>` directly and `@RequestParam` validation</strong>:
+> Spring Boot 3.3+/4 warns when `PageImpl` is serialized directly to JSON because its structure is not guaranteed stable.
+> Enable `@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)` (`PagedModel`) or wrap it in a dedicated `PageResponse<T>` DTO.
+> Constraint checks like `@Size` on `@RequestParam` are handled by Spring 6.1+/7 method validation (not `@Valid`) and throw `HandlerMethodValidationException` (see §6).
 
 ---
 
@@ -947,6 +952,10 @@ class ProductRepositoryImpl(
 }
 ```
 
+> <strong>Caution — `pageable.sort` is silently ignored</strong>:
+> Hardcoding `.orderBy(product.id.desc())` above ignores any `?sort=` parameter sent by the client.
+> When supporting dynamic sorting, map only allowlisted property names to Querydsl `OrderSpecifier`s via a `when` block — never pass user strings directly.
+
 > <strong>Note</strong>: Pagination depth (Page vs Slice, cursor-based pagination) is covered in [Part 4 — Performance](/en/blog/spring-boot-pre-interview-guide-4); Querydsl dependencies and setup live in [Part 2 — Database &amp; Testing](/en/blog/spring-boot-pre-interview-guide-2).
 
 ---
@@ -1048,26 +1057,40 @@ abstract class BaseEntityWithAuditor : BaseEntity() {
 }
 ```
 
+> <strong>Caution — Missing `@EnableJpaAuditing` trap and timezones</strong>:
+> `AuditingEntityListener` does nothing unless `@EnableJpaAuditing` is registered (place it on a separate `JpaAuditingConfig` class so `@WebMvcTest` slices don't fail).
+> Initializing fields with `= LocalDateTime.now()` hides a missing `@EnableJpaAuditing` on `createdAt` while silently leaving `updatedAt` stale on updates.
+> For multi-timezone systems, consider storing UTC `Instant` instead of `LocalDateTime`.
+
 ### 5.3 Entity Implementation
+
+Declaring `var` directly in a Kotlin primary constructor exposes a `public setter`, letting callers mutate `product.name = ...` freely. <strong>Accept constructor parameters and assign them to `protected set` properties</strong> so state only changes through domain methods.
 
 ```kotlin
 @Entity
 @Table(name = "products")
 class Product(
-    @Column(nullable = false)
-    var name: String,
-
-    @Enumerated(EnumType.STRING)
-    @Column(nullable = false)
-    var category: ProductCategoryType,
-
-    @Column(nullable = false)
-    var enabled: Boolean = true,
+    name: String,
+    category: ProductCategoryType,
+    enabled: Boolean = true,
 ) : BaseEntity() {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     var id: Long? = null
+        protected set
+
+    @Column(nullable = false)
+    var name: String = name
+        protected set
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    var category: ProductCategoryType = category
+        protected set
+
+    @Column(nullable = false)
+    var enabled: Boolean = enabled
         protected set
 
     fun update(name: String, category: ProductCategoryType) {
@@ -1084,6 +1107,28 @@ class Product(
     }
 }
 ```
+
+<details>
+<summary><strong>How to handle `equals` / `hashCode` on JPA entities</strong></summary>
+
+§5.1 ruled out `data class` for entities. What should you do when placing regular entity classes into a `Set<Product>` or comparing them across Hibernate proxies?
+
+- <strong>Keep default reference equality</strong> — inside a single persistence context, the same database ID always resolves to the same instance, so default `Any.equals` is usually enough.
+- <strong>If you compare across persistence contexts</strong> — unwrap proxy types with `Hibernate.getClass(this) == Hibernate.getClass(other)` and compare `id != null && id == other.id`.
+- <strong>Keep `hashCode()` stable</strong> — return `Hibernate.getClass(this).hashCode()` so the hash never changes between transient (`id == null`) and persisted (`id == 1L`) states inside a `HashSet`.
+
+```kotlin
+override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other == null || Hibernate.getClass(this) != Hibernate.getClass(other)) return false
+    other as Product
+    return id != null && id == other.id
+}
+
+override fun hashCode(): Int = Hibernate.getClass(this).hashCode()
+```
+
+</details>
 
 ### 5.4 Associations
 
@@ -1200,14 +1245,15 @@ Spring matches the <strong>most specific handler</strong> first based on the exc
 | Priority | Handler | Target |
 |:---:|--------|----------|
 | 1 | `CommonException::class` | Exceptions intentionally thrown from business logic |
-| 2 | `MethodArgumentNotValidException::class` | Exceptions thrown when `@Valid` validation fails |
-| 3 | `Exception::class` | All unhandled exceptions (Fallback) |
+| 2 | `MethodArgumentNotValidException` · `HandlerMethodValidationException` | `@Valid` DTO failures and `@RequestParam` / `@PathVariable` constraint violations (400) |
+| 3 | `HttpMessageNotReadableException` · `MethodArgumentTypeMismatchException` | Malformed JSON, unknown enum values, or path/query type mismatches (400) |
+| 4 | `Exception::class` | All unhandled exceptions (500 Fallback) |
 
 ### 6.2 Role of Each Handler
 
-- <strong>CommonException handler</strong> — handles exceptions explicitly thrown from service logic (`NotFoundException`, `BadRequestException`, etc.). Responds with the HTTP status code and error code defined in the exception.
-- <strong>MethodArgumentNotValidException handler</strong> — fires when `@Valid` validation fails in the Controller. Extracts which field failed and why, then sends that message to the client.
-- <strong>Exception handler (Fallback)</strong> — the last line of defense for everything the prior two handlers don't catch. Internal information (NPE messages, DB connection errors, etc.) must never leak to the client; only the server log gets the full stack trace.
+- <strong>CommonException handler</strong> — handles exceptions explicitly thrown from service logic (`NotFoundException`, `BadRequestException`, etc.) and returns their defined status and error codes.
+- <strong>Validation &amp; request-parsing handlers</strong> — map `@Valid` failures, `@RequestParam` constraint violations, malformed JSON, and invalid enum/type inputs cleanly to <strong>400 Bad Request</strong> instead of falling through to a 500.
+- <strong>Exception handler (Fallback)</strong> — the last line of defense for everything else. Hide internal details (NPEs, DB errors) from clients and log the full stack trace on the server.
 
 > <strong>Note</strong>: Without a fallback handler, Spring's default error page (Whitelabel Error Page) or a stack trace will be exposed. Surfacing that during evaluation is itself a deduction for insufficient exception handling.
 
@@ -1242,11 +1288,21 @@ class GlobalExceptionHandler {
     fun handleValidationException(
         e: MethodArgumentNotValidException,
     ): ResponseEntity<CommonResponse<Unit>> {
-        val fieldError = e.bindingResult.fieldErrors.firstOrNull()
-        val message = fieldError?.let { "${it.field}: ${it.defaultMessage}" }
-            ?: "Validation failed"
+        val message = e.bindingResult.fieldErrors
+            .joinToString(", ") { "${it.field}: ${it.defaultMessage}" }
+            .ifBlank { "Validation failed" }
 
         val response = CommonResponse.error<Unit>(ErrorCode.ERR001.code, message)
+        return ResponseEntity(response, HttpStatus.BAD_REQUEST)
+    }
+
+    @ExceptionHandler(
+        HandlerMethodValidationException::class,
+        HttpMessageNotReadableException::class,
+        MethodArgumentTypeMismatchException::class,
+    )
+    fun handleBadRequestException(e: Exception): ResponseEntity<CommonResponse<Unit>> {
+        val response = CommonResponse.error<Unit>(ErrorCode.ERR001.code, ErrorCode.ERR001.message)
         return ResponseEntity(response, HttpStatus.BAD_REQUEST)
     }
 

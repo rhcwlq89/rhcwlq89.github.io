@@ -27,7 +27,7 @@ One disclaimer up front. Compose's primary uses are <strong>local development, C
 - <strong>`services` / `networks` / `volumes`</strong> are the three top-level keys. Services in one file automatically join the same network, and <strong>service name = DNS</strong> — they find each other by name.
 - <strong>`depends_on` alone only guarantees start order.</strong> It does not mean "the DB is ready to accept queries." Pair it with `condition: service_healthy` and a real `healthcheck` to express true readiness.
 - <strong>Don't cram dev and prod into one file.</strong> Use a base file plus override files (`-f` merging) or `profiles`. Hot-reload bind mounts go in dev only; resource limits and pinned tags go in prod only.
-- <strong>Four real-world traps</strong>: committing `.env`, macOS bind mount I/O cost, runaway container logs, and still writing `version: "3.8"` — Compose v2 ignores that field.
+- <strong>Four real-world traps</strong>: committing `.env`, macOS bind mount I/O cost, runaway container logs, and missing resource limits (plus `version:` being ignored in v2).
 
 ---
 
@@ -377,12 +377,16 @@ services:
   mysql:
     image: mysql:8.4
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 30s
 ```
+
+> <strong>Caution — Why `-h 127.0.0.1` and `$$` matter in MySQL `healthcheck`</strong>:
+> `-h localhost` uses the Unix socket, which can answer during MySQL's temporary init server phase before TCP 3306 is actually listening.
+> Use `127.0.0.1` to verify real TCP readiness, and escape container env vars with `$$` so Compose does not expand them from the host shell.
 
 ```mermaid
 sequenceDiagram
@@ -449,7 +453,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8080}:8080"
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     environment:
       SPRING_PROFILES_ACTIVE: local
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/mydb?useSSL=false&allowPublicKeyRetrieval=true
@@ -461,7 +465,7 @@ services:
       mysql:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     networks: [app-network]
 
   mysql:
@@ -477,7 +481,7 @@ services:
       - mysql-data:/var/lib/mysql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -490,6 +494,11 @@ services:
     command: redis-server --appendonly yes
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [app-network]
 
 networks:
@@ -512,17 +521,25 @@ WORKDIR /app
 COPY gradlew .
 COPY gradle gradle
 COPY build.gradle settings.gradle ./
+RUN chmod +x ./gradlew && ./gradlew dependencies --no-daemon
 COPY src src
-RUN chmod +x ./gradlew && ./gradlew bootJar --no-daemon
+RUN ./gradlew bootJar --no-daemon
 
 FROM eclipse-temurin:21-jre AS runtime
 WORKDIR /app
-COPY --from=builder /app/build/libs/*.jar app.jar
+RUN addgroup --system app && adduser --system --ingroup app app
+COPY --from=builder --chown=app:app /app/build/libs/*.jar app.jar
+USER app
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 </details>
+
+> <strong>Note — `init.sql` one-time trap, loopback port binding, and Dockerfile hygiene</strong>:
+> - <strong>`init.sql` runs only once on an empty volume</strong> — editing `init.sql` later and running `down && up` won't re-run it; you must wipe the volume with `docker compose down -v`.
+> - <strong>Bind local ports to `127.0.0.1:`</strong> — omitting the host IP binds `0.0.0.0` (exposing the port on your LAN and bypassing UFW on Linux).
+> - <strong>Cache dependencies + run as non-root `USER`</strong> — resolving Gradle dependencies before `COPY src src` keeps rebuilds fast, and running the container as a dedicated non-root user is standard security practice.
 
 > <strong>Key — Spring Boot Graceful Shutdown and `ENTRYPOINT`</strong>:
 > The Dockerfile above deliberately uses <strong>exec form (`ENTRYPOINT ["java", "-jar", "app.jar"]`)</strong> rather than shell form (`ENTRYPOINT java -jar app.jar`).
@@ -579,21 +596,24 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 When the same key appears in both files, <strong>the later file wins</strong> (deep merge). The base holds shared config; overrides hold per-environment differences.
 
 <details>
-<summary><strong>docker-compose.dev.yml — hot reload + debug</strong></summary>
+<summary><strong>docker-compose.dev.yml — dev run + debug</strong></summary>
 
 ```yaml
 services:
   app:
     build:
       target: builder           # Use the builder stage of the multi-stage build
+    command: ["./gradlew", "bootRun", "--no-daemon"]
     volumes:
-      - ./src:/app/src          # Source hot reload (or use develop.watch)
+      - ./src:/app/src          # Pair with spring-boot-devtools or develop.watch
     environment:
       SPRING_PROFILES_ACTIVE: dev
       JAVA_TOOL_OPTIONS: "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
     ports:
-      - "5005:5005"             # Debugger port
+      - "127.0.0.1:5005:5005"   # Debugger port (localhost only)
 ```
+
+> Unlike JS, Java/Kotlin won't auto-reload from a plain source bind mount. Pair `bootRun` with `spring-boot-devtools` (with IDE auto-compile) or use `develop.watch` (`action: rebuild`) from §3.3.
 
 </details>
 

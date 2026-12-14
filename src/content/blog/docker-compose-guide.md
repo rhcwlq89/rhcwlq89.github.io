@@ -31,7 +31,7 @@ Docker Compose는 그 `.sh`를 <strong>선언형 YAML</strong>로 바꿔주는 �
 - <strong>`services` / `networks` / `volumes`</strong>가 최상위 키 3대장. 한 파일 안의 서비스는 자동으로 한 네트워크에 묶여 <strong>서비스명 = DNS</strong>로 서로를 찾는다.
 - <strong>`depends_on`만 걸면 시작 순서만 보장된다.</strong> "DB가 쿼리 받을 준비가 됐다"는 보장이 아니다. `condition: service_healthy` + `healthcheck`를 함께 걸어야 진짜 의존성이 표현된다.
 - <strong>dev와 prod를 한 파일로 욱여넣지 않는다.</strong> 베이스 + override(`-f` 합치기) 또는 `profiles`로 분리. 핫 리로드용 bind mount는 dev에만, 리소스 제한은 prod에만 둔다.
-- <strong>실전 함정 4개</strong>: `.env` 깃 커밋, macOS bind mount의 I/O 비용, 무한히 커지는 컨테이너 로그, 그리고 `version: "3.8"`을 아직도 쓰는 것 — V2부터는 그 필드 자체가 무시된다.
+- <strong>실전 함정 4개</strong>: `.env` 깃 커밋, macOS bind mount의 I/O 비용, 무한히 커지는 컨테이너 로그, 리소스 제한 누락(그리고 v2에서 무시되는 `version:` 필드).
 
 ---
 
@@ -381,12 +381,16 @@ services:
   mysql:
     image: mysql:8.4
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 30s
 ```
+
+> <strong>주의 — MySQL `healthcheck`의 `-h 127.0.0.1`과 `$$`</strong>:
+> `-h localhost`는 Unix 소켓을 타서 초기화 중 임시 서버에도 응답해 TCP 3306이 열리기 전에 `healthy`가 뜰 수 있다.
+> `127.0.0.1`로 TCP 접속을 확인하고, Compose 변수 치환을 피하기 위해 컨테이너 내부 환경변수는 `$$`로 이스케이프한다.
 
 ```mermaid
 sequenceDiagram
@@ -453,7 +457,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8080}:8080"
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     environment:
       SPRING_PROFILES_ACTIVE: local
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/mydb?useSSL=false&allowPublicKeyRetrieval=true
@@ -465,7 +469,7 @@ services:
       mysql:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     networks: [app-network]
 
   mysql:
@@ -481,7 +485,7 @@ services:
       - mysql-data:/var/lib/mysql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -494,6 +498,11 @@ services:
     command: redis-server --appendonly yes
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [app-network]
 
 networks:
@@ -516,17 +525,25 @@ WORKDIR /app
 COPY gradlew .
 COPY gradle gradle
 COPY build.gradle settings.gradle ./
+RUN chmod +x ./gradlew && ./gradlew dependencies --no-daemon
 COPY src src
-RUN chmod +x ./gradlew && ./gradlew bootJar --no-daemon
+RUN ./gradlew bootJar --no-daemon
 
 FROM eclipse-temurin:21-jre AS runtime
 WORKDIR /app
-COPY --from=builder /app/build/libs/*.jar app.jar
+RUN addgroup --system app && adduser --system --ingroup app app
+COPY --from=builder --chown=app:app /app/build/libs/*.jar app.jar
+USER app
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 </details>
+
+> <strong>참고 — `init.sql` 최초 1회 함정 · 포트 바인딩 · Dockerfile 보안</strong>:
+> - <strong>`init.sql`은 빈 볼륨 최초 기동 시 1회만 실행된다</strong> — 나중에 `init.sql`을 고쳐도 `down && up`만으로는 재실행되지 않는다. 초기화하려면 `docker compose down -v`로 볼륨을 비워야 한다.
+> - <strong>로컬 포트는 `127.0.0.1:` 바인딩</strong> — 호스트 IP를 생략하면 `0.0.0.0`에 열려 같은 네트워크에서 접근 가능하다(Linux에선 UFW 방화벽도 우회한다).
+> - <strong>의존성 캐시 분리 + non-root `USER`</strong> — `src` 복사 전에 `dependencies`를 먼저 받아두면 소스 수정 시 재빌드가 빠르고, 런타임은 `root` 대신 전용 유저로 실행하는 게 기본이다.
 
 > <strong>핵심 — Spring Boot Graceful Shutdown과 `ENTRYPOINT`</strong>:
 > 위 Dockerfile이 `ENTRYPOINT java -jar app.jar`(shell form) 대신 <strong>`ENTRYPOINT ["java", "-jar", "app.jar"]`(exec form)</strong>을 쓴 데는 이유가 있다.
@@ -583,21 +600,24 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 같은 키는 <strong>뒤에 오는 파일이 이긴다</strong>(deep merge). 베이스에 공통, override에 환경별 차이만 적는다.
 
 <details>
-<summary><strong>docker-compose.dev.yml — 핫 리로드 + 디버그</strong></summary>
+<summary><strong>docker-compose.dev.yml — 개발 실행 + 디버그</strong></summary>
 
 ```yaml
 services:
   app:
     build:
       target: builder           # 멀티스테이지의 빌더 stage 사용
+    command: ["./gradlew", "bootRun", "--no-daemon"]
     volumes:
-      - ./src:/app/src          # 소스 핫 리로드 (또는 develop.watch 사용)
+      - ./src:/app/src          # 소스 마운트 (Spring은 spring-boot-devtools 또는 develop.watch 병행)
     environment:
       SPRING_PROFILES_ACTIVE: dev
       JAVA_TOOL_OPTIONS: "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
     ports:
-      - "5005:5005"             # 디버거 포트
+      - "127.0.0.1:5005:5005"   # 디버거 포트 (로컬 전용 바인딩)
 ```
+
+> Java/Kotlin은 JS처럼 소스 마운트만으로 자동 재시작되지 않는다. `bootRun` + `spring-boot-devtools`(IDE 자동 컴파일)를 묶거나, 3.3절의 `develop.watch`(`action: rebuild`)로 변경 시 재빌드한다.
 
 </details>
 

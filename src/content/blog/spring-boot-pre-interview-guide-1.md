@@ -408,13 +408,18 @@ class ProductController(
 
     @DeleteMapping
     fun deleteProducts(
-        @Valid @Size(min = 1) @RequestParam productIds: Set<Long>,
+        @Size(min = 1) @RequestParam productIds: Set<Long>,
     ): CommonResponse<Unit> {
         productService.deleteProducts(productIds)
         return CommonResponse.success()
     }
 }
 ```
+
+> <strong>참고 — `Page<T>` 직접 직렬화와 `@RequestParam` 검증</strong>:
+> Spring Boot 3.3+/4에서는 `PageImpl`을 JSON으로 직접 반환하면 구조 불안정 경고가 뜬다.
+> `@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)`로 `PagedModel`을 쓰거나 전용 `PageResponse<T>` DTO로 감싸는 편이 안전하다.
+> `@RequestParam`의 `@Size` 검증은 `@Valid`가 아니라 Spring 6.1+/7의 메서드 검증이 처리하며, 실패 시 `HandlerMethodValidationException`을 던진다(6절 참조).
 
 ---
 
@@ -948,6 +953,10 @@ class ProductRepositoryImpl(
 }
 ```
 
+> <strong>주의 — `pageable.sort`가 무시되는 함정</strong>:
+> 위 QueryDSL 예제는 `.orderBy(product.id.desc())`로 고정해 클라이언트의 `?sort=` 파라미터가 조용히 무시된다.
+> 동적 정렬을 지원할 때는 사용자 입력을 그대로 넘기지 말고, 허용된 컬럼만 `when`으로 매핑하는 화이트리스트 메서드로 `OrderSpecifier`를 만들어야 한다.
+
 > <strong>참고</strong>: 페이지네이션 심화(Page vs Slice, 커서 기반 페이지네이션)는 [4편 — Performance](/blog/spring-boot-pre-interview-guide-4)에서, Querydsl 의존성과 설정은 [2편 — Database &amp; Testing](/blog/spring-boot-pre-interview-guide-2)에서 다룬다.
 
 ---
@@ -1049,26 +1058,40 @@ abstract class BaseEntityWithAuditor : BaseEntity() {
 }
 ```
 
+> <strong>주의 — `@EnableJpaAuditing` 누락 함정과 타임존</strong>:
+> `AuditingEntityListener`는 `@EnableJpaAuditing`을 켜야 동작한다(`@WebMvcTest` 충돌을 피하려면 메인 앱이 아니라 별도 `JpaAuditingConfig`에 둔다).
+> `= LocalDateTime.now()` 기본값이 있으면 설정을 빼먹어도 `createdAt`은 채워져 보여 `updatedAt` 미갱신 버그를 놓치기 쉽다.
+> 다중 타임존 서비스라면 `LocalDateTime` 대신 UTC 기준의 `Instant` 사용도 함께 고려한다.
+
 ### 5.3 Entity 작성
+
+Kotlin에서 `var` 프로퍼티를 그대로 두면 `public setter`가 열려 외부에서 `product.name = ...`으로 직접 바꿀 수 있다. <strong>생성자 파라미터로 받아 `protected set` 프로퍼티에 대입</strong>해야 비즈니스 메서드로만 상태를 바꾸는 캡슐화가 지켜진다.
 
 ```kotlin
 @Entity
 @Table(name = "products")
 class Product(
-    @Column(nullable = false)
-    var name: String,
-
-    @Enumerated(EnumType.STRING)
-    @Column(nullable = false)
-    var category: ProductCategoryType,
-
-    @Column(nullable = false)
-    var enabled: Boolean = true,
+    name: String,
+    category: ProductCategoryType,
+    enabled: Boolean = true,
 ) : BaseEntity() {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     var id: Long? = null
+        protected set
+
+    @Column(nullable = false)
+    var name: String = name
+        protected set
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    var category: ProductCategoryType = category
+        protected set
+
+    @Column(nullable = false)
+    var enabled: Boolean = enabled
         protected set
 
     fun update(name: String, category: ProductCategoryType) {
@@ -1085,6 +1108,28 @@ class Product(
     }
 }
 ```
+
+<details>
+<summary><strong>Entity의 `equals` / `hashCode`는 어떻게 다루나</strong></summary>
+
+5.1절에서 `data class`를 쓰지 말라고 했다. 그러면 일반 `class` Entity를 `Set<Product>`에 넣거나 지연 로딩 프록시와 비교할 때는 어떻게 할까?
+
+- <strong>기본 참조 동일성 유지</strong> — 한 영속성 컨텍스트 안에서는 같은 ID가 항상 같은 인스턴스라 대부분 기본 `Any.equals`로 충분하다.
+- <strong>영속성 컨텍스트 경계를 넘어 비교해야 한다면</strong> — `Hibernate.getClass(this) == Hibernate.getClass(other)`로 프록시 타입을 맞춘 뒤 `id != null && id == other.id`로 비교한다.
+- <strong>`hashCode()`는 고정 상수(또는 `Hibernate.getClass(this).hashCode()`)</strong> — 영속화 전(`id == null`)과 후(`id == 1L`)에 해시코드가 바뀌면 `HashSet`에서 엔티티를 찾지 못한다.
+
+```kotlin
+override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other == null || Hibernate.getClass(this) != Hibernate.getClass(other)) return false
+    other as Product
+    return id != null && id == other.id
+}
+
+override fun hashCode(): Int = Hibernate.getClass(this).hashCode()
+```
+
+</details>
 
 ### 5.4 연관관계 매핑
 
@@ -1201,14 +1246,15 @@ Spring은 예외 클래스의 상속 계층을 기준으로 <strong>가장 구�
 | 우선순위 | 핸들러 | 처리 대상 |
 |:---:|--------|----------|
 | 1 | `CommonException::class` | 비즈니스 로직에서 의도적으로 발생시킨 예외 |
-| 2 | `MethodArgumentNotValidException::class` | `@Valid` 검증 실패 시 발생하는 예외 |
-| 3 | `Exception::class` | 위에서 처리되지 않은 모든 예외 (Fallback) |
+| 2 | `MethodArgumentNotValidException` · `HandlerMethodValidationException` | `@Valid` DTO 검증 실패 및 `@RequestParam`·`@PathVariable` 제약 위반 (400) |
+| 3 | `HttpMessageNotReadableException` · `MethodArgumentTypeMismatchException` | 잘못된 JSON 문법, 존재하지 않는 Enum 값, 경로/쿼리 타입 불일치 (400) |
+| 4 | `Exception::class` | 위에서 처리되지 않은 모든 예외 (500 Fallback) |
 
 ### 6.2 핸들러별 역할
 
-- <strong>CommonException 핸들러</strong> — 서비스 로직에서 명시적으로 던진 예외(`NotFoundException`, `BadRequestException` 등). 예외에 정의된 HTTP 상태 코드와 에러 코드를 그대로 응답한다.
-- <strong>MethodArgumentNotValidException 핸들러</strong> — Controller에서 `@Valid` 검증 실패 시 발생. 어떤 필드가 왜 실패했는지 메시지를 추출해 클라이언트에 전달한다.
-- <strong>Exception 핸들러 (Fallback)</strong> — 위 두 핸들러에서 잡히지 않은 모든 예외를 받는 최후 방어선. 내부 정보(NPE, DB 연결 오류 등)는 절대 클라이언트로 노출하지 않고, 서버 로그에만 전체 스택트레이스를 남긴다.
+- <strong>CommonException 핸들러</strong> — 서비스 로직에서 명시적으로 던진 예외(`NotFoundException`, `BadRequestException` 등). 정의된 HTTP 상태 코드와 에러 코드를 그대로 응답한다.
+- <strong>Validation · 요청 파싱 핸들러</strong> — `@Valid` DTO 실패, `@RequestParam` 제약 위반, 깨진 JSON이나 잘못된 Enum·타입 입력을 모두 <strong>400 Bad Request</strong>로 정리한다. 빠뜨리면 Fallback으로 빠져 500이 내려간다.
+- <strong>Exception 핸들러 (Fallback)</strong> — 위 핸들러에서 잡히지 않은 모든 예외를 받는 최후 방어선. 내부 정보(NPE, DB 오류 등)는 숨기고 서버 로그에만 전체 스택트레이스를 남긴다.
 
 > <strong>주의</strong>: Fallback 핸들러가 없으면 Spring 기본 에러 페이지(Whitelabel Error Page)나 스택트레이스가 그대로 노출된다. 과제 평가 시 이런 화면이 노출되면 예외 처리 미흡으로 감점된다.
 
@@ -1243,11 +1289,21 @@ class GlobalExceptionHandler {
     fun handleValidationException(
         e: MethodArgumentNotValidException,
     ): ResponseEntity<CommonResponse<Unit>> {
-        val fieldError = e.bindingResult.fieldErrors.firstOrNull()
-        val message = fieldError?.let { "${it.field}: ${it.defaultMessage}" }
-            ?: "Validation failed"
+        val message = e.bindingResult.fieldErrors
+            .joinToString(", ") { "${it.field}: ${it.defaultMessage}" }
+            .ifBlank { "Validation failed" }
 
         val response = CommonResponse.error<Unit>(ErrorCode.ERR001.code, message)
+        return ResponseEntity(response, HttpStatus.BAD_REQUEST)
+    }
+
+    @ExceptionHandler(
+        HandlerMethodValidationException::class,
+        HttpMessageNotReadableException::class,
+        MethodArgumentTypeMismatchException::class,
+    )
+    fun handleBadRequestException(e: Exception): ResponseEntity<CommonResponse<Unit>> {
+        val response = CommonResponse.error<Unit>(ErrorCode.ERR001.code, ErrorCode.ERR001.message)
         return ResponseEntity(response, HttpStatus.BAD_REQUEST)
     }
 
