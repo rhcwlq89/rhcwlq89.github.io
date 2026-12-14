@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 1편: Core Application Layer — Spring Boot 4 · Kotlin 4계층 설계"
 description: "Spring Boot 4 + Kotlin 환경에서 사전과제 평가자가 반복적으로 지적하는 4계층 설계 포인트만 추렸다. Controller·Service·Repository·Domain 책임 분리, Request → Command 변환, @Transactional(readOnly=true)의 실제 효과, GlobalExceptionHandler 3단 우선순위까지 — Kotlin data class·primary constructor·val/var로 Lombok 없이 자연스럽게 풀이한 시리즈 1편."
 pubDate: 2026-01-09T10:00:00+09:00
+updatedDate: 2026-12-14T21:54:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -74,7 +75,9 @@ flowchart TB
 
 핵심은 화살표의 방향이다. <strong>Controller는 Service만 알고, Service는 Repository와 Entity를 알고, Repository는 DB만 안다.</strong> 역방향 의존(Service가 HTTP를 알거나, Entity가 DTO를 아는)은 전부 안티패턴이다.
 
-> <strong>참고 — Spring Boot 4 + Kotlin 2.3 프로젝트 셋업</strong>: 본 글은 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이다. Spring Boot 4는 Java 21을 권장하지만 Kotlin 프로젝트라면 그 영향이 적다. 핵심은 두 Kotlin plugin이다 — <strong>kotlin-spring</strong>은 Spring 어노테이션이 붙은 모든 클래스를 자동으로 open(상속 가능)하게 만들고(JPA·Spring Security가 프록시를 만들 때 필요), <strong>kotlin-jpa</strong>는 JPA Entity에 자동으로 no-arg 기본 생성자를 생성한다. `build.gradle.kts`에 `kotlin("plugin.spring") version "2.3"`과 `kotlin("plugin.jpa") version "2.3"`만 추가하면 끝이다(Kotlin 2.x 시리즈는 백워드 호환이라 2.0~2.3 어느 버전이든 같은 코드가 작동). Lombok은 이 환경에서 안 쓴다 — data class·val/var가 모두 자동으로 처리한다.
+> <strong>참고 — Spring Boot 4 + Kotlin 2.3 프로젝트 셋업</strong>: 본 글은 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이다(Java 21/25 LTS 지원).
+> 핵심은 두 Kotlin 플러그인이다 — <strong>`kotlin-spring`</strong>은 `@Service`·`@Transactional` 등 Spring 빈 클래스를 `open` 처리해 프록시를 가능하게 한다.
+> <strong>`kotlin-jpa`</strong>는 `@Entity`에 무인자 기본 생성자를 자동 합성하고(Kotlin 2.2+ 기준 `open` 처리 포함), Lombok 없이 data class·`val`/`var`로 간결하게 작성한다.
 
 ### 1.2 계층별 책임
 
@@ -167,9 +170,10 @@ fun modifyOrder(
 }
 
 // Service — 상태 전이는 도메인 메서드에 위임
+// import org.springframework.data.repository.findByIdOrNull
 @Transactional
 fun modifyOrder(orderId: Long, command: ModifyOrderCommand): Long {
-    val order = orderRepository.findById(orderId)
+    val order = orderRepository.findByIdOrNull(orderId)
         ?: throw NotFoundException()
 
     if (command.status == OrderStatus.CANCELLED) {
@@ -530,7 +534,7 @@ class ProductService(
     private val productRepository: ProductRepository,
 ) {
     fun findProductDetail(productId: Long): FindProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         return FindProductDetailResponse.from(product)
@@ -576,7 +580,7 @@ JPA가 영속성 컨텍스트에서 엔티티를 관리해야 cascade와 `@PreRe
 ```kotlin
 @Transactional
 fun deleteProduct(productId: Long) {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
 
     // 여기서 도메인 검증·이벤트 발행 가능
@@ -600,7 +604,7 @@ DELETE 한 방이 나가지만 `@PreRemove`·`@PostRemove` 미실행, cascade �
 // Service
 @Transactional
 fun deleteProduct(productId: Long) {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
     product.softDelete()   // Dirty Checking이 UPDATE 발행
 }
@@ -657,7 +661,8 @@ fun softDelete() {
 <strong>Soft Delete</strong>
 - `deletedAt`(timestamp, nullable) 컬럼으로 논리 삭제 — null이면 살아있음, 값이 있으면 그 시점에 삭제
 - 데이터 복구 가능, 감사(Audit) 용이
-- 조회 시 항상 삭제 여부 조건 필요 (`@Where`, `@SQLRestriction`)
+- 조회 시 항상 삭제 여부 조건 필요 (Hibernate 7 기준 `@SQLRestriction` 또는 네이티브 `@SoftDelete`; 구 `@Where`는 Hibernate 7에서 제거됨)
+- Soft Delete의 시간 데이터·부분 인덱스 함정은 [RDB 설계 7편 — 안티패턴과 시간 데이터 설계](/blog/rdb-antipattern-temporal-design-guide)에서 더 자세히 다룬다.
 
 > <strong>컬럼 선택</strong>: `deletedAt`(timestamp)이 `deleted`(boolean)보다 표준이다. 언제 삭제됐는지가 한 컬럼에 담기고, 메서드명도 `findByIdAndDeletedAtIsNull`("deletedAt이 null인 것 = 살아있는 것")로 자연스럽게 읽힌다. boolean `deleted`는 `findByIdAndDeletedFalse`처럼 어순이 어색해지고, 삭제 시점도 따로 컬럼을 둬야 한다.
 
@@ -742,7 +747,7 @@ GDPR "잊혀질 권리"에 대응할 때:
 ```kotlin
 @Transactional
 fun deleteUser(userId: Long) {
-    val user = userRepository.findById(userId) ?: throw NotFoundException()
+    val user = userRepository.findByIdOrNull(userId) ?: throw NotFoundException()
 
     auditLogRepository.save(AuditLog.of(user, "DELETE"))  // 흔적은 audit에
     userRepository.delete(user)                            // 실제로 지움
@@ -755,7 +760,7 @@ fun deleteUser(userId: Long) {
 
 </details>
 
-다음은 Service 전체 예시다. 쓰기 메서드만 `@Transactional`로 오버라이드하고, `?: throw NotFoundException()`으로 null을 명시적으로 처리한다.
+다음은 Service 전체 예시다. 쓰기 메서드만 `@Transactional`로 오버라이드하고, `findByIdOrNull` + `?: throw NotFoundException()`으로 null을 명시적으로 처리한다.
 
 ```kotlin
 @Service
@@ -765,7 +770,7 @@ class ProductService(
 ) {
     @Transactional
     fun modifyProduct(productId: Long, command: ModifyProductCommand): Long {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         product.update(
@@ -778,7 +783,7 @@ class ProductService(
 
     @Transactional
     fun deleteProduct(productId: Long) {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         productRepository.delete(product)
@@ -830,7 +835,7 @@ data class FindProductDetailResponse(
 
 // Service에서 사용
 fun findProductDetail(productId: Long): FindProductDetailResponse {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
     return FindProductDetailResponse.from(product)
 }
@@ -981,12 +986,12 @@ Hibernate는 지연 로딩을 위해 Entity의 <strong>서브클래스(프록시
 ```kotlin
 // build.gradle.kts
 plugins {
-    kotlin("plugin.jpa") version "2.3"     // @Entity에 무인자 생성자 자동 합성
-    kotlin("plugin.spring") version "2.3"  // @Entity 클래스의 final 해제 (프록시용)
+    kotlin("plugin.jpa") version "2.3"     // @Entity 무인자 생성자 합성 (+ Kotlin 2.2+ open 처리)
+    kotlin("plugin.spring") version "2.3"  // @Service·@Transactional 등 Spring 빈 open 처리
 }
 ```
 
-`kotlin-jpa` 플러그인이 컴파일 시점에 `@Entity` 클래스의 무인자 생성자를 자동으로 합성하므로, Kotlin에서는 직접 protected 생성자를 쓸 일이 거의 없다.
+`kotlin-jpa` 플러그인이 컴파일 시점에 `@Entity` 클래스의 무인자 생성자를 합성한다(Kotlin 2.1 이하라면 지연 로딩 프록시용 `allOpen` 설정을 함께 둔다). `kotlin-spring`은 `@Entity`가 아니라 Spring 빈 프록시를 담당한다.
 
 </details>
 
@@ -1266,6 +1271,10 @@ class GlobalExceptionHandler {
 ```
 
 > <strong>참고</strong>: Spring Security가 던지는 인증/인가 예외(`AuthenticationException`, `AccessDeniedException`)를 같은 핸들러 형식으로 통합하는 방법은 [5편 — Security](/blog/spring-boot-pre-interview-guide-5)에서 다룬다.
+
+> <strong>참고 — 커스텀 `CommonResponse` vs RFC 9457 `ProblemDetail`</strong>:
+> Spring Framework 6/7(Spring Boot 4)은 표준 에러 형식인 RFC 9457 `ProblemDetail`(`spring.mvc.problemdetails.enabled=true`)을 기본 지원한다.
+> 사내/과제 스펙이 성공·실패 응답을 하나의 래퍼로 통일하길 원하면 `CommonResponse`가 편하고, 공개 REST API나 HTTP 표준 스펙 준수가 중요하면 에러 응답에 `ProblemDetail`을 쓰는 편이 현대적이다.
 
 ---
 

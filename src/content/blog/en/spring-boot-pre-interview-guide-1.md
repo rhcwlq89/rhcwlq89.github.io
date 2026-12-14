@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 1: Core Application Layer — Spring Boot 4 · Kotlin Four-Layer Design"
 description: "The four-layer design points evaluators repeatedly flag in Spring Boot pre-interview assignments — Controller/Service/Repository/Domain responsibility split, Request → Command conversion, what @Transactional(readOnly=true) actually does, and the three-tier priority of GlobalExceptionHandler — written for a Spring Boot 4 + Kotlin stack where data classes, primary constructors, and val/var replace Lombok naturally. Series Part 1."
 pubDate: "2026-01-09T10:00:00+09:00"
+updatedDate: "2026-12-14T21:54:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "REST API", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide1.png"
@@ -69,7 +70,7 @@ flowchart TB
 
 The arrows point in one direction for a reason. <strong>The Controller knows only the Service, the Service knows the Repository and Entity, and the Repository knows only the DB.</strong> Reverse dependencies — a Service that knows HTTP, an Entity that knows DTOs — are anti-patterns.
 
-> <strong>Note — Spring Boot 4 + Kotlin 2.3 project setup</strong>: This post is written against <strong>Spring Boot 4 + Kotlin 2.3</strong>. Spring Boot 4 recommends Java 21, but that matters less on a Kotlin project. The two Kotlin plugins are the key: <strong>kotlin-spring</strong> automatically marks all Spring-annotated classes as `open` (required when JPA and Spring Security generate proxies), and <strong>kotlin-jpa</strong> synthesizes a no-arg constructor on JPA entities. Add `kotlin("plugin.spring") version "2.3"` and `kotlin("plugin.jpa") version "2.3"` to `build.gradle.kts` and you're done — the Kotlin 2.x line is binary-compatible across 2.0–2.3, so the code below also runs on earlier point releases. Lombok has no place here — data classes, `val`, and `var` handle everything Lombok used to.
+> <strong>Note — Spring Boot 4 + Kotlin 2.3 project setup</strong>: This post targets <strong>Spring Boot 4 + Kotlin 2.3</strong> (Java 21/25 LTS). Two Kotlin plugins do the heavy lifting: <strong>`kotlin-spring`</strong> opens Spring-annotated beans (`@Service`, `@Transactional`, etc.) for proxying, while <strong>`kotlin-jpa`</strong> synthesizes no-arg constructors on `@Entity` classes (and opens them automatically in Kotlin 2.2+). Lombok has no place here — data classes, `val`, and `var` handle everything cleanly.
 
 ### 1.2 Responsibility per Layer
 
@@ -162,9 +163,10 @@ fun modifyOrder(
 }
 
 // Service — delegate state transition to the domain method
+// import org.springframework.data.repository.findByIdOrNull
 @Transactional
 fun modifyOrder(orderId: Long, command: ModifyOrderCommand): Long {
-    val order = orderRepository.findById(orderId)
+    val order = orderRepository.findByIdOrNull(orderId)
         ?: throw NotFoundException()
 
     if (command.status == OrderStatus.CANCELLED) {
@@ -525,7 +527,7 @@ class ProductService(
     private val productRepository: ProductRepository,
 ) {
     fun findProductDetail(productId: Long): FindProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         return FindProductDetailResponse.from(product)
@@ -571,7 +573,7 @@ JPA needs the entity in the persistence context to honor cascade and `@PreRemove
 ```kotlin
 @Transactional
 fun deleteProduct(productId: Long) {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
 
     // domain validation or event publishing fits here
@@ -595,7 +597,7 @@ A single DELETE fires, but `@PreRemove`/`@PostRemove` are skipped, cascade is by
 // Service
 @Transactional
 fun deleteProduct(productId: Long) {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
     product.softDelete()   // Dirty Checking emits the UPDATE
 }
@@ -652,7 +654,8 @@ fun softDelete() {
 <strong>Soft Delete</strong>
 - Logical deletion using a `deletedAt` (timestamp, nullable) column — null means alive, a value means deleted at that moment
 - Data recovery possible, easier auditing
-- Always requires a deletion-status condition in queries (`@Where`, `@SQLRestriction`)
+- Always requires a deletion-status condition in queries (`@SQLRestriction` or native `@SoftDelete` in Hibernate 7; legacy `@Where` was removed in Hibernate 7)
+- For temporal-data and partial-index pitfalls with Soft Delete, see [RDB Design Part 7 — Anti-Patterns and Temporal Data](/en/blog/rdb-antipattern-temporal-design-guide).
 
 > <strong>Column choice</strong>: `deletedAt` (timestamp) is the standard, not `deleted` (boolean). It packs "when was it deleted" into the same column, and the method name reads naturally — `findByIdAndDeletedAtIsNull` ("the one whose deletedAt is null" = "the live one"). A boolean `deleted` produces awkward names like `findByIdAndDeletedFalse` and forces a separate column for the deletion timestamp.
 
@@ -739,7 +742,7 @@ When GDPR "right to be forgotten" applies:
 ```kotlin
 @Transactional
 fun deleteUser(userId: Long) {
-    val user = userRepository.findById(userId) ?: throw NotFoundException()
+    val user = userRepository.findByIdOrNull(userId) ?: throw NotFoundException()
 
     auditLogRepository.save(AuditLog.of(user, "DELETE"))  // trace stays in audit
     userRepository.delete(user)                            // row actually goes
@@ -766,7 +769,7 @@ class ProductService(
 ) {
     @Transactional
     fun modifyProduct(productId: Long, command: ModifyProductCommand): Long {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         product.update(
@@ -779,7 +782,7 @@ class ProductService(
 
     @Transactional
     fun deleteProduct(productId: Long) {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw NotFoundException()
 
         productRepository.delete(product)
@@ -831,7 +834,7 @@ data class FindProductDetailResponse(
 
 // In the Service
 fun findProductDetail(productId: Long): FindProductDetailResponse {
-    val product = productRepository.findById(productId)
+    val product = productRepository.findByIdOrNull(productId)
         ?: throw NotFoundException()
     return FindProductDetailResponse.from(product)
 }
@@ -982,12 +985,12 @@ For lazy loading, Hibernate generates <strong>subclass proxies of your Entity at
 ```kotlin
 // build.gradle.kts
 plugins {
-    kotlin("plugin.jpa") version "2.3"     // synthesizes no-arg ctor on @Entity
-    kotlin("plugin.spring") version "2.3"  // opens @Entity classes for proxying
+    kotlin("plugin.jpa") version "2.3"     // synthesizes no-arg ctor on @Entity (+ opens in Kotlin 2.2+)
+    kotlin("plugin.spring") version "2.3"  // opens Spring beans (@Service, @Transactional, etc.)
 }
 ```
 
-The `kotlin-jpa` plugin synthesizes a no-arg constructor on `@Entity` classes at compile time, so you rarely write `protected` explicitly in Kotlin. That's why the Kotlin examples in Part 1 work without an explicit protected constructor.
+The `kotlin-jpa` plugin synthesizes a no-arg constructor on `@Entity` classes at compile time (and automatically opens them in Kotlin 2.2+; on older versions, configure `allOpen` for lazy-loading proxies). `kotlin-spring` handles Spring beans rather than JPA entities.
 
 </details>
 
@@ -1267,6 +1270,10 @@ class GlobalExceptionHandler {
 ```
 
 > <strong>Note</strong>: How to integrate Spring Security's authentication/authorization exceptions (`AuthenticationException`, `AccessDeniedException`) into the same handler shape is covered in [Part 5 — Security](/en/blog/spring-boot-pre-interview-guide-5).
+
+> <strong>Note — Custom `CommonResponse` vs RFC 9457 `ProblemDetail`</strong>:
+> Spring Framework 6/7 (Spring Boot 4) natively supports RFC 9457 `ProblemDetail` (`spring.mvc.problemdetails.enabled=true`).
+> Use a custom `CommonResponse` when an assignment or internal spec expects a uniform envelope for both success and error payloads; prefer `ProblemDetail` for public REST APIs or standards-first error contracts.
 
 ---
 
