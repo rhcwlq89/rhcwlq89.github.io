@@ -1,192 +1,64 @@
 ---
-title: "Spring Boot Practical Guide Part 6: Monitoring and Observability"
-description: "Real-time system monitoring with Prometheus, Grafana, and custom metrics"
+title: "Spring Boot Practical Guide Part 6: Observability (Metrics, Traces & Health)"
+description: "Production observability on Spring Boot 4 covering Micrometer @Observed, OpenTelemetry (OTLP), accurate PromQL histograms, safe Kubernetes Liveness/Readiness probes, and LGTM vs. Datadog/AWS CloudWatch & X-Ray"
 pubDate: "2026-01-25T15:00:00+09:00"
 lang: en
-tags: ["Spring Boot", "Prometheus", "Grafana", "Monitoring", "Backend", "Practical Guide"]
-heroImage: "../../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Observability", "OpenTelemetry", "Prometheus", "Grafana", "Datadog", "Backend", "Practical Guide"]
+heroImage: "../../../assets/SpringBootPracticalGuide6.png"
 ---
 
 ## Series Navigation
 
 | Previous | Current | Next |
 |:---:|:---:|:---:|
-| [Part 5: DB Optimization](/en/blog/springboot-practical-guide-5) | **Part 6: Monitoring** | [Part 7: Logging](/en/blog/springboot-practical-guide-7) |
+| [Part 5: DB Optimization](/en/blog/springboot-practical-guide-5) | **Part 6: Observability** | [Part 7: Logging Strategy](/en/blog/springboot-practical-guide-7) |
 
 ---
 
 ## Introduction
 
-No matter how well a system is designed, issues will arise during operation. What matters is **how quickly you can identify and resolve problems**. In this part, we cover the core concepts of observability and how to build metrics-driven monitoring.
+No matter how carefully a backend is designed, production incidents will happen. Operational maturity shows in **whether root-cause analysis takes three hours or five minutes**.
 
-> **Note:** Detailed coverage of Logs can be found in [Part 7: Logging Practical Guide](/en/blog/springboot-practical-guide-7).
-
-**What Part 6 covers:**
-- The 3 pillars of observability (Metrics, Logs, Traces)
-- Collecting metrics with Prometheus and Micrometer
-- Implementing custom business metrics
-- Health checks and Kubernetes Probes
-- Grafana dashboards and alert configuration
+This guide covers **Metrics, Distributed Tracing (OpenTelemetry), and Kubernetes Probes** on Spring Boot 4, while [Part 7](/en/blog/springboot-practical-guide-7) dives deep into structured logging pipelines.
 
 ### Table of Contents
 
-- [What is Observability?](#1-what-is-observability)
-- [Prometheus & Micrometer](#2-prometheus--micrometer)
-- [Metric Types](#3-metric-types)
-- [Custom Business Metrics](#4-custom-business-metrics)
-- [Dimensional Analysis with Tags (Labels)](#5-dimensional-analysis-with-tags-labels)
-- [Health Check](#6-health-check)
-- [Grafana Dashboard](#7-grafana-dashboard)
-- [Alert Configuration](#8-alert-configuration)
-- [FAQ](#10-interview-prep-qa)
+- [1. Three Pillars of Observability and OpenTelemetry](#1-three-pillars-of-observability-and-opentelemetry)
+- [2. Micrometer, Prometheus & OTLP Setup (Spring Boot 4)](#2-micrometer-prometheus--otlp-setup-spring-boot-4)
+- [3. Metric Types and `@Observed` Instrumentation](#3-metric-types-and-observed-instrumentation)
+- [4. Tag Cardinality and Accurate PromQL (RED & USE)](#4-tag-cardinality-and-accurate-promql-red--use)
+- [5. Distributed Tracing (W3C `traceparent`, Tempo & Exemplars)](#5-distributed-tracing-w3c-traceparent-tempo--exemplars)
+- [6. Safe Kubernetes Probes and Health Indicators](#6-safe-kubernetes-probes-and-health-indicators)
+- [7. In Production: Open-Source LGTM vs. Datadog & AWS Managed](#7-in-production-open-source-lgtm-vs-datadog--aws-managed)
+- [8. FAQ (Interview Prep)](#8-faq-interview-prep)
 - [Summary](#summary)
 
 ---
 
-## 1. What is Observability?
+## 1. Three Pillars of Observability and OpenTelemetry
 
-### 1.1 Monitoring vs Observability
+| Pillar | Purpose | Question Answered | Open Source | Cloud / Commercial |
+|--------|---------|-------------------|-------------|--------------------|
+| **Metrics** | Time-series numbers | "Did error rate or p95 spike?" | Prometheus / Mimir | Datadog Metrics, AWS CloudWatch / AMP |
+| **Traces** | End-to-end call spans | "Which service or SQL took 5s?" | Grafana Tempo / Jaeger | Datadog APM, AWS X-Ray |
+| **Logs** | Structured event detail | "What exception and context happened?" | Grafana Alloy + Loki | Datadog Logs, AWS CloudWatch Logs |
 
-```
-Monitoring:
-"Watch predefined things"
-- Alert if CPU usage > 80%
-- Alert if error rate > 5%
-- Can only detect known issues
-
-Observability:
-"Understand internal system state from the outside"
-- Why did it slow down? → Root cause traceable
-- Where is the bottleneck? → Analyzable
-- Can identify unexpected problems too
-```
-
-Monitoring requires you to decide "what to watch" in advance. Observability, on the other hand, collects all system state data so you can trace "why" when problems occur.
-
-### 1.2 The 3 Pillars of Observability
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Observability                        │
-│                                                         │
-│   ┌─────────────┐  ┌─────────────┐  ┌─────────────┐   │
-│   │   Metrics   │  │    Logs     │  │   Traces    │   │
-│   └─────────────┘  └─────────────┘  └─────────────┘   │
-│         │                │                │            │
-│      "What"          "What              "Where"        │
-│    "How much"       happened"         "Which path"     │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-| Pillar | Description | Example Tools |
-|-----|------|----------|
-| **Metrics** | Numerical time-series data | Prometheus, Datadog |
-| **Logs** | Event records | ELK Stack, Loki |
-| **Traces** | Request flow tracking | Jaeger, Zipkin |
-
-By combining all three, you can quickly identify the root cause of failures:
-- **Metrics**: "Error rate exceeded 5%" (problem detection)
-- **Logs**: "Timeout error in PaymentService" (details)
-- **Traces**: "5-second delay in external PG API call" (bottleneck location)
-
-### 1.3 Real-World Incident Response Comparison
-
-```
-Incident scenario:
-10:05 AM - User reports "Payment isn't working"
-
-Without observability:
-├── "Where are the log files?"
-├── "Which server did it happen on?"
-├── "I can't reproduce it..."
-└── Root cause identified after 3 hours
-
-With observability:
-├── Metrics: Payment API latency spike starting at 10:03
-├── Logs: Timeout error in PaymentService
-├── Traces: External PG API response taking 5 seconds
-└── Root cause identified in 15 minutes
-```
+Standardizing instrumentation on **Micrometer + OpenTelemetry (OTLP)** keeps your application vendor-neutral so you can switch backends (`Grafana LGTM ↔ Datadog ↔ AWS X-Ray/AMP`) without rewriting app code.
 
 ---
 
-## 2. Prometheus & Micrometer
-
-### 2.1 Prometheus Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                 Prometheus Architecture                  │
-│                                                         │
-│   ┌─────────────┐     Pull      ┌─────────────┐        │
-│   │   Spring    │ ◀──────────── │ Prometheus  │        │
-│   │   Boot App  │  /actuator/   │   Server    │        │
-│   │             │  prometheus   │             │        │
-│   └─────────────┘               └──────┬──────┘        │
-│                                        │                │
-│                                        │ Query          │
-│                                        ▼                │
-│                                 ┌─────────────┐        │
-│                                 │   Grafana   │        │
-│                                 │  Dashboard  │        │
-│                                 └─────────────┘        │
-└─────────────────────────────────────────────────────────┘
-
-Key characteristics:
-- Pull model: Prometheus fetches metrics from the app
-- Time-series DB: Stores metric changes over time
-- PromQL: Powerful query language
-```
-
-**Advantages of the Pull model:**
-- The application only needs to expose metrics
-- Prometheus centrally manages scrape targets
-- Application independence is maintained
-
-### 2.2 The Role of Micrometer
-
-```
-Micrometer = SLF4J for Metrics (abstraction layer)
-
-┌─────────────────────────────────────────────────────────┐
-│                     Application Code                     │
-│                                                         │
-│              meterRegistry.counter("orders").increment() │
-│                              │                          │
-│                              ▼                          │
-│                    ┌─────────────────┐                  │
-│                    │   Micrometer    │                  │
-│                    │ (Abstraction    │                  │
-│                    │     Layer)      │                  │
-│                    └────────┬────────┘                  │
-│                             │                           │
-│          ┌──────────────────┼──────────────────┐       │
-│          ▼                  ▼                  ▼       │
-│   ┌────────────┐    ┌────────────┐    ┌────────────┐  │
-│   │ Prometheus │    │  Datadog   │    │ CloudWatch │  │
-│   │  Registry  │    │  Registry  │    │  Registry  │  │
-│   └────────────┘    └────────────┘    └────────────┘  │
-└─────────────────────────────────────────────────────────┘
-```
-
-With Micrometer:
-- Write **vendor-neutral** code
-- No code changes needed when switching monitoring systems
-- Automatic integration with Spring Boot Actuator
-
-### 2.3 Project Setup
+## 2. Micrometer, Prometheus & OTLP Setup (Spring Boot 4)
 
 ```kotlin
-// build.gradle.kts
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("io.micrometer:micrometer-registry-prometheus")
+    implementation("io.micrometer:micrometer-tracing-bridge-otel")
+    implementation("io.opentelemetry:opentelemetry-exporter-otlp")
 }
 ```
 
 ```yaml
-# application-prod.yml
 management:
   endpoints:
     web:
@@ -194,708 +66,165 @@ management:
         include: health, info, metrics, prometheus
   endpoint:
     health:
-      show-details: when_authorized
-  prometheus:
-    metrics:
-      export:
+      probes:
         enabled: true
+      show-details: when_authorized
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  tracing:
+    sampling:
+      probability: 0.1
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
 ```
 
-### 2.4 Verifying the Metrics Endpoint
-
-```bash
-# Query Prometheus metrics
-curl http://localhost:8080/actuator/prometheus
-
-# Example output
-# HELP jvm_memory_used_bytes Used JVM memory
-# TYPE jvm_memory_used_bytes gauge
-jvm_memory_used_bytes{area="heap",id="Eden Space"} 5.0331648E7
-jvm_memory_used_bytes{area="heap",id="Survivor Space"} 6291456.0
-
-# HELP http_server_requests_seconds HTTP request duration
-# TYPE http_server_requests_seconds summary
-http_server_requests_seconds_count{method="GET",uri="/api/products"} 150
-http_server_requests_seconds_sum{method="GET",uri="/api/products"} 12.5
-```
-
-Spring Boot Actuator automatically provides default metrics for JVM, HTTP, connection pools, and more.
+Enable `percentiles-histogram: true` so Prometheus emits `*_bucket` series for `histogram_quantile`, and use `0.05–0.1` head sampling (or OTel Collector tail sampling) in high-volume production environments.
 
 ---
 
-## 3. Metric Types
+## 3. Metric Types and `@Observed` Instrumentation
 
-### 3.1 The 4 Basic Metric Types
-
-```
-┌─────────────────────────────────────────────────────────┐
-│  1. Counter                                              │
-│     - Can only increase (never decrease)                │
-│     - Resets to 0 on restart                            │
-│     - Examples: total requests, total errors            │
-│                                                         │
-│     0 → 1 → 2 → 3 → 4 → 5 → ...                        │
-└─────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────┐
-│  2. Gauge                                                │
-│     - Can increase and decrease                         │
-│     - Represents current state                          │
-│     - Examples: current memory usage, active threads    │
-│                                                         │
-│     50 → 70 → 45 → 80 → 30 → ...                       │
-└─────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────┐
-│  3. Timer                                                │
-│     - Event duration + occurrence count                 │
-│     - Examples: API response time, query execution time │
-│                                                         │
-│     count: 100, sum: 5.2s, max: 0.5s                   │
-└─────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────┐
-│  4. Histogram                                            │
-│     - Measures value distribution using buckets         │
-│     - Example: response time distribution               │
-│       (0-100ms: 50%, 100-500ms: 40%)                    │
-│                                                         │
-│     bucket_0.1: 50, bucket_0.5: 90, bucket_1.0: 98     │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 3.2 When to Use Which?
-
-| What to Measure | Metric Type | Example |
-|----------|------------|------|
-| Cumulative count | Counter | Order count, error count |
-| Current state | Gauge | Memory usage, active connections |
-| Elapsed time | Timer | API response time |
-| Value distribution | Histogram | Response time percentiles |
-
-### 3.3 Counter vs Gauge Selection Criteria
-
-```
-Use Counter when:
-- "How many total so far?" → Order count, error count
-- Value never decreases
-- Can calculate "per-second rate" with rate()
-
-Use Gauge when:
-- "How many right now?" → Active connections, queue size
-- Value can increase or decrease
-- Current snapshot matters
-```
-
----
-
-## 4. Custom Business Metrics
-
-### 4.1 OrderMetrics Implementation
+With Micrometer's `@Observed`, a single annotation produces both a **Timer metric** and a **distributed trace span**:
 
 ```kotlin
-// MetricsConfig.kt
-@Component
-class OrderMetrics(private val meterRegistry: MeterRegistry) {
-
-    // Counter: number of orders created (increment only)
-    private val orderCreatedCounter: Counter = Counter.builder("marketplace.orders.created")
-        .description("Total number of orders created")
-        .register(meterRegistry)
-
-    // Counter: number of orders cancelled
-    private val orderCancelledCounter: Counter = Counter.builder("marketplace.orders.cancelled")
-        .description("Total number of orders cancelled")
-        .register(meterRegistry)
-
-    // Counter: number of failed orders
-    private val orderFailedCounter: Counter = Counter.builder("marketplace.orders.failed")
+@Service
+class OrderService(
+    private val orderRepository: OrderJpaRepository,
+    private val meterRegistry: MeterRegistry
+) {
+    private val orderFailureCounter = Counter.builder("marketplace.orders.failed")
         .description("Total number of failed order attempts")
         .register(meterRegistry)
 
-    // Timer: order creation duration
-    private val orderCreationTimer: Timer = Timer.builder("marketplace.orders.creation.time")
-        .description("Time taken to create an order")
-        .register(meterRegistry)
-
-    // Gauge: current active orders
-    private val activeOrders: AtomicInteger = AtomicInteger(0)
-
-    init {
-        meterRegistry.gauge("marketplace.orders.active", activeOrders)
-    }
-
-    // Usage methods
-    fun incrementOrderCreated() {
-        orderCreatedCounter.increment()
-        activeOrders.incrementAndGet()
-    }
-
-    fun incrementOrderCancelled() {
-        orderCancelledCounter.increment()
-        activeOrders.decrementAndGet()
-    }
-
-    fun incrementOrderFailed() {
-        orderFailedCounter.increment()
-    }
-
-    // Measure elapsed time with Timer
-    fun <T> timeOrderCreation(block: () -> T): T {
-        return orderCreationTimer.recordCallable(block)!!
-    }
-}
-```
-
-### 4.2 ProductMetrics Implementation
-
-```kotlin
-@Component
-class ProductMetrics(private val meterRegistry: MeterRegistry) {
-
-    private val productCreatedCounter = Counter.builder("marketplace.products.created")
-        .description("Total number of products created")
-        .register(meterRegistry)
-
-    private val productViewCounter = Counter.builder("marketplace.products.views")
-        .description("Total number of product views")
-        .register(meterRegistry)
-
-    private val stockDecreasedCounter = Counter.builder("marketplace.products.stock.decreased")
-        .description("Total number of stock decrease operations")
-        .register(meterRegistry)
-
-    private val insufficientStockCounter = Counter.builder("marketplace.products.stock.insufficient")
-        .description("Total number of insufficient stock errors")
-        .register(meterRegistry)
-
-    fun incrementProductCreated() = productCreatedCounter.increment()
-    fun incrementProductView() = productViewCounter.increment()
-    fun incrementStockDecreased() = stockDecreasedCounter.increment()
-    fun incrementInsufficientStock() = insufficientStockCounter.increment()
-}
-```
-
-### 4.3 Usage in Services
-
-```kotlin
-// Usage in OrderService.kt
-@Service
-class OrderService(
-    private val orderMetrics: OrderMetrics
-) {
-    fun createOrder(request: CreateOrderRequest): OrderResponse {
-        return orderMetrics.timeOrderCreation {
-            try {
-                // Order creation logic
-                val order = processOrder(request)
-                orderMetrics.incrementOrderCreated()
-                order
-            } catch (e: Exception) {
-                orderMetrics.incrementOrderFailed()
-                throw e
-            }
+    @Observed(
+        name = "marketplace.order.create",
+        contextualName = "create-order",
+        lowCardinalityKeyValues = ["channel", "web"]
+    )
+    @Transactional
+    fun createOrder(buyerId: Long, request: CreateOrderRequest): OrderResponse {
+        return try {
+            val saved = orderRepository.save(Order.create(buyerId, request))
+            OrderResponse.from(saved)
+        } catch (ex: Exception) {
+            orderFailureCounter.increment()
+            throw ex
         }
     }
 }
 ```
 
-### 4.4 Metrics as Seen in Prometheus
-
-```
-# Order counters
-marketplace_orders_created_total 150
-marketplace_orders_cancelled_total 12
-marketplace_orders_failed_total 3
-
-# Active orders (Gauge)
-marketplace_orders_active 138
-
-# Order creation time (Timer)
-marketplace_orders_creation_time_seconds_count 150
-marketplace_orders_creation_time_seconds_sum 45.2
-marketplace_orders_creation_time_seconds_max 1.2
-
-# Product metrics
-marketplace_products_views_total 5000
-marketplace_products_stock_insufficient_total 23
-```
+Reserve `Gauge` strictly for process-local state (JVM heap, HikariCP active connections, local queue depth)—never store global business totals in an in-memory `AtomicInteger`.
 
 ---
 
-## 5. Dimensional Analysis with Tags (Labels)
+## 4. Tag Cardinality and Accurate PromQL (RED & USE)
 
-### 5.1 Why Tags Matter
-
-```
-Without tags:
-marketplace_orders_created_total 150
-→ Only know the total order count
-
-With tags:
-marketplace_orders_created_total{status="success",payment="card"} 100
-marketplace_orders_created_total{status="success",payment="bank"} 40
-marketplace_orders_created_total{status="failed",payment="card"} 10
-→ Can analyze by payment method and status
-```
-
-Tags enable multi-dimensional analysis with a single metric.
-
-### 5.2 How to Add Tags
-
-```kotlin
-// Counter with tags
-private fun orderCounter(status: String, paymentType: String): Counter {
-    return Counter.builder("marketplace.orders")
-        .tag("status", status)
-        .tag("payment_type", paymentType)
-        .register(meterRegistry)
-}
-
-// Usage
-fun recordOrder(paymentType: String, success: Boolean) {
-    val status = if (success) "success" else "failed"
-    orderCounter(status, paymentType).increment()
-}
-```
-
-### 5.3 Cautions When Using Tags
-
-```
-Bad practice:
-Counter.builder("orders")
-    .tag("user_id", userId)     // Metric explosion per user!
-    .tag("order_id", orderId)   // Metric explosion per order!
-
-Good practice:
-Counter.builder("orders")
-    .tag("status", "success")      // Limited set of values
-    .tag("payment_type", "card")   // Limited set of values
-    .tag("region", "seoul")        // Limited set of values
-```
-
-If the number of tag combinations (cardinality) is too high, memory usage will spike dramatically.
-
-### 5.4 Analyzing with PromQL
+Never attach unbounded values (`userId`, `orderId`, `requestId`) as metric tags—they cause Prometheus OOM and Datadog custom-metric billing explosions. Put unbounded IDs on logs and trace span attributes instead.
 
 ```promql
-# Total order count
-sum(marketplace_orders_created_total)
+# RED - Rate
+sum(rate(http_server_requests_seconds_count[5m]))
 
-# Order count by payment method
-sum by (payment_type) (marketplace_orders_created_total)
-
-# Failure rate
-sum(marketplace_orders_created_total{status="failed"})
-  / sum(marketplace_orders_created_total) * 100
-
-# Orders per second over the last 5 minutes
-rate(marketplace_orders_created_total[5m])
-```
-
----
-
-## 6. Health Check
-
-### 6.1 The Role of Health Checks
-
-```
-An endpoint to determine "Is this service healthy?"
-
-GET /actuator/health
-
-{
-  "status": "UP",          ← Overall status
-  "components": {
-    "db": { "status": "UP" },          ← DB connection OK
-    "redis": { "status": "UP" },       ← Redis OK
-    "kafka": { "status": "UP" },       ← Kafka OK
-    "diskSpace": { "status": "UP" }    ← Disk OK
-  }
-}
-
-Use cases:
-- Kubernetes: Liveness/Readiness Probe
-- Load balancer: Route traffic only to healthy instances
-- Monitoring: Failure detection and alerting
-```
-
-### 6.2 Custom HealthIndicator - Redis
-
-```kotlin
-// HealthIndicators.kt
-@Component
-@Profile("docker", "prod")
-class RedisHealthIndicator(
-    private val redisConnectionFactory: RedisConnectionFactory
-) : HealthIndicator {
-
-    override fun health(): Health {
-        return try {
-            val connection = redisConnectionFactory.connection
-            val pong = connection.ping()  // PING → PONG
-            connection.close()
-
-            if (pong != null) {
-                Health.up()
-                    .withDetail("status", "Redis is available")
-                    .withDetail("response", pong)
-                    .build()
-            } else {
-                Health.down()
-                    .withDetail("status", "Redis ping returned null")
-                    .build()
-            }
-        } catch (e: Exception) {
-            Health.down(e)
-                .withDetail("status", "Redis is unavailable")
-                .withDetail("error", e.message)
-                .build()
-        }
-    }
-}
-```
-
-### 6.3 Custom HealthIndicator - Kafka
-
-```kotlin
-@Component
-@Profile("docker", "prod")
-class KafkaHealthIndicator(
-    private val kafkaTemplate: KafkaTemplate<String, Any>
-) : HealthIndicator {
-
-    override fun health(): Health {
-        return try {
-            kafkaTemplate.producerFactory  // Verify producer initialization
-            Health.up()
-                .withDetail("status", "Kafka producer is initialized")
-                .build()
-        } catch (e: Exception) {
-            Health.down(e)
-                .withDetail("status", "Kafka is unavailable")
-                .build()
-        }
-    }
-}
-```
-
-### 6.4 Kubernetes Probe Configuration
-
-```yaml
-# deployment.yaml
-spec:
-  containers:
-    - name: marketplace-api
-      livenessProbe:           # Is it alive?
-        httpGet:
-          path: /actuator/health
-          port: 8080
-        initialDelaySeconds: 60
-        periodSeconds: 10
-        failureThreshold: 3    # Restart after 3 failures
-
-      readinessProbe:          # Is it ready to receive traffic?
-        httpGet:
-          path: /actuator/health
-          port: 8080
-        initialDelaySeconds: 30
-        periodSeconds: 5
-        failureThreshold: 3    # Remove from service after 3 failures
-```
-
-### 6.5 Liveness vs Readiness
-
-| Probe | Purpose | On Failure |
-|-------|------|--------|
-| **Liveness** | Verify container is alive | Restart |
-| **Readiness** | Verify ready to receive traffic | Remove from service (no restart) |
-
-```
-Example scenario:
-┌────────────────────────────────────────────────────────┐
-│ 1. Pod starts                                          │
-│    Liveness: Not checked (waiting for initialDelay)    │
-│    Readiness: FAIL → Not receiving traffic             │
-│                                                        │
-│ 2. App initialization complete                         │
-│    Liveness: UP                                        │
-│    Readiness: UP → Starts receiving traffic            │
-│                                                        │
-│ 3. DB connection lost                                  │
-│    Liveness: UP (app itself is still alive)            │
-│    Readiness: DOWN → Traffic stopped                   │
-│                                                        │
-│ 4. App deadlock                                        │
-│    Liveness: FAIL → Container restarted                │
-└────────────────────────────────────────────────────────┘
-```
-
----
-
-## 7. Grafana Dashboard
-
-### 7.1 The Role of Grafana
-
-```
-Prometheus (data storage) → Grafana (visualization)
-
-┌─────────────────────────────────────────────────────────┐
-│                     Grafana Dashboard                    │
-│                                                         │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │  Orders/min     │  │  Response Time  │              │
-│  │   ▄▄▄█▄▄▄▄█    │  │   ___/\___/\_   │              │
-│  └─────────────────┘  └─────────────────┘              │
-│                                                         │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │  Error Rate     │  │  Active Users   │              │
-│  │      2.3%       │  │      1,234      │              │
-│  └─────────────────┘  └─────────────────┘              │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 7.2 Data Source Configuration
-
-```yaml
-# grafana/provisioning/datasources/datasources.yml
-apiVersion: 1
-datasources:
-  - name: Prometheus
-    type: prometheus
-    url: http://prometheus:9090
-    access: proxy
-    isDefault: true
-```
-
-### 7.3 Useful PromQL Queries
-
-**RED Method (request-based services):**
-
-```promql
-# Rate: Requests per second
-rate(http_server_requests_seconds_count[5m])
-
-# Errors: Error rate (%)
+# RED - 5xx Error Rate (%)
 sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
   / sum(rate(http_server_requests_seconds_count[5m])) * 100
 
-# Duration: Average response time
-rate(http_server_requests_seconds_sum[5m])
-  / rate(http_server_requests_seconds_count[5m])
+# RED - Accurate global p95 latency (always sum by (le)!)
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(http_server_requests_seconds_bucket[5m]))
+)
 
-# Duration: 95th percentile response time
-histogram_quantile(0.95,
-  rate(http_server_requests_seconds_bucket[5m]))
-```
-
-**USE Method (resources):**
-
-```promql
-# Utilization: JVM memory usage
-jvm_memory_used_bytes{area="heap"}
-  / jvm_memory_max_bytes{area="heap"} * 100
-
-# Saturation: HikariCP pending threads
+# USE - Heap utilization & HikariCP pending threads
+sum(jvm_memory_used_bytes{area="heap"}) / sum(jvm_memory_max_bytes{area="heap"}) * 100
 hikaricp_connections_pending
-
-# Errors: DB connection timeouts
-hikaricp_connections_timeout_total
-```
-
-**Business metrics:**
-
-```promql
-# Orders per minute
-rate(marketplace_orders_created_total[1m]) * 60
-
-# Order success rate
-sum(marketplace_orders_created_total{status="success"})
-  / sum(marketplace_orders_created_total) * 100
 ```
 
 ---
 
-## 8. Alert Configuration
+## 5. Distributed Tracing (W3C `traceparent`, Tempo & Exemplars)
 
-### 8.1 Alert Rule Examples
+Spring Boot 4 + Micrometer Tracing propagates W3C `traceparent` headers automatically across `RestClient` HTTP calls and Spring Kafka records. Enabling **Prometheus Exemplars** lets engineers click a latency spike on a Grafana graph and jump directly into the exact Tempo trace and correlated JSON logs.
+
+---
+
+## 6. Safe Kubernetes Probes and Health Indicators
+
+> **Critical Outage Anti-Pattern**: Pointing `livenessProbe` at `/actuator/health` causes Kubernetes to restart every healthy app pod whenever Redis or Kafka blips.
+
+Always enable `management.endpoint.health.probes.enabled: true` and separate all three probes:
 
 ```yaml
-# Prometheus alerting rules
-groups:
-  - name: marketplace-alerts
-    rules:
-      # Error rate exceeds 5%
-      - alert: HighErrorRate
-        expr: |
-          sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
-          / sum(rate(http_server_requests_seconds_count[5m])) > 0.05
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "High error rate detected"
-          description: "Error rate is {{ $value | humanizePercentage }}"
+spec:
+  terminationGracePeriodSeconds: 40
+  containers:
+    - name: marketplace-api
+      startupProbe:
+        httpGet:
+          path: /actuator/health/liveness
+          port: 8080
+        failureThreshold: 30
+        periodSeconds: 5
 
-      # Response time exceeds 2 seconds
-      - alert: SlowResponseTime
-        expr: |
-          histogram_quantile(0.95,
-            rate(http_server_requests_seconds_bucket[5m])) > 2
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Slow response time"
+      livenessProbe:
+        httpGet:
+          path: /actuator/health/liveness
+          port: 8080
+        periodSeconds: 10
+        failureThreshold: 3
 
-      # Service down
-      - alert: ServiceDown
-        expr: up == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Service {{ $labels.instance }} is down"
+      readinessProbe:
+        httpGet:
+          path: /actuator/health/readiness
+          port: 8080
+        periodSeconds: 5
+        failureThreshold: 3
 ```
 
-### 8.2 Alert Configuration Tips
-
-- **for clause**: Ignore temporary spikes (alert only if condition persists for 5 minutes)
-- **severity label**: Categorize alert priority
-- **annotations**: Content to include in Slack/PagerDuty messages
+When writing custom `HealthIndicator` beans, always close connections via `.use {}`, verify real reachability with short timeouts (`AdminClient.describeCluster().clusterId().get(2, TimeUnit.SECONDS)`), and **never add external dependencies to the `liveness` health group**.
 
 ---
 
-## 9. Project File Structure
+## 7. In Production: Open-Source LGTM vs. Datadog & AWS Managed
 
-```
-marketplace/
-├── marketplace-api/
-│   ├── build.gradle.kts              # actuator, micrometer-prometheus
-│   └── src/main/
-│       ├── kotlin/.../config/
-│       │   ├── MetricsConfig.kt      # OrderMetrics, ProductMetrics
-│       │   └── HealthIndicators.kt   # Redis, Kafka health checks
-│       └── resources/
-│           └── application-prod.yml  # Prometheus endpoint config
-│
-├── k8s/monitoring/
-│   └── prometheus.yaml               # Prometheus deployment config
-│
-├── grafana/
-│   └── provisioning/
-│       └── datasources/
-│           └── datasources.yml       # Prometheus data source
-│
-└── docker-compose.yml                # Prometheus, Grafana services
-```
+| Stack | Components | Strengths | Trade-offs |
+|-------|------------|-----------|------------|
+| **Grafana LGTM + OTel** | Prometheus/Mimir + Grafana + Tempo + Loki/Alloy | Lowest cost at large traffic scale | Requires platform engineers to run storage and retention |
+| **Datadog APM & Monitors** | Datadog Agent / OTLP → Datadog SaaS | Instant correlation across metrics, traces, logs, and DBM; saves engineering headcount | Costs escalate quickly with high-cardinality metrics or unfiltered logs |
+| **AWS Native** | CloudWatch + X-Ray / Managed Prometheus (AMP) & Grafana (AMG) | Seamless IAM, ALB, RDS, and EKS integration | Less unified APM drill-down UX than Datadog |
+
+Many teams start on **Datadog** or **AWS CloudWatch/X-Ray** to move fast, then migrate backends to **Grafana LGTM** later without changing a line of **OpenTelemetry** app code.
 
 ---
 
-## 10. Interview Prep Q&A
+## 8. FAQ (Interview Prep)
 
-### Q1. What are the 3 pillars of observability?
+### Q1. Why is `/actuator/health` dangerous as a `livenessProbe`?
 
-| Pillar | Purpose | Example |
-|---|------|------|
-| **Metrics** | Understand state through numbers | CPU 80%, error rate 2% |
-| **Logs** | Detailed event records | Error stack traces |
-| **Traces** | Track request flow | Service A → Service B → DB |
+Because a transient Redis or Kafka hiccup flips the aggregate health to `DOWN`, causing Kubernetes to mass-restart healthy pods into `CrashLoopBackOff`. Isolate liveness to `/actuator/health/liveness`.
 
-### Q2. What is the difference between Counter and Gauge?
+### Q2. Why is `sum by (le)` required in `histogram_quantile`?
 
-```
-Counter: Can only increase, cumulative value
-- Total requests, total errors
-- Resets to 0 on restart
-- Calculate per-second rate with rate()
-
-Gauge: Can increase or decrease, current state
-- Memory usage, active connections
-- Represents a point-in-time value
-```
-
-### Q3. What are the advantages of Prometheus's Pull model?
-
-```
-Push model:
-App → Sends to monitoring server
-- App must know the monitoring server address
-- Data loss if server is down
-
-Pull model (Prometheus):
-Prometheus → Fetches from app
-- App only exposes metrics
-- Centralized scrape target management
-- App independence maintained
-```
-
-### Q4. What is the difference between Liveness and Readiness Probes?
-
-| Probe | Purpose | On Failure |
-|-------|------|--------|
-| **Liveness** | Verify container is alive | Restart |
-| **Readiness** | Verify ready to receive traffic | Remove from service |
-
-Liveness checks "Are you dead?", while Readiness checks "Are you ready?"
-
-### Q5. What is the difference between rate() and increase()?
-
-```promql
-# rate(): Average per-second increase rate
-rate(http_requests_total[5m])  → 10.5 (10.5 per second)
-
-# increase(): Total increase within a time period
-increase(http_requests_total[5m])  → 3150 (3150 in 5 minutes)
-
-Relationship: increase() ≈ rate() × time(seconds)
-```
-
-- **rate()**: Display throughput per second on dashboards
-- **increase()**: Check total occurrences over a specific time period
-
-### Q6. What metrics should you monitor?
-
-**RED Method (request-based services):**
-- **R**ate: Requests per second
-- **E**rrors: Error rate
-- **D**uration: Response time
-
-**USE Method (resources):**
-- **U**tilization: Usage rate (CPU 80%)
-- **S**aturation: Saturation level (queue backlog)
-- **E**rrors: Error count
-
-```
-Services (APIs, microservices) → RED Method
-Resources (CPU, memory, DB) → USE Method
-```
+Without aggregating buckets across instances and URIs by `le`, PromQL computes separate quantiles per series instead of an overall service p95.
 
 ---
 
 ## Summary
 
-| Concept | Description | Tools |
-|------|------|------|
-| **Metrics** | Numerical time-series data | Prometheus + Micrometer |
-| **Logs** | Detailed event records | ELK, Loki |
-| **Traces** | Distributed request tracing | Jaeger, Zipkin |
-| **Counter** | Cumulative counter (increment only) | Request count, error count |
-| **Gauge** | Current state (can increase/decrease) | Memory, connections |
-| **Timer** | Duration + count | API response time |
-| **HealthCheck** | Service status verification | Kubernetes Probe |
+### Quick Checklist
+
+- [ ] Are `startupProbe`, `livenessProbe` (`/liveness`), and `readinessProbe` (`/readiness`) separated?
+- [ ] Is `percentiles-histogram.http.server.requests: true` enabled and queried with `sum by (le)`?
+- [ ] Are high-cardinality IDs kept out of metric tags?
+- [ ] Are metrics and traces emitted via `@Observed` + OpenTelemetry (OTLP)?
+- [ ] Do alert rules use `for` durations and severity tiers to prevent alert fatigue?
 
 ---
 
-## Next Part Preview
+Next, Part 7 covers **Spring Boot 4 Native Structured Logging, OTel Trace IDs, Grafana Alloy (replacing Promtail), and Datadog Logs**.
 
-In Part 7, we cover **the second pillar of observability: Logs**.
-
-- Comparing SLF4J, Logback, and Log4j2 technology stacks
-- Structured logging (JSON) configuration
-- Request tracing with MDC
-- Centralized log management with ELK Stack and Loki
-- Practical considerations (sensitive data masking, performance, etc.)
-
-[Part 7: Logging Practical Guide](/en/blog/springboot-practical-guide-7)
+[Next: Part 7 - Logging Strategy & Pipeline](/en/blog/springboot-practical-guide-7)

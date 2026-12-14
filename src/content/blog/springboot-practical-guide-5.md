@@ -1,9 +1,9 @@
 ---
-title: "스프링부트 실무 가이드 5편: 데이터베이스 최적화"
-description: "인덱스 설계, 커서 기반 페이지네이션, Read Replica로 대용량 데이터 처리하기"
+title: "스프링부트 실무 가이드 5편: 데이터베이스 최적화와 쿼리 전략"
+description: "복합·커버링 인덱스, 버그 없는 URL-safe 커서 페이지네이션, Read Replica 라우팅, N+1 해법, QueryDSL 7(KSP)·jOOQ, Amazon Aurora·RDS Proxy·Datadog DBM 실무 전략 가이드"
 pubDate: 2026-01-25T14:00:00+09:00
-tags: ["Spring Boot", "Database", "Index", "Pagination", "Backend", "실무가이드"]
-heroImage: "../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Database", "Index", "Pagination", "QueryDSL", "jOOQ", "Backend", "실무가이드"]
+heroImage: "../../assets/SpringBootPracticalGuide5.png"
 ---
 
 ## 시리즈 네비게이션
@@ -16,656 +16,273 @@ heroImage: "../../assets/PracticalGuideSeries.png"
 
 ## 서론
 
-대부분의 웹 애플리케이션에서 성능 병목은 데이터베이스에서 발생한다. 인덱스 설계, 쿼리 최적화, 아키텍처 개선을 통해 DB 성능을 획기적으로 향상시킬 수 있다.
+웹 애플리케이션 성능 병목의 80% 이상은 데이터베이스에서 터진다. 캐시나 서버 증설보다 **인덱스 설계, 커서 기반 페이지네이션, 읽기/쓰기 분리, N+1 제거**가 훨씬 근본적이고 비용 효율적이다.
+
+이번 편에서는 **MySQL 8.4 LTS / PostgreSQL 18 + Spring Boot 4** 기준으로 실무에서 자주 터지는 중복 인덱스·커서 파싱 버그·컬렉션 Fetch Join 메모리 페이징 함정을 교정하고, **QueryDSL 7(KSP) vs jOOQ 선택 기준**과 **Amazon Aurora · RDS Proxy · Datadog DBM** 활용법까지 정리한다.
 
 **5편에서 다루는 내용:**
-- 인덱스의 원리와 설계 방법
-- 커서 기반 페이지네이션으로 대용량 데이터 처리
-- Read Replica를 활용한 읽기/쓰기 분리
-- N+1 문제 해결 전략
+- B+Tree · 복합 인덱스 · 커버링 인덱스 · Skip Scan 최신 동작
+- Offset 한계와 URL-safe Base64 커서 기반 페이지네이션(Keyset Pagination)
+- `LazyConnectionDataSourceProxy` 기반 Read Replica 라우팅과 복제 지연(Read-Your-Writes) 대응
+- N+1 문제와 컬렉션 Fetch Join + 페이징 OOM 함정 회피
+- QueryDSL 7(KSP) · jOOQ · Kotlin JDSL 선택 기준 및 Amazon Aurora · RDS Proxy · Datadog DBM
 
 ### 목차
 
-- [왜 데이터베이스 최적화가 중요한가?](#1-왜-데이터베이스-최적화가-중요한가)
-- [인덱스 (Index)](#2-인덱스-index)
-- [페이지네이션 최적화](#3-페이지네이션-최적화)
-- [Read Replica (읽기 복제본)](#4-read-replica-읽기-복제본)
-- [N+1 문제](#5-n1-문제)
-- [FAQ](#6-faq-면접-대비)
+- [1. 왜 데이터베이스 최적화가 최우선인가?](#1-왜-데이터베이스-최적화가-최우선인가)
+- [2. 인덱스 설계 (복합 · 커버링 · Skip Scan)](#2-인덱스-설계-복합--커버링--skip-scan)
+- [3. 페이지네이션 최적화 (URL-safe 커서 기반)](#3-페이지네이션-최적화-url-safe-커서-기반)
+- [4. Read Replica (읽기/쓰기 분리와 복제 지연)](#4-read-replica-읽기쓰기-분리와-복제-지연)
+- [5. N+1 문제와 컬렉션 페이징 함정](#5-n1-문제와-컬렉션-페이징-함정)
+- [6. 쿼리 도구 선택 (QueryDSL 7 KSP vs jOOQ vs Kotlin JDSL)](#6-쿼리-도구-선택-querydsl-7-ksp-vs-jooq-vs-kotlin-jdsl)
+- [7. 실무에서는? 오픈소스 vs 클라우드·상용 매니지드](#7-실무에서는-오픈소스-vs-클라우드상용-매니지드)
+- [8. FAQ (면접 대비)](#8-faq-면접-대비)
 - [정리](#정리)
 
 ---
 
-## 1. 왜 데이터베이스 최적화가 중요한가?
-
-### 1.1 대부분의 성능 문제는 DB에서 발생
+## 1. 왜 데이터베이스 최적화가 최우선인가?
 
 ```
-일반적인 웹 요청 처리 시간 분포:
+일반적인 웹 요청 응답 시간 분포:
 
 ┌─────────────────────────────────────────────────────────────┐
 │  Network     │ App Logic │      Database Query              │
-│    10ms      │   20ms    │         200ms                    │
-│    (4%)      │   (8%)    │         (87%)                    │
+│    10ms      │   20ms    │         200ms (87%)              │
 └─────────────────────────────────────────────────────────────┘
-
-→ 대부분의 지연이 DB 쿼리에서 발생
-→ DB 최적화가 전체 성능에 큰 영향
 ```
 
-### 1.2 데이터 증가에 따른 성능 저하
-
-```
-데이터 100건:      SELECT * WHERE status = 'ON_SALE'  →  1ms
-데이터 10,000건:   SELECT * WHERE status = 'ON_SALE'  →  50ms
-데이터 1,000,000건: SELECT * WHERE status = 'ON_SALE'  →  5,000ms ❌
-
-인덱스 추가 후:
-데이터 1,000,000건: SELECT * WHERE status = 'ON_SALE'  →  5ms ✅
-```
+데이터가 100만 건을 넘기면 인덱스 없는 `WHERE status = 'ON_SALE'` 쿼리는 수 초로 치솟지만, 적절한 복합 인덱스 하나로 수 ms 수준까지 떨어뜨릴 수 있다.
 
 ---
 
-## 2. 인덱스 (Index)
+## 2. 인덱스 설계 (복합 · 커버링 · Skip Scan)
 
-### 2.1 인덱스란?
+### 2.1 중복 인덱스를 피하는 실무 DDL
 
-인덱스는 책의 색인과 같습니다.
-
-```
-책에서 "Kafka"를 찾을 때:
-├── 색인 없이: 1페이지부터 끝까지 모두 읽음 (Full Scan)
-└── 색인 있으면: "K" 섹션 → "Kafka: p.234" → 바로 이동
-
-DB에서 status = 'ON_SALE' 찾을 때:
-├── 인덱스 없이: 모든 행 스캔 (Full Table Scan)
-└── 인덱스 있으면: B+Tree 탐색 → 바로 찾음
-```
-
-### 2.2 인덱스 구조 (B+Tree)
-
-```
-인덱스: idx_products_status
-
-                    ┌─────────────────┐
-                    │   [ON_SALE]     │
-                    │    [SOLD_OUT]   │
-                    └────────┬────────┘
-                             │
-            ┌────────────────┼────────────────┐
-            ▼                ▼                ▼
-    ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
-    │ DELETED      │ │ ON_SALE      │ │ SOLD_OUT     │
-    │ row: 5,12,89 │ │ row: 1,3,7.. │ │ row: 2,4,8.. │
-    └──────────────┘ └──────────────┘ └──────────────┘
-
-탐색: status = 'ON_SALE'
-1. 루트 노드에서 ON_SALE 위치 확인
-2. 해당 리프 노드로 이동
-3. 행 위치(row pointer) 획득
-→ O(log n) 복잡도
-```
-
-### 2.3 프로젝트의 인덱스 설계
+복합 인덱스 `(status, created_at DESC, id DESC)`가 이미 있으면, 선행 컬럼만 따로 잡은 `idx_products_status (status)`는 **불필요한 중복 인덱스**다. 쓰기 성능과 디스크만 갉아먹으므로 제거한다.
 
 ```sql
--- V2__add_indexes.sql
-
--- Products 테이블: 상품 조회 최적화
-CREATE INDEX idx_products_status ON products(status);
-CREATE INDEX idx_products_category_id ON products(category_id);
+-- 커서 페이지네이션(WHERE status = ? ORDER BY created_at DESC, id DESC) 최적화
+CREATE INDEX idx_products_status_created_id ON products(status, created_at DESC, id DESC);
+CREATE INDEX idx_products_status_sales_id ON products(status, sales_count DESC, id DESC);
+CREATE INDEX idx_products_category_status ON products(category_id, status);
 CREATE INDEX idx_products_seller_id ON products(seller_id);
-CREATE INDEX idx_products_sales_count ON products(sales_count DESC);
-CREATE INDEX idx_products_created_at ON products(created_at DESC);
 
--- 복합 인덱스: 자주 함께 사용되는 조건
-CREATE INDEX idx_products_status_created_at ON products(status, created_at DESC);
-CREATE INDEX idx_products_status_sales_count ON products(status, sales_count DESC);
-
--- Orders 테이블
-CREATE INDEX idx_orders_buyer_id ON orders(buyer_id);
+-- 주문 조회: buyer_id 단독 인덱스 대신 복합 인덱스로 통합
+CREATE INDEX idx_orders_buyer_created_id ON orders(buyer_id, created_at DESC, id DESC);
 CREATE INDEX idx_orders_status ON orders(status);
-CREATE INDEX idx_orders_buyer_created_at ON orders(buyer_id, created_at DESC);
-
--- Order Items 테이블
-CREATE INDEX idx_order_items_order_id ON order_items(order_id);
-CREATE INDEX idx_order_items_seller_id ON order_items(seller_id);
 ```
 
-### 2.4 복합 인덱스 (Composite Index)
+### 2.2 복합 인덱스 순서 원칙과 최신 Skip Scan 예외
 
-**인덱스 컬럼 순서가 중요합니다!**
+1. **등호(`=`) 조건 컬럼을 앞쪽에** 배치한다.
+2. **범위(`>`, `<`, `BETWEEN`) 또는 `ORDER BY` 정렬 컬럼을 뒤쪽에** 배치한다.
+3. 동등 조건 간에는 **카디널리티(선택도)가 높은 컬럼**을 앞에 둔다.
+
+> **최신 옵티마이저 변화 — Index Skip Scan (MySQL 8.0/8.4 · PostgreSQL 18)**
+>
+> 흔히 "복합 인덱스 `(status, created_at)`에서 선행 컬럼 `status` 조건이 없으면 무조건 Full Table Scan"이라고 외우지만, 선행 컬럼의 고유값 수가 적을 때(예: `status` 3종) **MySQL 8.0+/8.4**와 **PostgreSQL 18 B-tree Skip Scan**은 선행 값을 건너뛰며 인덱스를 탈 수 있다. 그래도 항상 `EXPLAIN ANALYZE`로 실제 실행 계획을 확인하는 습관이 중요하다.
+
+### 2.3 커버링 인덱스 (Covering Index)
+
+`SELECT` 절과 `WHERE`/`ORDER BY`에 쓰이는 모든 컬럼이 인덱스에 들어 있으면, 테이블 데이터 페이지를 랜덤 I/O로 다시 읽지 않고(Bookmark Lookup 제거) 인덱스만으로 결과를 끝낸다(`EXPLAIN`의 `Extra: Using index`).
+
+### 2.4 실행 계획(`EXPLAIN ANALYZE`) 핵심 점검
 
 ```sql
--- 복합 인덱스: (status, created_at)
-CREATE INDEX idx_products_status_created_at ON products(status, created_at DESC);
-
--- ✅ 인덱스 사용됨 (선행 컬럼 조건 있음)
-SELECT * FROM products
-WHERE status = 'ON_SALE' AND created_at > '2024-01-01';
-
-SELECT * FROM products
-WHERE status = 'ON_SALE';
-
--- ❌ 인덱스 사용 안됨 (선행 컬럼 조건 없음)
-SELECT * FROM products
-WHERE created_at > '2024-01-01';
--- status 조건 없이 created_at만 검색 → Full Scan
-```
-
-**복합 인덱스 설계 원칙:**
-
-```
-1. 등호(=) 조건 컬럼을 앞에
-2. 범위(>, <, BETWEEN) 조건 컬럼을 뒤에
-3. 카디널리티(고유값 수)가 높은 컬럼을 앞에
-
-예: WHERE status = 'ON_SALE' AND created_at > '2024-01-01'
-    인덱스: (status, created_at) ✅
-    인덱스: (created_at, status) ❌
-```
-
-### 2.5 인덱스의 단점
-
-```
-┌─────────────────────────────────┬───────────────────────────┐
-│  인덱스 장점                    │  인덱스 단점              │
-├─────────────────────────────────┼───────────────────────────┤
-│  SELECT 속도 향상               │  INSERT 속도 저하         │
-│  WHERE 조건 최적화              │  UPDATE 속도 저하         │
-│  ORDER BY 최적화                │  DELETE 속도 저하         │
-│                                 │  저장 공간 추가 필요       │
-└─────────────────────────────────┴───────────────────────────┘
-
-이유:
-데이터 변경 시 인덱스도 함께 업데이트해야 함
-인덱스가 많을수록 쓰기 작업 부담 증가
-
-권장:
-- 자주 조회하는 컬럼에만 인덱스
-- 쓰기가 많은 테이블은 인덱스 최소화
-- 사용하지 않는 인덱스는 삭제
-```
-
-### 2.6 실행 계획 (EXPLAIN)
-
-```sql
--- 쿼리 실행 계획 확인
-EXPLAIN SELECT * FROM products WHERE status = 'ON_SALE';
-
--- 결과 해석
-+----+-------------+----------+------+---------------------+
-| id | select_type | table    | type | key                 |
-+----+-------------+----------+------+---------------------+
-|  1 | SIMPLE      | products | ref  | idx_products_status |
-+----+-------------+----------+------+---------------------+
-
-type 값:
-- ALL: Full Table Scan ❌ (최악)
-- index: Full Index Scan
-- range: 인덱스 범위 스캔
-- ref: 인덱스 조회 ✅
-- eq_ref: 유니크 인덱스 조회 ✅ (최적)
-- const: 상수 조회 ✅ (최적)
-```
-
----
-
-## 3. 페이지네이션 최적화
-
-### 3.1 Offset 방식의 문제
-
-```sql
--- Offset 페이지네이션
-SELECT * FROM products ORDER BY created_at DESC LIMIT 20 OFFSET 0;     -- Page 1
-SELECT * FROM products ORDER BY created_at DESC LIMIT 20 OFFSET 20;    -- Page 2
-SELECT * FROM products ORDER BY created_at DESC LIMIT 20 OFFSET 19980; -- Page 1000
-```
-
-**문제점:**
-
-```
-Page 1 (OFFSET 0):
-┌────────────────────────────────────────────┐
-│ 20개 읽고 → 20개 반환                       │
-│ 처리 시간: 5ms                              │
-└────────────────────────────────────────────┘
-
-Page 1000 (OFFSET 19980):
-┌────────────────────────────────────────────┐
-│ 19,980개 읽고 → 버리고 → 20개 반환          │
-│ 처리 시간: 2,000ms ❌                       │
-└────────────────────────────────────────────┘
-
-→ OFFSET이 커질수록 성능이 선형적으로 저하
-→ 대용량 데이터에서 심각한 문제
-```
-
-### 3.2 커서 기반 페이지네이션 (Keyset Pagination)
-
-```sql
--- 첫 페이지
-SELECT * FROM products
-ORDER BY created_at DESC, id DESC
-LIMIT 21;  -- limit + 1 (다음 페이지 존재 여부 확인용)
-
--- 다음 페이지 (커서 = 마지막 항목의 created_at, id)
-SELECT * FROM products
-WHERE (created_at, id) < ('2024-01-15 10:30:00', 12345)
+EXPLAIN ANALYZE
+SELECT id, name, price, created_at
+FROM products
+WHERE status = 'ON_SALE'
 ORDER BY created_at DESC, id DESC
 LIMIT 21;
 ```
 
-**장점:**
+- `type`: `const` / `eq_ref` / `ref` / `range` 양호, **`ALL`(Full Table Scan) 경계**
+- `Extra`: `Using index`(커버링) 최적, **`Using filesort` / `Using temporary`가 대량 행에서 뜨면 인덱스 재설계**
 
+---
+
+## 3. 페이지네이션 최적화 (URL-safe 커서 기반)
+
+### 3.1 Offset 방식의 한계
+
+`LIMIT 20 OFFSET 19980`은 앞의 19,980건을 실제로 읽고 버린 뒤 20건을 돌려준다. 페이지가 깊어질수록 응답 시간이 선형으로 나빠지고, 조회 도중 새 글이 삽입되면 다음 페이지에서 중복·누락이 생긴다.
+
+### 3.2 커서 기반 페이지네이션 (Keyset Pagination)
+
+```sql
+SELECT *
+FROM products
+WHERE status = 'ON_SALE'
+  AND (created_at, id) < ('2026-01-15 10:30:00.000000', 12345)
+ORDER BY created_at DESC, id DESC
+LIMIT 21;
 ```
-Page 1:
-┌────────────────────────────────────────────┐
-│ 인덱스로 21개 읽고 → 20개 반환              │
-│ 처리 시간: 5ms                              │
-└────────────────────────────────────────────┘
 
-Page 1000:
-┌────────────────────────────────────────────┐
-│ 인덱스로 21개 읽고 → 20개 반환              │
-│ 처리 시간: 5ms ✅ (동일!)                   │
-└────────────────────────────────────────────┘
+복합 인덱스 `(status, created_at DESC, id DESC)`를 타므로 1페이지든 1,000페이지든 항상 21행만 읽고 끝낸다.
 
-→ 어떤 페이지든 일정한 성능
-```
+### 3.3 버그 없는 URL-safe Base64 커서 인코딩·디코딩
 
-### 3.3 커서 응답 구현
+> **흔한 치명 버그 주의**: `"${localDateTime}:$id"`처럼 구분자로 콜론(`:`)을 쓰면 `LocalDateTime.toString()` 자체에 콜론(`10:30:00`)이 들어 있어 `split(":")`가 즉시 깨진다. 또한 일반 Base64의 `+`, `/`, `=` 문자는 URL 쿼리 파라미터에서 깨진다.
+
+안전하게 **epoch millisecond + `|` 구분자 + `Base64.getUrlEncoder().withoutPadding()`**을 사용한다.
 
 ```kotlin
-// CursorPageResponse.kt
 data class CursorPageResponse<T>(
-    val content: List<T>,       // 실제 데이터
-    val nextCursor: String?,    // 다음 페이지 커서 (Base64 인코딩)
-    val hasNext: Boolean,       // 다음 페이지 존재 여부
-    val size: Int               // 현재 페이지 크기
+    val content: List<T>,
+    val nextCursor: String?,
+    val hasNext: Boolean,
+    val size: Int
 ) {
     companion object {
         fun <T> of(
-            content: List<T>,
+            fetched: List<T>,
             limit: Int,
-            cursorExtractor: (T) -> Pair<LocalDateTime, Long>
+            cursorExtractor: (T) -> Pair<Instant, Long>
         ): CursorPageResponse<T> {
-            // limit + 1개를 조회해서 hasNext 판단
-            val hasNext = content.size > limit
-            val resultContent = if (hasNext) content.dropLast(1) else content
-
-            val nextCursor = if (hasNext && resultContent.isNotEmpty()) {
-                val last = resultContent.last()
-                val (timestamp, id) = cursorExtractor(last)
+            val hasNext = fetched.size > limit
+            val items = if (hasNext) fetched.dropLast(1) else fetched
+            val nextCursor = if (hasNext && items.isNotEmpty()) {
+                val (timestamp, id) = cursorExtractor(items.last())
                 encodeCursor(timestamp, id)
             } else {
                 null
             }
-
-            return CursorPageResponse(
-                content = resultContent,
-                nextCursor = nextCursor,
-                hasNext = hasNext,
-                size = resultContent.size
-            )
+            return CursorPageResponse(items, nextCursor, hasNext, items.size)
         }
 
-        // 커서 인코딩: "2024-01-15T10:30:00:12345" → Base64
-        fun encodeCursor(timestamp: LocalDateTime, id: Long): String {
-            val cursorString = "${timestamp}:$id"
-            return Base64.getEncoder().encodeToString(cursorString.toByteArray())
+        fun encodeCursor(timestamp: Instant, id: Long): String {
+            val raw = "${timestamp.toEpochMilli()}|$id"
+            return Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(raw.toByteArray(StandardCharsets.UTF_8))
         }
 
-        // 커서 디코딩: Base64 → (timestamp, id)
-        fun decodeCursor(cursor: String): Pair<LocalDateTime, Long>? {
-            return try {
-                val decoded = String(Base64.getDecoder().decode(cursor))
-                val parts = decoded.split(":")
-                val timestamp = LocalDateTime.parse(parts[0])
-                val id = parts[1].toLong()
-                timestamp to id
-            } catch (e: Exception) {
-                null
-            }
-        }
+        fun decodeCursor(cursor: String): Pair<Instant, Long>? = runCatching {
+            val decoded = String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8)
+            val parts = decoded.split("|")
+            require(parts.size == 2)
+            Instant.ofEpochMilli(parts[0].toLong()) to parts[1].toLong()
+        }.getOrNull()
     }
 }
 ```
 
-### 3.4 커서 쿼리 구현 (QueryDSL)
+### 3.4 QueryDSL 7 커서 조회 구현
 
 ```kotlin
-// ProductJpaRepositoryImpl.kt
 override fun searchWithCursor(
     keyword: String?,
     categoryId: Long?,
     status: ProductStatus?,
-    cursor: LocalDateTime?,
+    cursorTime: Instant?,
     cursorId: Long?,
     limit: Int
-): List<Product> {
-    val query = queryFactory
+): List<Product> =
+    queryFactory
         .selectFrom(product)
         .where(
             keywordContains(keyword),
             categoryIdEq(categoryId),
             statusEq(status),
-            cursorCondition(cursor, cursorId)  // 커서 조건
+            cursorCondition(cursorTime, cursorId)
         )
         .orderBy(product.createdAt.desc(), product.id.desc())
-        .limit(limit.toLong() + 1)  // limit + 1
+        .limit(limit.toLong() + 1)
+        .fetch()
 
-    return query.fetch()
-}
-
-// 커서 조건: (created_at, id) < (cursor_time, cursor_id)
-private fun cursorCondition(cursor: LocalDateTime?, cursorId: Long?): BooleanExpression? {
-    if (cursor == null || cursorId == null) return null
-
-    return product.createdAt.lt(cursor)
-        .or(product.createdAt.eq(cursor).and(product.id.lt(cursorId)))
+private fun cursorCondition(cursorTime: Instant?, cursorId: Long?): BooleanExpression? {
+    if (cursorTime == null || cursorId == null) return null
+    return product.createdAt.lt(cursorTime)
+        .or(product.createdAt.eq(cursorTime).and(product.id.lt(cursorId)))
 }
 ```
 
-### 3.5 API 응답 예시
-
-```json
-// GET /api/v1/products/cursor?limit=5
-
-// 첫 페이지
-{
-  "content": [
-    {"id": 100, "name": "상품100", "createdAt": "2024-01-15T10:30:00"},
-    {"id": 99, "name": "상품99", "createdAt": "2024-01-15T10:25:00"},
-    {"id": 98, "name": "상품98", "createdAt": "2024-01-15T10:20:00"},
-    {"id": 97, "name": "상품97", "createdAt": "2024-01-15T10:15:00"},
-    {"id": 96, "name": "상품96", "createdAt": "2024-01-15T10:10:00"}
-  ],
-  "nextCursor": "MjAyNC0wMS0xNVQxMDoxMDowMDo5Ng==",
-  "hasNext": true,
-  "size": 5
-}
-
-// 다음 페이지: GET /api/v1/products/cursor?limit=5&cursor=MjAyNC0wMS0xNVQxMDoxMDowMDo5Ng==
-{
-  "content": [
-    {"id": 95, "name": "상품95", "createdAt": "2024-01-15T10:05:00"},
-    ...
-  ],
-  "nextCursor": "...",
-  "hasNext": true,
-  "size": 5
-}
-```
-
-### 3.6 Offset vs Cursor 비교
-
-| 항목 | Offset | Cursor |
-|------|--------|--------|
-| **성능** | 페이지가 깊어질수록 느림 | 항상 일정 |
-| **데이터 일관성** | 중간에 데이터 추가/삭제 시 중복/누락 | 일관성 유지 |
-| **특정 페이지 이동** | 가능 (page=5) | 불가능 |
-| **구현 복잡도** | 간단 | 상대적으로 복잡 |
-| **사용 사례** | 관리자 페이지, 소규모 데이터 | 무한 스크롤, 대용량 데이터 |
+| 항목 | Offset | Cursor (Keyset) |
+|------|--------|-----------------|
+| **깊은 페이지 성능** | 선형 저하 | 항상 일정 (`O(log N)`) |
+| **실시간 데이터 정합성** | 삽입·삭제 시 중복/누락 | 일관성 유지 |
+| **임의 페이지 점프(`page=5`)** | 가능 | 불가 |
+| **적합한 화면** | 백오피스·관리자 테이블 | 상품 피드, 무한 스크롤, 모바일 목록 |
 
 ---
 
-## 4. Read Replica (읽기 복제본)
+## 4. Read Replica (읽기/쓰기 분리와 복제 지연)
 
-### 4.1 읽기/쓰기 분리가 필요한 이유
+### 4.1 `LazyConnectionDataSourceProxy`가 필수인 이유
 
-```
-일반적인 웹 서비스 트래픽 패턴:
-
-읽기 : 쓰기 = 9 : 1 (또는 더 극단적)
-
-┌─────────────────────────────────────────────────────────┐
-│                      단일 DB                            │
-│                                                         │
-│   [읽기 90%] ──────────┐                               │
-│                        ▼                               │
-│                 ┌──────────────┐                       │
-│                 │   Primary    │ ← 병목!               │
-│                 │   Database   │                       │
-│                 └──────────────┘                       │
-│                        ▲                               │
-│   [쓰기 10%] ──────────┘                               │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-
-→ 읽기 요청이 쓰기 성능에 영향
-→ 단일 DB가 모든 부하 처리
-```
-
-### 4.2 Read Replica 아키텍처
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                      Read Replica 구성                  │
-│                                                         │
-│                    ┌──────────────┐                    │
-│   [쓰기 10%] ────▶ │   Primary    │                    │
-│                    │   (Master)   │                    │
-│                    └──────┬───────┘                    │
-│                           │                             │
-│                    비동기 복제                          │
-│                           │                             │
-│              ┌────────────┼────────────┐               │
-│              ▼            ▼            ▼               │
-│       ┌──────────┐ ┌──────────┐ ┌──────────┐         │
-│       │ Replica1 │ │ Replica2 │ │ Replica3 │         │
-│       └──────────┘ └──────────┘ └──────────┘         │
-│              ▲            ▲            ▲               │
-│              └────────────┼────────────┘               │
-│                           │                             │
-│   [읽기 90%] ─────────────┘                            │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-
-장점:
-- 읽기 부하 분산
-- Primary는 쓰기에 집중
-- Replica 추가로 읽기 확장 용이
-```
-
-### 4.3 Routing DataSource 구현
+Spring `@Transactional`은 기본 DataSource를 쓰면 메서드 진입 시점에 **트랜잭션의 `readOnly` 속성이 확정되기 전에 커넥션을 미리 획득**해 버려, 모든 요청이 Primary로만 빠지는 버그가 난다. 반드시 `LazyConnectionDataSourceProxy`로 감싸 실제 SQL 실행 직전에 `TransactionSynchronizationManager.isCurrentTransactionReadOnly()`를 평가하게 만든다.
 
 ```kotlin
-// DataSourceConfig.kt
+enum class DataSourceType { PRIMARY, REPLICA }
+
+class ReplicationRoutingDataSource : AbstractRoutingDataSource() {
+    override fun determineCurrentLookupKey(): Any =
+        if (TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            DataSourceType.REPLICA
+        } else {
+            DataSourceType.PRIMARY
+        }
+}
+
 @Configuration
 @Profile("prod")
 @ConditionalOnProperty(name = ["spring.datasource.replica.enabled"], havingValue = "true")
 class DataSourceConfig {
 
-    // Primary DataSource (쓰기용)
     @Bean
     @ConfigurationProperties(prefix = "spring.datasource.primary")
-    fun primaryDataSource(): DataSource {
-        return DataSourceBuilder.create().build()
-    }
+    fun primaryDataSource(): DataSource =
+        DataSourceBuilder.create().type(HikariDataSource::class.java).build()
 
-    // Replica DataSource (읽기용)
     @Bean
     @ConfigurationProperties(prefix = "spring.datasource.replica")
-    fun replicaDataSource(): DataSource {
-        return DataSourceBuilder.create().build()
-    }
+    fun replicaDataSource(): DataSource =
+        DataSourceBuilder.create().type(HikariDataSource::class.java).build()
 
-    // Routing DataSource (자동 라우팅)
     @Bean
     fun routingDataSource(
         @Qualifier("primaryDataSource") primaryDataSource: DataSource,
         @Qualifier("replicaDataSource") replicaDataSource: DataSource
-    ): DataSource {
-        val routingDataSource = ReplicationRoutingDataSource()
-
-        val dataSourceMap = mapOf<Any, Any>(
-            DataSourceType.PRIMARY to primaryDataSource,
-            DataSourceType.REPLICA to replicaDataSource
+    ): DataSource = ReplicationRoutingDataSource().apply {
+        setTargetDataSources(
+            mapOf(
+                DataSourceType.PRIMARY to primaryDataSource,
+                DataSourceType.REPLICA to replicaDataSource
+            )
         )
-
-        routingDataSource.setTargetDataSources(dataSourceMap)
-        routingDataSource.setDefaultTargetDataSource(primaryDataSource)
-
-        return routingDataSource
+        setDefaultTargetDataSource(primaryDataSource)
+        afterPropertiesSet()
     }
 
     @Primary
     @Bean
-    fun dataSource(@Qualifier("routingDataSource") routingDataSource: DataSource): DataSource {
-        return LazyConnectionDataSourceProxy(routingDataSource)
-    }
-}
-
-// 라우팅 결정 로직
-class ReplicationRoutingDataSource : AbstractRoutingDataSource() {
-    override fun determineCurrentLookupKey(): Any {
-        // readOnly 트랜잭션이면 Replica, 아니면 Primary
-        return if (TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
-            DataSourceType.REPLICA
-        } else {
-            DataSourceType.PRIMARY
-        }
-    }
+    fun dataSource(@Qualifier("routingDataSource") routingDataSource: DataSource): DataSource =
+        LazyConnectionDataSourceProxy(routingDataSource)
 }
 ```
 
-### 4.4 @Transactional(readOnly = true)의 역할
+### 4.2 Replication Lag (복제 지연) 실무 대응 (Read-Your-Writes)
 
-```kotlin
-@Service
-@Transactional(readOnly = true)  // 기본: Replica 사용
-class ProductService {
+Primary에 주문을 INSERT한 직후 10ms 뒤에 사용자가 "내 주문 상세"를 조회하면, 아직 비동기 복제가 끝나지 않은 Replica에서 `404 Not Found`가 날 수 있다.
 
-    // 읽기 전용 → Replica로 라우팅
-    fun getProduct(id: Long): ProductResponse {
-        return productRepository.findById(id)
-    }
-
-    // 읽기 전용 → Replica로 라우팅
-    fun searchProducts(request: SearchRequest): Page<ProductResponse> {
-        return productRepository.search(request)
-    }
-
-    @Transactional  // 쓰기 → Primary로 라우팅
-    fun createProduct(request: CreateProductRequest): ProductResponse {
-        return productRepository.save(Product(...))
-    }
-
-    @Transactional  // 쓰기 → Primary로 라우팅
-    fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
-        val product = productRepository.findById(id)
-        product.update(request)
-        return productRepository.save(product)
-    }
-}
-```
-
-### 4.5 Replication Lag (복제 지연) 문제
-
-```
-문제 상황:
-┌─────────────────────────────────────────────────────────┐
-│                                                         │
-│  T=0ms:  Primary에 주문 저장 (INSERT)                   │
-│  T=5ms:  "주문 완료" 응답 → 사용자에게 반환               │
-│  T=10ms: 사용자가 "내 주문 조회" 클릭                    │
-│  T=15ms: Replica에서 조회 → 아직 복제 안 됨! ❌          │
-│                                                         │
-│  사용자: "방금 주문했는데 안 보여요!"                     │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-**해결 방법:**
-
-```kotlin
-// 1. 쓰기 직후 조회는 Primary 사용
-@Transactional  // readOnly 아님 → Primary
-fun createOrderAndGet(request: CreateOrderRequest): OrderResponse {
-    val order = orderRepository.save(Order(...))
-    // 같은 트랜잭션 내에서 조회 → Primary에서 읽음
-    return OrderResponse.from(order)
-}
-
-// 2. Session Affinity (세션 고정)
-// 쓰기 후 일정 시간 동안 같은 사용자는 Primary에서 읽기
-
-// 3. 명시적 Primary 읽기
-@Transactional(readOnly = false)  // Primary 강제
-fun getRecentOrder(userId: Long): OrderResponse {
-    return orderRepository.findTopByUserIdOrderByCreatedAtDesc(userId)
-}
-
-// 4. 최종 일관성(Eventual Consistency) 허용
-// UI에서 "잠시 후 반영됩니다" 안내
-```
+- **쓰기 직후 반환**: 생성 API 응답에 결과를 직접 담아 불필요한 재조회를 없앤다.
+- **중요 직후 조회는 Primary 명시**: 결제 완료 확인·주문 직후 조회 API는 `@Transactional(readOnly = false)`로 Primary에 라우팅한다.
+- **복제 지연 모니터링**: `Seconds_Behind_Source`(MySQL 8.4) / `AuroraReplicaLag`가 임계치를 넘으면 경보를 울린다.
 
 ---
 
-## 5. N+1 문제
+## 5. N+1 문제와 컬렉션 페이징 함정
 
-### 5.1 N+1 문제란?
+### 5.1 N+1 해결 전략 3종
 
-```kotlin
-// Order 조회
-val orders = orderRepository.findByBuyerId(buyerId)  // 쿼리 1번
-
-// 각 Order의 OrderItem 조회
-orders.forEach { order ->
-    val items = order.orderItems  // 쿼리 N번 (Lazy Loading)
-    items.forEach { println(it.productName) }
-}
-
-// 총 쿼리: 1 + N번 (orders가 100개면 101번!)
-```
-
-```sql
--- 실제 발생하는 쿼리
-SELECT * FROM orders WHERE buyer_id = 1;
-SELECT * FROM order_items WHERE order_id = 1;
-SELECT * FROM order_items WHERE order_id = 2;
-SELECT * FROM order_items WHERE order_id = 3;
-... (100번 더!)
-```
-
-### 5.2 해결: Fetch Join
-
-```kotlin
-// JPQL Fetch Join
-@Query("SELECT o FROM Order o JOIN FETCH o.orderItems WHERE o.buyer.id = :buyerId")
-fun findByBuyerIdWithItems(buyerId: Long): List<Order>
-
-// QueryDSL Fetch Join
-fun findByBuyerIdWithItems(buyerId: Long): List<Order> {
-    return queryFactory
-        .selectFrom(order)
-        .join(order.orderItems, orderItem).fetchJoin()
-        .where(order.buyer.id.eq(buyerId))
-        .fetch()
-}
-
-// 총 쿼리: 1번!
-```
-
-```sql
--- 단일 쿼리로 해결
-SELECT o.*, oi.* FROM orders o
-JOIN order_items oi ON o.id = oi.order_id
-WHERE o.buyer_id = 1;
-```
-
-### 5.3 @EntityGraph
-
-```kotlin
-@EntityGraph(attributePaths = ["orderItems", "orderItems.product"])
-fun findByBuyerId(buyerId: Long): List<Order>
-```
-
-### 5.4 Batch Size 설정
+- **Fetch Join (`JOIN FETCH`)**: `@ManyToOne` / `@OneToOne` 연관이나 페이징 없는 단일 컬렉션 조회를 쿼리 1번으로 끝낸다.
+- **`@EntityGraph`**: Spring Data JPA 메서드 위에 선언적으로 연관 경로를 지정한다.
+- **`default_batch_fetch_size: 100`**: 전역 기본 설정으로 두면 컬렉션 지연 로딩이 `IN (?, ?, ...)` 배치 쿼리로 묶여 N+1이 `1 + 1`로 줄어든다.
 
 ```yaml
-# application.yml
 spring:
   jpa:
     properties:
@@ -673,158 +290,66 @@ spring:
         default_batch_fetch_size: 100
 ```
 
-```
-Before (N+1):
-SELECT * FROM orders WHERE buyer_id = 1;
-SELECT * FROM order_items WHERE order_id = 1;
-SELECT * FROM order_items WHERE order_id = 2;
-SELECT * FROM order_items WHERE order_id = 3;
-... (100번)
+### 5.2 컬렉션 `JOIN FETCH` + `Pageable` 메모리 페이징 경고
 
-After (Batch):
-SELECT * FROM orders WHERE buyer_id = 1;
-SELECT * FROM order_items WHERE order_id IN (1,2,3,...,100);
-... (2번!)
-```
+`@OneToMany` 컬렉션을 `JOIN FETCH`하면서 `Pageable`을 넘기면 Hibernate가 DB에 `LIMIT`을 걸지 못하고 **전체 행을 JVM 메모리에 올려 페이징(`HHH90003004`)**하다가 OOM을 일으킨다.
 
-### 5.5 N+1 해결 전략 비교
-
-| 전략 | 장점 | 단점 | 사용 시점 |
-|------|------|------|----------|
-| **Fetch Join** | 1번 쿼리로 해결 | 페이징 불가 | 컬렉션 1개 |
-| **@EntityGraph** | 선언적, 간편 | 동적 조회 어려움 | 정적 조회 |
-| **Batch Size** | 전역 설정 | 완전한 해결 아님 | 기본 설정 |
+- **해법 1**: `@ManyToOne`만 `JOIN FETCH`하고, `@OneToMany` 컬렉션은 `default_batch_fetch_size: 100`으로 `IN` 배치 조회한다.
+- **해법 2**: 1차 쿼리로 커버링 인덱스를 타서 페이징된 `order.id` 20개만 뽑고, 2차 쿼리에서 `WHERE o.id IN (:ids)` + `JOIN FETCH`로 본문을 채운다.
 
 ---
 
-## 6. FAQ (면접 대비)
+## 6. 쿼리 도구 선택 (QueryDSL 7 KSP vs jOOQ vs Kotlin JDSL)
 
-### Q1. 인덱스는 많을수록 좋은가요?
+2026년 Spring Boot 4 + Kotlin 2.x 생태계에서는 레거시 `com.querydsl:5.0.0` + `kapt` 대신 아래 세 가지 중 팀 성향에 맞춰 고른다.
 
-**아니요.** 인덱스가 많으면:
-- INSERT, UPDATE, DELETE 시 인덱스도 업데이트 필요 → 쓰기 성능 저하
-- 인덱스 저장 공간 필요
-- 옵티마이저가 잘못된 인덱스 선택 가능성
-
-**권장:**
-- 자주 조회하는 컬럼에만 생성
-- 사용하지 않는 인덱스는 삭제
-- 복합 인덱스로 여러 조건 커버
-
-### Q2. 복합 인덱스의 컬럼 순서는 어떻게 결정하나요?
-
-```
-1. 등호(=) 조건 컬럼을 앞에
-2. 범위 조건 컬럼을 뒤에
-3. 카디널리티가 높은 컬럼을 앞에
-
-예: WHERE status = 'ON_SALE' AND price > 10000 AND category_id = 5
-권장 순서: (status, category_id, price)
-```
-
-### Q3. Offset 페이지네이션의 문제점은?
-
-- OFFSET이 커질수록 선형적 성능 저하 (19980개 읽고 버림)
-- 데이터 변경 시 중복/누락 발생 가능
-- 해결책: 커서 기반 페이지네이션
-
-### Q4. Read Replica의 복제 지연(Replication Lag)은 어떻게 처리하나요?
-
-```
-1. 쓰기 직후 조회는 Primary에서 (같은 트랜잭션)
-2. 세션 고정 (일정 시간 Primary 유지)
-3. 중요한 조회는 명시적으로 Primary 지정
-4. 최종 일관성(Eventual Consistency) 허용
-```
-
-### Q5. N+1 문제란 무엇이고 어떻게 해결하나요?
-
-연관 엔티티를 조회할 때 N번의 추가 쿼리가 발생하는 문제
-
-**해결책:**
-- Fetch Join: `JOIN FETCH`
-- @EntityGraph
-- Batch Size 설정
+| 도구 | 코드 생성 | 강점 | 적합한 상황 |
+|------|----------|------|------------|
+| **OpenFeign QueryDSL 7 + KSP** | KSP (`Q` 클래스) | JPA 엔티티 기반 동적 `WHERE`·정렬에 가장 친숙, `kapt` 제거 | 기존 JPA/QueryDSL 팀, CRUD + 동적 검색 중심 |
+| **jOOQ** | DB 스키마 기반 코드 생성 | CTE, 윈도우 함수, `SKIP LOCKED`, Upsert 등 SQL 100% 제어 + 컴파일 타임 검증 | 복잡한 통계·정산·대용량 리포트 쿼리가 많은 팀 |
+| **Kotlin JDSL** | 없음 (런타임 Kotlin DSL) | KSP/코드 생성 없이 순수 Kotlin 문법으로 JPA 쿼리 작성 | 빌드 단순성을 중시하는 Kotlin 팀 |
 
 ---
 
-## 7. 프로젝트 파일 구조
+## 7. 실무에서는? 오픈소스 vs 클라우드·상용 매니지드
 
-```
-marketplace/
-├── marketplace-api/
-│   └── src/main/
-│       ├── kotlin/.../
-│       │   ├── common/
-│       │   │   └── CursorPageResponse.kt     # 커서 응답
-│       │   ├── config/
-│       │   │   └── DataSourceConfig.kt       # Read Replica 라우팅
-│       │   └── product/
-│       │       └── ProductController.kt      # 커서 API
-│       │
-│       └── resources/
-│           └── db/migration/
-│               └── V2__add_indexes.sql       # 인덱스 DDL
-│
-└── marketplace-infra/
-    └── src/main/kotlin/.../
-        └── ProductJpaRepositoryImpl.kt       # 커서 쿼리 구현
-```
+| 영역 | 오픈소스 직접 운영 | 클라우드·상용 매니지드 대안 | 실무 선택 기준 |
+|------|------|------|------|
+| **RDB & Read Replica** | Self-hosted MySQL 8.4 / PG 18 | **Amazon Aurora** (MySQL / PostgreSQL) | Aurora는 스토리지 계층을 공유해 복제 지연이 보통 10~20ms 수준으로 매우 낮고, **Reader Endpoint**가 여러 Replica 부하를 자동 분산한다. |
+| **커넥션 풀링 · Failover** | 앱 HikariCP 단독 | **AWS RDS Proxy** | Pod가 수십 개로 오토스케일링하거나 Virtual Threads·Lambda를 쓸 때 DB 커넥션 폭증을 흡수하고 Failover 중단 시간을 크게 줄인다. |
+| **슬로우 쿼리 · 락 분석** | `slow_query_log`, `EXPLAIN ANALYZE` | **AWS Performance Insights**, **Datadog DBM** | 락 대기 이벤트, 쿼리별 DB Load, 실행 계획 변화, 애플리케이션 트레이스 연결까지 한 화면에서 원인 추적할 수 있다. |
 
 ---
 
-## 8. 실습
+## 8. FAQ (면접 대비)
 
-```bash
-# 1. 쿼리 실행 계획 확인
-# H2 Console (http://localhost:8080/h2-console)
-EXPLAIN SELECT * FROM products WHERE status = 'ON_SALE';
+### Q1. 인덱스는 많을수록 좋은가?
 
-# 2. 커서 페이지네이션 테스트
-# 첫 페이지
-curl "http://localhost:8080/api/v1/products/cursor?limit=5"
+아니다. 테이블 쓰기(`INSERT`/`UPDATE`/`DELETE`)마다 모든 인덱스를 갱신해야 하므로 쓰기 성능과 저장 공간이 나빠진다. 실행 계획에 실제로 쓰이는 최소한의 복합 인덱스만 유지하고 중복·미사용 인덱스는 정리한다.
 
-# 다음 페이지 (nextCursor 값 사용)
-curl "http://localhost:8080/api/v1/products/cursor?limit=5&cursor=<NEXT_CURSOR>"
+### Q2. 복합 인덱스 컬럼 순서 원칙은?
 
-# 3. 인덱스 목록 확인 (MySQL)
-SHOW INDEX FROM products;
-```
+등호(`=`) 조건을 앞에, 범위(`>`, `<`)·정렬(`ORDER BY`) 컬럼을 뒤에 두며, 동등 조건끼리는 선택도(카디널리티)가 높은 컬럼을 앞에 배치한다.
+
+### Q3. 컬렉션 Fetch Join에 페이징을 걸면 왜 위험한가?
+
+1:N 조인으로 행 수가 늘어나므로 DB `LIMIT`이 엔티티 개수를 보장하지 못한다. Hibernate가 전체 결과를 메모리에 올린 뒤 잘라내어 OOM 위험이 크므로, `default_batch_fetch_size` 또는 2-step ID 페이징으로 분리한다.
 
 ---
 
 ## 정리
 
-### 기법별 비교
-
-| 기법 | 목적 | 적용 시점 |
-|------|------|----------|
-| **인덱스** | 조회 성능 향상 | 자주 검색하는 컬럼 |
-| **복합 인덱스** | 다중 조건 최적화 | WHERE 조건이 여러 개일 때 |
-| **커서 페이지네이션** | 대용량 목록 처리 | 무한 스크롤, 대량 데이터 |
-| **Read Replica** | 읽기 부하 분산 | 읽기:쓰기 비율이 높을 때 |
-| **Fetch Join** | N+1 문제 해결 | 연관 엔티티 함께 조회 시 |
-
-### N+1 해결 전략
-
-| 전략 | 장점 | 단점 | 사용 시점 |
-|------|------|------|----------|
-| **Fetch Join** | 1번 쿼리로 해결 | 페이징 불가 | 컬렉션 1개 |
-| **@EntityGraph** | 선언적, 간편 | 동적 조회 어려움 | 정적 조회 |
-| **Batch Size** | 전역 설정 | 완전한 해결 아님 | 기본 설정 |
-
 ### Quick Checklist
 
-- [ ] 자주 조회하는 컬럼에 인덱스가 있는가?
-- [ ] 복합 인덱스의 컬럼 순서가 올바른가? (등호 → 범위)
-- [ ] 대용량 목록에 커서 페이지네이션을 사용하는가?
-- [ ] 읽기 전용 트랜잭션에 `readOnly = true`가 설정되어 있는가?
-- [ ] N+1 문제가 발생하는 쿼리가 없는가?
-- [ ] 사용하지 않는 인덱스가 있지 않은가?
-- [ ] EXPLAIN으로 쿼리 실행 계획을 확인했는가?
+- [ ] 선행 컬럼 중복 인덱스를 제거하고 커서 정렬에 맞는 복합 인덱스(`status, created_at DESC, id DESC`)를 설계했는가?
+- [ ] `EXPLAIN ANALYZE`로 `ALL`(Full Table Scan)과 대량 `Using filesort`가 없는지 확인했는가?
+- [ ] 커서 인코딩이 콜론(`:`) 충돌과 URL 특수문자 깨짐을 피하는 URL-safe Base64 형식인가?
+- [ ] Read Replica 라우팅에 `LazyConnectionDataSourceProxy`를 감싸고 `Read-Your-Writes` 구간을 분리했는가?
+- [ ] `default_batch_fetch_size`를 설정하고 컬렉션 `JOIN FETCH` + `Pageable` 조합을 피했는가?
+- [ ] 슬로우 쿼리와 복제 지연을 Performance Insights / Datadog DBM으로 모니터링하는가?
 
 ---
 
-다음 편에서는 **모니터링과 옵저버빌리티** 에 대해 다룹니다.
+다음 편에서는 **옵저버빌리티: OpenTelemetry · Prometheus · Grafana · Kubernetes Probes**를 다룬다.
 
-👉 [다음: 6편 - 모니터링](/blog/springboot-practical-guide-6)
+👉 [다음: 6편 - 모니터링과 옵저버빌리티](/blog/springboot-practical-guide-6)

@@ -1,10 +1,10 @@
 ---
-title: "Spring Boot Practical Guide Part 4: Resilience Patterns"
-description: "Building fault-tolerant systems with Circuit Breaker, Rate Limiter, and Bulkhead"
+title: "Spring Boot Practical Guide Part 4: Resilience Patterns and Fault Isolation"
+description: "Production resilience on Spring Boot 4 covering accurate Resilience4j aspect ordering, Spring Framework 7 native @Retryable & @ConcurrencyLimit, fallback exception traps, and AWS WAF/Envoy/Datadog boundaries"
 pubDate: "2026-01-25T13:00:00+09:00"
 lang: en
 tags: ["Spring Boot", "Resilience4j", "Circuit Breaker", "Backend", "Practical Guide"]
-heroImage: "../../../assets/PracticalGuideSeries.png"
+heroImage: "../../../assets/SpringBootPracticalGuide4.png"
 ---
 
 ## Series Navigation
@@ -17,1023 +17,321 @@ heroImage: "../../../assets/PracticalGuideSeries.png"
 
 ## Introduction
 
-In distributed systems, failures are inevitable. What matters is ensuring that **the entire system does not go down** when a failure occurs. In this part, we cover failure response patterns using Resilience4j.
+Network hiccups, slow payment gateways, and transient database outages are guaranteed in distributed systems. The difference between a minor blip and a site-wide outage is **fault isolation and fast failure**.
 
-**Topics covered in Part 4:**
-- Preventing failure propagation with Circuit Breaker
-- Blocking excessive requests with Rate Limiter
-- Isolating resources with Bulkhead
-- Handling transient failures with Retry
-- Pattern combinations and Fallback strategies
+This guide covers **Resilience4j** alongside **Spring Framework 7 / Spring Boot 4 native resilience (`@Retryable`, `@ConcurrencyLimit`)**, highlighting the real production traps—default aspect ordering, fallback exception swallowing, and retry storms—plus where **AWS WAF, API Gateway, Envoy, and Datadog** fit.
 
 ### Table of Contents
 
-- [Why Are Resilience Patterns Needed?](#1-why-are-resilience-patterns-needed)
-- [Circuit Breaker Pattern](#2-circuit-breaker-pattern)
-- [Rate Limiter](#3-rate-limiter)
-- [Bulkhead Pattern](#4-bulkhead-pattern)
-- [Retry Pattern](#5-retry-pattern)
-- [Pattern Combinations](#6-pattern-combinations)
-- [Fallback Strategies](#7-fallback-strategies)
-- [Monitoring](#8-monitoring)
-- [Configuration Tuning Guide](#9-configuration-tuning-guide)
-- [FAQ](#10-faq-interview-prep)
+- [1. Why Resilience Patterns Matter](#1-why-resilience-patterns-matter)
+- [2. Circuit Breaker Pattern](#2-circuit-breaker-pattern)
+- [3. Rate Limiter](#3-rate-limiter)
+- [4. Bulkhead Pattern and Virtual Threads](#4-bulkhead-pattern-and-virtual-threads)
+- [5. Retry Pattern and Spring Framework 7 Native Resilience](#5-retry-pattern-and-spring-framework-7-native-resilience)
+- [6. Pattern Composition and Accurate Aspect Order](#6-pattern-composition-and-accurate-aspect-order)
+- [7. Fallback Strategies and Exception Traps](#7-fallback-strategies-and-exception-traps)
+- [8. Monitoring and Cloud / Infrastructure Boundaries](#8-monitoring-and-cloud--infrastructure-boundaries)
+- [9. FAQ (Interview Prep)](#9-faq-interview-prep)
 - [Summary](#summary)
 
 ---
 
-## 1. Why Are Resilience Patterns Needed?
+## 1. Why Resilience Patterns Matter
 
-### 1.1 The Reality of Distributed Systems
-
-```
-Microservice Environment:
-
-[Client] ──▶ [API Gateway] ──▶ [OrderService]
-                                     │
-                   ┌─────────────────┼─────────────────┐
-                   ▼                 ▼                 ▼
-            [PaymentService]  [InventoryService]  [EmailService]
-                   │                 │                 │
-                   ▼                 ▼                 ▼
-            [External PG]        [DB]           [SMTP Server]
-
-→ What happens if any one of these slows down or dies?
-```
-
-**Failures are guaranteed to happen:**
-
-| Failure Type | Example | Frequency |
-|----------|------|----------|
-| Network Latency | Timeouts, packet loss | Very common |
-| Service Down | OOM, deployment failure | Common |
-| Dependency Failure | DB connection pool exhaustion, external API down | Common |
-| Resource Exhaustion | CPU 100%, disk full | Occasional |
-
-### 1.2 Cascading Failure
-
-```
-1. EmailService becomes slow (5s response time)
-
-2. OrderService waits when calling EmailService
-   ┌─────────────────────────────────────────┐
-   │ OrderService Thread Pool (20 threads)   │
-   │                                         │
-   │ [Wait] [Wait] [Wait] [Wait] [Wait]      │
-   │ [Wait] [Wait] [Wait] [Wait] [Wait]      │
-   │ [Wait] [Wait] [Wait] [Wait] [Wait]      │
-   │ [Wait] [Wait] [Wait] [Wait] [Wait]      │
-   │                                         │
-   │ → All threads waiting for EmailService  │
-   └─────────────────────────────────────────┘
-
-3. Cannot process new order requests → OrderService goes down too
-
-4. Other services depending on OrderService are also affected
-
-→ A single slow service brings down the entire system
-```
-
-### 1.3 Goals of Resilience Patterns
-
-| Goal | Description |
-|------|------|
-| **Fault Isolation** | A failure in one service does not propagate to others |
-| **Fast Failure** | A quick error is better than a slow response |
-| **Graceful Degradation** | Core functionality works even if some features are unavailable |
-| **Automatic Recovery** | Automatically restores when the failed service recovers |
+When a downstream dependency slows from 50ms to 5s, worker threads and connection pools fill with waiting requests, cascading into unrelated endpoints. Resilience patterns enforce four properties: **fault isolation**, **fast fail**, **graceful degradation**, and **automatic recovery**.
 
 ---
 
 ## 2. Circuit Breaker Pattern
 
-### 2.1 Named After an Electrical Circuit Breaker
+### 2.1 Three-State Machine
 
 ```
-Real electrical circuit breaker:
-Overcurrent detected → Breaker trips → Prevents fire
-
-Software Circuit Breaker:
-Failure detected → Calls blocked → System protected
-```
-
-### 2.2 Three States
-
-```
-                  Failure rate < threshold
+                 Failure rate < threshold
               ┌───────────────────┐
-              │                   │
-              ▼                   │
-         ┌─────────┐              │
-         │ CLOSED  │──────────────┘
-         │ (Normal) │
-         └────┬────┘
-              │ Failure rate >= threshold
-              ▼
-         ┌─────────┐
-         │  OPEN   │ ← All requests fail immediately
-         │(Blocked) │
-         └────┬────┘
-              │ Wait duration elapsed
-              ▼
-         ┌─────────┐
-         │HALF-OPEN│ ← Only some requests allowed
-         │ (Test)   │
-         └────┬────┘
-              │
-      ┌───────┴───────┐
-      │               │
-  High success    Continued
-     rate          failures
-      │               │
-      ▼               ▼
-   CLOSED           OPEN
+              │                   ▼
+              │              ┌─────────┐
+              └──────────────┤ CLOSED  │ (normal traffic)
+                             └────┬────┘
+                                  │ failure / slow-call rate >= threshold
+                                  ▼
+                             ┌─────────┐
+                             │  OPEN   │ (immediate CallNotPermittedException)
+                             └────┬────┘
+                                  │ wait-duration elapsed
+                                  ▼
+                             ┌─────────┐
+                             │HALF-OPEN│ (probe subset of calls)
+                             └────┬────┘
+                          ┌───────┴───────┐
+                       healthy          failing
+                          ▼               ▼
+                       CLOSED           OPEN
 ```
 
-### 2.3 Project Configuration
+### 2.2 Configuration (`minimum-number-of-calls` Matters)
 
 ```yaml
-# application.yml
 resilience4j:
   circuitbreaker:
     instances:
-      orderService:
-        sliding-window-size: 10           # Based on the last 10 requests
-        failure-rate-threshold: 50        # OPEN when 50% or more fail
-        wait-duration-in-open-state: 10s  # HALF-OPEN after 10 seconds
-        permitted-number-of-calls-in-half-open-state: 3  # 3 test requests
-        slow-call-duration-threshold: 2s  # Calls over 2s are considered slow
-        slow-call-rate-threshold: 50      # OPEN when 50% or more are slow
+      paymentGateway:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+        slow-call-duration-threshold: 2s
+        slow-call-rate-threshold: 50
         ignore-exceptions:
-          - com.example.marketplace.common.BusinessException  # Ignore business exceptions
+          - com.example.marketplace.common.BusinessException
 ```
 
-**Configuration explained:**
+Always pair Circuit Breakers with tight `RestClient` connect/read timeouts (e.g., 1s / 3s); without timeouts, hung sockets never complete and never trip the breaker.
 
-| Setting | Meaning |
-|------|------|
-| `sliding-window-size: 10` | Tracks success/failure of the last 10 requests |
-| `failure-rate-threshold: 50` | Trips when 5 or more out of 10 fail |
-| `wait-duration-in-open-state: 10s` | Tests after 10 seconds of being tripped |
-| `slow-call-duration-threshold: 2s` | Calls exceeding 2s are considered "slow" |
-| `ignore-exceptions` | BusinessException is not counted as a failure |
-
-### 2.4 Code Implementation
+### 2.3 Usage with Narrowed Fallback
 
 ```kotlin
-// OrderService.kt
-@CircuitBreaker(name = "orderService", fallbackMethod = "createOrderFallback")
-fun createOrder(buyerId: Long, req: CreateOrderRequest): OrderResponse {
-    // Normal logic
-    return OrderResponse.from(savedOrder)
+@Service
+class PaymentClientService(
+    private val restClient: RestClient
+) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @CircuitBreaker(name = "paymentGateway", fallbackMethod = "chargeFallback")
+    fun charge(orderId: Long, amount: BigDecimal): PaymentReceipt =
+        restClient.post()
+            .uri("/v1/payments/charge")
+            .body(ChargeRequest(orderId, amount))
+            .retrieve()
+            .body(PaymentReceipt::class.java)!!
+
+    private fun chargeFallback(
+        orderId: Long,
+        amount: BigDecimal,
+        ex: CallNotPermittedException
+    ): PaymentReceipt {
+        log.warn("Payment circuit breaker OPEN [orderId={}]: {}", orderId, ex.message)
+        throw BusinessException(ErrorCode.SERVICE_UNAVAILABLE)
+    }
 }
-
-// Fallback called when circuit is open
-private fun createOrderFallback(
-    buyerId: Long,
-    req: CreateOrderRequest,
-    ex: Throwable
-): OrderResponse {
-    log.error("Circuit breaker fallback: ${ex.message}")
-    throw BusinessException(ErrorCode.SERVICE_UNAVAILABLE)
-}
-```
-
-### 2.5 Behavior Scenario
-
-```
-Scenario: DB connection failure occurs
-
-Time 0s:  Request 1 - Success
-Time 1s:  Request 2 - Success
-Time 2s:  Request 3 - Failure (DB timeout)
-Time 3s:  Request 4 - Failure
-Time 4s:  Request 5 - Failure
-Time 5s:  Request 6 - Failure
-Time 6s:  Request 7 - Failure
-          → Failure rate 71% (5/7) > 50% → Transitions to OPEN state
-
-Time 7s:  Request 8 - Immediate failure (no DB call)
-Time 8s:  Request 9 - Immediate failure
-          ...
-Time 16s: Transitions to HALF-OPEN
-          Request 10 - Success
-          Request 11 - Success
-          Request 12 - Success
-          → All 3 successful → Recovers to CLOSED
 ```
 
 ---
 
 ## 3. Rate Limiter
 
-### 3.1 Why Is It Needed?
-
-```
-Problem scenario:
-┌─────────────────────────────────────────┐
-│ Malicious user or buggy client          │
-│                                         │
-│ Generating 10,000 requests per second   │
-│          │                              │
-│          ▼                              │
-│ ┌─────────────────┐                     │
-│ │ Server overload  │ → Normal users     │
-│ │ Response delay   │   affected too     │
-│ │ Out of memory    │                    │
-│ └─────────────────┘                     │
-└─────────────────────────────────────────┘
-```
-
-### 3.2 Resilience4j RateLimiter Options
-
-Resilience4j provides a RateLimiter based on the **token bucket** algorithm.
-
-#### Core Configuration Options
-
-| Option | Description | Default |
-|------|------|--------|
-| `limitForPeriod` | Number of requests allowed per period | 50 |
-| `limitRefreshPeriod` | Period at which permissions (tokens) are refreshed | 500ns |
-| `timeoutDuration` | Wait time for permission acquisition (0 means immediate rejection) | 5s |
-
-#### Detailed Configuration
+| Algorithm | Burst Behavior | Accuracy | Notes |
+|-----------|----------------|----------|-------|
+| **Fixed Window** | Up to 2x at boundary | Low | Simple, boundary spike risk |
+| **Sliding Window** | Prevents boundary spikes | High | Redis Lua / Sorted Set |
+| **Token Bucket** | Controlled short bursts | Medium | Resilience4j default |
+| **Leaky Bucket** | Constant drain rate | High | Smooths traffic, adds queue delay |
 
 ```yaml
-resilience4j:
-  ratelimiter:
-    instances:
-      orderCreation:
-        limit-for-period: 10        # Allow 10 requests per period
-        limit-refresh-period: 1s    # Refill tokens every 1 second
-        timeout-duration: 0s        # Reject immediately without waiting
-```
-
-**How it works (token bucket):**
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Token Bucket (limit-for-period: 10)                          │
-│                                                             │
-│  [●] [●] [●] [●] [●] [●] [●] [●] [●] [●]  ← 10 tokens      │
-│                                                             │
-│  Request 1: Consume token → [●] [●] [●] [●] [●] [●] [●] [●] [●]    │
-│  Request 2: Consume token → [●] [●] [●] [●] [●] [●] [●] [●]        │
-│  ...                                                        │
-│  Request 10: Consume token → [ ] (empty bucket)             │
-│  Request 11: No token → reject or wait                      │
-│                                                             │
-│  After 1 second (limit-refresh-period):                     │
-│  Token refill → [●] [●] [●] [●] [●] [●] [●] [●] [●] [●]    │
-└─────────────────────────────────────────────────────────────┘
-```
-
-#### timeoutDuration Behavior
-
-```
-timeout-duration: 0s (immediate rejection)
-─────────────────────────────────
-Request 11 arrives → No token → Immediate RequestNotPermitted exception
-
-timeout-duration: 5s (wait up to 5 seconds)
-─────────────────────────────────
-Request 11 arrives → No token → Wait up to 5 seconds
-  └── If token refilled within 5s → Request processed
-  └── If still no token after 5s → RequestNotPermitted exception
-```
-
-#### Per-User Rate Limiting (Advanced)
-
-```kotlin
-// Apply different RateLimiter per IP or user ID
-fun getRateLimiterForUser(userId: String): RateLimiter {
-    return rateLimiterRegistry.rateLimiter(
-        "user-$userId",
-        RateLimiterConfig.custom()
-            .limitForPeriod(10)
-            .limitRefreshPeriod(Duration.ofSeconds(1))
-            .timeoutDuration(Duration.ZERO)
-            .build()
-    )
-}
-```
-
-#### Event Listener
-
-```kotlin
-// Monitor RateLimiter events
-val rateLimiter = rateLimiterRegistry.rateLimiter("orderCreation")
-
-rateLimiter.eventPublisher
-    .onSuccess { event ->
-        log.debug("Rate limit passed: ${event.rateLimiterName}")
-    }
-    .onFailure { event ->
-        log.warn("Rate limit exceeded: ${event.rateLimiterName}")
-    }
-```
-
-#### Metrics
-
-```
-# Prometheus metrics
-resilience4j_ratelimiter_available_permissions{name="orderCreation"} 8
-resilience4j_ratelimiter_waiting_threads{name="orderCreation"} 0
-resilience4j_ratelimiter_calls_total{name="orderCreation", kind="successful"} 100
-resilience4j_ratelimiter_calls_total{name="orderCreation", kind="failed"} 5
-```
-
-### 3.3 Project Configuration
-
-```yaml
-# application.yml
 resilience4j:
   ratelimiter:
     instances:
       default:
-        limit-for-period: 100       # Allow 100 per second
-        limit-refresh-period: 1s    # Reset every second
-        timeout-duration: 0s        # Reject immediately without waiting
+        limit-for-period: 100
+        limit-refresh-period: 1s
+        timeout-duration: 0s
       orderCreation:
-        limit-for-period: 10        # Only 10 order creations per second
+        limit-for-period: 10
         limit-refresh-period: 1s
         timeout-duration: 0s
 ```
 
-### 3.4 Using Resilience4j in a Spring Filter
-
-```kotlin
-// RateLimitingFilter.kt
-@Component
-class RateLimitingFilter(
-    private val rateLimiterRegistry: RateLimiterRegistry
-) : OncePerRequestFilter() {
-
-    override fun doFilterInternal(
-        request: HttpServletRequest,
-        response: HttpServletResponse,
-        filterChain: FilterChain
-    ) {
-        // Apply different Rate Limiter based on request path
-        val rateLimiterName = determineRateLimiter(request)
-        val rateLimiter = rateLimiterRegistry.rateLimiter(rateLimiterName)
-
-        if (rateLimiter.acquirePermission()) {
-            filterChain.doFilter(request, response)  // Allowed
-        } else {
-            handleRateLimitExceeded(response)        // 429 response
-        }
-    }
-
-    private fun determineRateLimiter(request: HttpServletRequest): String {
-        return when {
-            // Stricter limit for order creation API
-            request.requestURI.startsWith("/api/v1/orders")
-                && request.method == "POST" -> "orderCreation"
-            else -> "default"
-        }
-    }
-}
-```
-
-### 3.5 Response Example
-
-```http
-HTTP/1.1 429 Too Many Requests
-Content-Type: application/json
-
-{
-    "success": false,
-    "code": "RATE_LIMITED",
-    "message": "Too many requests. Please try again later."
-}
-```
-
-### 3.6 Rate Limiting Algorithm Details
-
-#### 1) Fixed Window
-
-```
-Counting by dividing time into fixed intervals
-
-limit: 10 per second
-
-00:00:00 ~ 00:00:01 (Window 1)
-├── Requests 1~10: ✅ Allowed
-└── Request 11: ❌ Rejected
-
-00:00:01 ~ 00:00:02 (Window 2)
-├── Counter reset
-└── Requests 1~10: ✅ Allowed
-
-Problem: Burst at window boundary
-────────────────────────────────────
-10 requests at 00:00:00.9 ✅
-10 requests at 00:00:01.1 ✅
-→ 20 requests pass in 0.2 seconds (2x the intended limit!)
-```
-
-**Pros**: Simple implementation, memory efficient
-**Cons**: Allows bursts at window boundaries
+> **Two Production Traps**
+>
+> 1. **Never register unbounded dynamic user keys in `RateLimiterRegistry`**: Entries are never evicted and eventually cause JVM OOM. Use **Redis / Valkey Bucket4j** or an edge gateway for per-user / per-IP quotas.
+> 2. **In-memory limits are per pod**: Across 5 pods, `limit-for-period: 10` allows 50 RPS globally. Delegate global quotas to **AWS WAF / API Gateway** or Redis.
 
 ---
 
-#### 2) Sliding Window
+## 4. Bulkhead Pattern and Virtual Threads
 
-```
-Calculates based on the last N seconds from the current time
-
-limit: 10 per second
-
-Current time: 00:00:01.5
-Sliding window: 00:00:00.5 ~ 00:00:01.5
-
-┌─────────────────────────────────────────────────┐
-│ Timeline                                         │
-│ 0.0   0.5   1.0   1.5   2.0                     │
-│  │     │     │     │     │                      │
-│  ├─────┴─────┤     │                            │
-│  │ Prev window │     │                            │
-│        ├─────┴─────┤                            │
-│        │Sliding window│ ← Current reference       │
-└─────────────────────────────────────────────────┘
-
-Calculation:
-- Previous window requests: 8
-- Current window requests: 4 (occurred between 1.0~1.5)
-- Previous window weight: 50% (0.5s/1s)
-- Estimated requests: 8 * 0.5 + 4 = 8
-- Less than 10 → ✅ Allowed
-```
-
-**Pros**: Solves boundary burst problem
-**Cons**: Complex calculation, slightly more memory
-
----
-
-#### 3) Token Bucket - Used by Resilience4j
-
-```
-Tokens are added to the bucket at a steady rate; requests consume tokens
-
-Config: limit-for-period: 10, limit-refresh-period: 1s
-
-┌─────────────────────────────────────────────────┐
-│  Token Bucket                                    │
-│  ┌─────────────────────────────────┐            │
-│  │ [●][●][●][●][●][●][●][●][●][●] │ ← 10       │
-│  └─────────────────────────────────┘            │
-│         ↑                                       │
-│    Refill 10 tokens every 1 second              │
-│    (only refills empty slots)                   │
-└─────────────────────────────────────────────────┘
-
-Scenario:
-T=0.0s: Bucket [●●●●●●●●●●] (10 tokens)
-T=0.1s: 5 requests → [●●●●●] (5 remaining)
-T=0.2s: 3 requests → [●●] (2 remaining)
-T=0.3s: 5 requests → Only 2 processed, 3 rejected or wait
-T=1.0s: Refill → [●●●●●●●●●●] (10 tokens)
-
-Burst allowance:
-────────────────────────────────────
-If no requests for a while, tokens accumulate
-→ Can handle many requests at once (burst)
-→ On average, the limit is maintained
-```
-
-**Pros**: Allows bursts, smooth limiting
-**Cons**: Possible sudden traffic spikes
-
----
-
-#### 4) Leaky Bucket
-
-```
-Requests accumulate in the bucket and "leak out" at a constant rate
-
-Processing rate: 10 per second (1 every 100ms)
-
-┌─────────────────────────────────────────────────┐
-│  Request arrival                                 │
-│      ↓ ↓ ↓ ↓ ↓                                  │
-│  ┌─────────────────────────────────┐            │
-│  │  [ ][ ][ ][●][●][●][●][●]      │ ← Queue    │
-│  └─────────────────────────────────┘            │
-│                              ↓                  │
-│                       Processed at              │
-│                       constant rate             │
-│                       (leaks out)               │
-│                              ↓                  │
-│                         [Processed]             │
-└─────────────────────────────────────────────────┘
-
-Characteristics:
-- Processing rate stays constant no matter how many requests arrive
-- New requests rejected when bucket (queue) is full
-- "Smooths out" traffic
-```
-
-**Pros**: Uniform processing rate, protects backend
-**Cons**: No bursts allowed, introduces latency
-
----
-
-#### Algorithm Comparison Summary
-
-| Algorithm | Burst | Accuracy | Implementation Complexity | Use Case |
-|----------|--------|--------|------------|--------|
-| Fixed Window | 2x at boundaries | Low | Very simple | Simple API limiting |
-| Sliding Window | None | High | Medium | When precise limiting is needed |
-| **Token Bucket** | Allowed | Medium | Medium | **Resilience4j, most cases** |
-| Leaky Bucket | None | High | Medium | When uniform processing is needed |
-
-#### Why Resilience4j Uses Token Bucket
-
-```
-1. Burst Allowance
-   - Real traffic is uneven
-   - Handles momentary request spikes naturally
-
-2. Implementation Efficiency
-   - Only manages token count with AtomicInteger
-   - No need to store request history
-
-3. Intuitive Configuration
-   - "10 per second" = limit-for-period: 10, limit-refresh-period: 1s
-   - Easy to understand
-```
-
----
-
-## 4. Bulkhead Pattern
-
-### 4.1 Named After Ship Bulkheads
-
-```
-Ship structure:
-┌─────┬─────┬─────┬─────┐
-│     │     │     │     │
-│Comp1│Comp2│Comp3│Comp4│
-│     │     │     │     │
-└─────┴─────┴─────┴─────┘
-    │
-    └── Even if one compartment floods, others remain safe
-
-Software Bulkhead:
-┌─────────────────────────────────────────┐
-│           Thread Pool Isolation          │
-│                                         │
-│ ┌─────────┐  ┌─────────┐  ┌─────────┐  │
-│ │  Order   │  │ Product  │  │ Payment  │  │
-│ │Processing│  │  Query   │  │Processing│  │
-│ │20 threads│  │30 threads│  │10 threads│  │
-│ └─────────┘  └─────────┘  └─────────┘  │
-│      │                                  │
-│      └── Even if order processing slows │
-│          down, product queries are      │
-│          unaffected                     │
-└─────────────────────────────────────────┘
-```
-
-### 4.2 Project Configuration
+Bulkheads cap concurrent calls to an external dependency so one slow downstream cannot exhaust every resource in the service.
 
 ```yaml
-# application.yml
 resilience4j:
   bulkhead:
     instances:
-      orderService:
-        max-concurrent-calls: 20     # Max 20 concurrent calls
-        max-wait-duration: 0s        # Reject immediately without waiting
+      paymentGateway:
+        max-concurrent-calls: 20
+        max-wait-duration: 0s
 ```
 
-### 4.3 Code Implementation
-
-```kotlin
-// OrderService.kt
-@Bulkhead(name = "orderService")  // Up to 20 concurrent calls
-@CircuitBreaker(name = "orderService", fallbackMethod = "createOrderFallback")
-fun createOrder(buyerId: Long, req: CreateOrderRequest): OrderResponse {
-    // ...
-}
-```
-
-### 4.4 Behavior Scenario
-
-```
-Config: max-concurrent-calls = 20
-
-Current state:
-┌─────────────────────────────────────────┐
-│ OrderService Bulkhead                   │
-│                                         │
-│ Processing: [1] [2] [3] ... [18] [19] [20] │
-│                                         │
-│ Slots: 20/20 in use                     │
-└─────────────────────────────────────────┘
-
-New request #21 arrives:
-→ max-wait-duration: 0s so immediately rejected
-→ BulkheadFullException thrown
-→ Fallback invoked or 503 Service Unavailable
-```
+| Bulkhead Type | Mechanism | Virtual Threads (Java 21/25) Guidance |
+|---------------|-----------|---------------------------------------|
+| **Semaphore Bulkhead** (default) | Limits in-flight concurrency on the calling thread | ✅ **Recommended** — bounds downstream concurrency without separate thread pools |
+| **ThreadPool Bulkhead** | Offloads calls to a fixed platform thread pool | ⚠️ **Avoid** — defeats lightweight Virtual Threads and adds thread-pool overhead |
 
 ---
 
-## 5. Retry Pattern
+## 5. Retry Pattern and Spring Framework 7 Native Resilience
 
-### 5.1 Handling Transient Failures
+### 5.1 Exponential Backoff + Jitter
 
-```
-Temporary network disconnection:
-Request 1: ❌ Failure (momentary network outage)
-Request 2: ✅ Success (recovered after 0.5s)
-
-→ Retrying can lead to success
-```
-
-### 5.2 Project Configuration
+Fixed retry delays synchronize callers into a **retry storm** right as a downstream tries to recover. Enable exponential backoff and randomized jitter, and retry **only idempotent operations**:
 
 ```yaml
-# application.yml
 resilience4j:
   retry:
     instances:
-      orderService:
-        max-attempts: 3              # Max 3 attempts
-        wait-duration: 500ms         # 500ms between retries
+      paymentGateway:
+        max-attempts: 3
+        wait-duration: 500ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        enable-randomized-wait: true
+        randomized-wait-factor: 0.5
         retry-exceptions:
-          - java.io.IOException          # Only retry on network errors
+          - java.io.IOException
           - java.util.concurrent.TimeoutException
+        ignore-exceptions:
+          - com.example.marketplace.common.BusinessException
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException
 ```
 
-### 5.3 Code Implementation
+### 5.2 Spring Framework 7 / Spring Boot 4 Native Resilience
+
+Spring Framework 7 ships built-in **`@EnableResilientMethods`**, **`@Retryable`**, and **`@ConcurrencyLimit`** directly in Spring Core—no external library needed for simple retries and concurrency caps:
 
 ```kotlin
-// OrderService.kt
-@Retry(name = "orderService")
-@Bulkhead(name = "orderService")
-@CircuitBreaker(name = "orderService", fallbackMethod = "createOrderFallback")
-fun createOrder(buyerId: Long, req: CreateOrderRequest): OrderResponse {
-    // Automatically retries on IOException
+@Configuration
+@EnableResilientMethods
+class ResilienceCoreConfig
+```
+
+```kotlin
+@Service
+class ExternalCatalogClient(
+    private val restClient: RestClient
+) {
+    @Retryable(
+        includes = [IOException::class],
+        maxRetries = 3,
+        delay = 500,
+        multiplier = 2.0,
+        jitter = 100
+    )
+    @ConcurrencyLimit(20)
+    fun fetchExternalCatalog(vendorId: String): CatalogResponse =
+        restClient.get()
+            .uri("/vendors/{id}/catalog", vendorId)
+            .retrieve()
+            .body(CatalogResponse::class.java)!!
 }
 ```
 
-### 5.4 Caution: Idempotency
-
-```
-Problem scenario:
-┌─────────────────────────────────────────┐
-│ 1st attempt: Create order request       │
-│              Saved to DB                │
-│              Network drops during       │
-│              response return            │
-│                                         │
-│ 2nd attempt: Same request retried       │
-│              Saved to DB again →        │
-│              Duplicate order!!          │
-└─────────────────────────────────────────┘
-
-Solution: Use an Idempotency Key
-POST /api/v1/orders
-Idempotency-Key: abc-123-def
-
-→ When requesting with the same key, returns previous result (no new creation)
-```
-
-### 5.5 Retry vs Circuit Breaker
-
-| Situation | Retry | Circuit Breaker |
-|------|-------|-----------------|
-| Transient failure | Can succeed with retry | - |
-| Persistent failure | Keeps failing, wastes resources | Fails fast, protects system |
-| Combined | Retry first → Failures accumulate → Circuit Breaker trips |
+| Criterion | Spring Framework 7 Native | Resilience4j |
+|-----------|---------------------------|--------------|
+| Features | `@Retryable` (backoff + jitter), `@ConcurrencyLimit` | Circuit Breaker, RateLimiter, Bulkhead, TimeLimiter, Retry |
+| Extra dependency | None (Spring Core) | `resilience4j-spring-boot` |
+| Best fit | Straightforward retries and concurrency caps | Circuit Breaker state machine, slow-call thresholds, Actuator state endpoints |
 
 ---
 
-## 6. Pattern Combinations
+## 6. Pattern Composition and Accurate Aspect Order
 
-### 6.1 Application Order
-
-```kotlin
-// OrderService.kt
-@Retry(name = "orderService")                                    // 3. Retry
-@Bulkhead(name = "orderService")                                 // 2. Concurrency limit
-@CircuitBreaker(name = "orderService", fallbackMethod = "...")   // 1. Circuit breaker
-fun createOrder(buyerId: Long, req: CreateOrderRequest): OrderResponse {
-    // Execute
-}
-
-Execution order (from outermost):
-[CircuitBreaker] → [Bulkhead] → [Retry] → [Actual Logic]
-
-Request processing flow:
-1. CircuitBreaker: If OPEN, immediately call fallback
-2. Bulkhead: If no slot available, reject
-3. Retry: Retry on failure
-4. Execute actual logic
-```
-
-### 6.2 Complete Flow
+The official default Resilience4j Spring Boot aspect order (outermost to innermost) is:
 
 ```
-Request arrives
-    │
-    ▼
-┌─────────────────┐
-│ RateLimiter     │ → 429 response if exceeded
-│ (HTTP Filter)   │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ CircuitBreaker  │ → Immediate fallback if OPEN
-│                 │
-└────────┬────────┘
-         │ CLOSED
-         ▼
-┌─────────────────┐
-│ Bulkhead        │ → Reject if no slots
-│                 │
-└────────┬────────┘
-         │ Slot acquired
-         ▼
-┌─────────────────┐
-│ Retry           │ → Retry on failure (max 3 times)
-│                 │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│ Business Logic  │
-│                 │
-└─────────────────┘
+Retry (outermost)
+  └── CircuitBreaker
+        └── RateLimiter
+              └── TimeLimiter
+                    └── Bulkhead (innermost)
+                          └── Target Method
+```
+
+- Because **Retry wraps CircuitBreaker by default**, each retry attempt records a call inside the CircuitBreaker. Always add `CallNotPermittedException` to Retry's `ignore-exceptions` so an open circuit fails immediately without wasted retries.
+- If you prefer **CircuitBreaker outside Retry** (fail fast before retrying, and count an entire exhausted retry sequence as one CB failure), override the aspect order explicitly (lower number = outermost):
+
+```yaml
+resilience4j:
+  circuitbreaker:
+    circuit-breaker-aspect-order: 1
+  bulkhead:
+    bulkhead-aspect-order: 2
+  retry:
+    retry-aspect-order: 3
 ```
 
 ---
 
-## 7. Fallback Strategies
+## 7. Fallback Strategies and Exception Traps
 
-### 7.1 Fallback Types
-
-```kotlin
-// 1. Return default value
-private fun getProductsFallback(ex: Throwable): List<ProductResponse> {
-    return emptyList()  // Return empty list
-}
-
-// 2. Return cached data
-private fun getProductsFallback(ex: Throwable): List<ProductResponse> {
-    return cachedProducts ?: emptyList()
-}
-
-// 3. Error response
-private fun createOrderFallback(ex: Throwable): OrderResponse {
-    throw BusinessException(ErrorCode.SERVICE_UNAVAILABLE)
-}
-
-// 4. Call alternative service
-private fun getRecommendationsFallback(ex: Throwable): List<Product> {
-    return fallbackRecommendationService.getPopularProducts()
-}
-```
-
-### 7.2 Project Fallbacks
+Even when `BusinessException` is listed under `ignore-exceptions`, a fallback method accepting `ex: Throwable` will still intercept it and turn a normal 400/409 business error into a 503. Either narrow the parameter to `CallNotPermittedException` or rethrow business exceptions explicitly:
 
 ```kotlin
-// OrderService.kt - When order creation fails
 private fun createOrderFallback(
     buyerId: Long,
     req: CreateOrderRequest,
     ex: Throwable
 ): OrderResponse {
-    log.error("Circuit breaker fallback triggered for createOrder. " +
-              "Buyer: $buyerId, Error: ${ex.message}")
-    throw BusinessException(ErrorCode.SERVICE_UNAVAILABLE)
-}
-
-// ProductService.kt - When product search fails
-private fun searchProductsFallback(
-    req: ProductSearchRequest,
-    pageable: Pageable,
-    ex: Throwable
-): Page<ProductResponse> {
-    log.error("Circuit breaker fallback triggered for searchProducts. " +
-              "Error: ${ex.message}")
+    if (ex is BusinessException) {
+        throw ex
+    }
+    log.error("Order fallback triggered [buyerId={}]: {}", buyerId, ex.message)
     throw BusinessException(ErrorCode.SERVICE_UNAVAILABLE)
 }
 ```
 
-### 7.3 Fallback Selection Criteria
-
-| Feature Type | Fallback Strategy | Example |
-|----------|--------------|------|
-| **Core Feature** | Propagate error | Payment failure → Return error |
-| **Supplementary Feature** | Default value/cache | Recommendation failure → Popular products |
-| **Query Feature** | Cached data | Product query failure → Return cache |
-
 ---
 
-## 8. Monitoring
-
-### 8.1 Actuator Endpoints
+## 8. Monitoring and Cloud / Infrastructure Boundaries
 
 ```yaml
-# application.yml
 management:
   endpoints:
     web:
       exposure:
-        include: health, info, metrics, circuitbreakers, ratelimiters
-  endpoint:
-    health:
-      show-details: when_authorized
+        include: health, metrics, prometheus, circuitbreakers, ratelimiters
+  health:
+    circuitbreakers:
+      enabled: true
 ```
 
-### 8.2 Circuit Breaker Status Check
-
-```bash
-# Query Circuit Breaker status
-curl http://localhost:8080/actuator/circuitbreakers
-
-{
-  "circuitBreakers": {
-    "orderService": {
-      "state": "CLOSED",
-      "failureRate": "0.0%",
-      "slowCallRate": "0.0%",
-      "numberOfFailedCalls": 0,
-      "numberOfSlowCalls": 0
-    }
-  }
-}
-```
-
-### 8.3 Metrics
-
-```
-resilience4j.circuitbreaker.state{name="orderService"} 0  # 0=CLOSED, 1=OPEN, 2=HALF_OPEN
-resilience4j.circuitbreaker.failure.rate{name="orderService"} 0.0
-resilience4j.ratelimiter.available.permissions{name="default"} 100
-resilience4j.bulkhead.available.concurrent.calls{name="orderService"} 20
-```
+| Layer | App Level (Spring / Resilience4j) | Cloud / Infrastructure Managed | Practical Boundary |
+|-------|------|------|------|
+| **Global Rate Limiting / DDoS** | In-memory filter (single pod only) | **AWS WAF**, **Amazon API Gateway**, **Cloudflare** | Block abusive IPs and enforce global RPS at the edge before traffic burns app CPU. |
+| **Service-to-Service Retry & CB** | Resilience4j / Spring 7 `@Retryable` | **Envoy / Istio Service Mesh** | Keep business-aware fallbacks in the app, and **never stack retries in both mesh and app** (`3 × 3 = 9x` amplification). |
+| **Alerting & Dashboards** | Prometheus + Grafana | **Datadog APM & Monitors** | Alert immediately on `resilience4j_circuitbreaker_state == open`, HTTP 429 spikes, and bulkhead rejections. |
 
 ---
 
-## 9. Configuration Tuning Guide
+## 9. FAQ (Interview Prep)
 
-### 9.1 Circuit Breaker Tuning
+### Q1. Why use a Circuit Breaker?
 
-```yaml
-# Conservative settings (sensitive to failures)
-sliding-window-size: 5
-failure-rate-threshold: 30
-wait-duration-in-open-state: 30s
+Continuing to send requests to an unhealthy dependency piles up waiting threads and cascades failures upstream. Tripping to `OPEN` enforces fast failure and gives the struggling service breathing room to recover.
 
-# Lenient settings (tolerates transient failures)
-sliding-window-size: 20
-failure-rate-threshold: 70
-wait-duration-in-open-state: 5s
-```
+### Q2. Rate Limiter vs. Bulkhead?
 
-### 9.2 Rate Limiter Tuning
+A **Rate Limiter** caps requests per time unit (e.g., 100 RPS), whereas a **Bulkhead** caps in-flight concurrent executions (e.g., 20 concurrent calls) to isolate shared resources.
 
-```yaml
-# Strict limiting (DDoS defense)
-limit-for-period: 10
-limit-refresh-period: 1s
+### Q3. What are the 4 rules of safe retries?
 
-# Loose limiting (general use)
-limit-for-period: 1000
-limit-refresh-period: 1s
-```
-
-### 9.3 Environment-Specific Settings
-
-| Environment | Rate Limit | Circuit Breaker | Bulkhead |
-|------|-----------|-----------------|----------|
-| Development | High | Lenient | High |
-| Staging | Same as production | Same | Same |
-| Production | Appropriate | Appropriate | Appropriate |
-
----
-
-## 10. FAQ (Interview Prep)
-
-### Q1. Why use the Circuit Breaker pattern?
-
-If you keep sending requests to a failing service:
-- Threads wait and waste resources
-- Timeout accumulation causes response delays
-- Eventually the caller also fails
-
-Circuit Breaker blocks requests when the failure rate exceeds a threshold:
-- Fast Fail
-- Fault isolation
-- Gives the failing service time to recover
-
-### Q2. Explain the 3 states of a Circuit Breaker.
-
-| State | Description |
-|------|------|
-| **CLOSED** | Normal state. All requests pass through |
-| **OPEN** | Blocked state. All requests fail immediately |
-| **HALF-OPEN** | Test state. Only some requests pass through to check recovery |
-
-### Q3. What is the difference between Rate Limiting and Bulkhead?
-
-| Aspect | Rate Limiting | Bulkhead |
-|------|--------------|----------|
-| What it limits | Requests per time period | Concurrent executions |
-| Purpose | Prevent excessive traffic | Resource isolation |
-| Example | 100 per second | 20 concurrent |
-| Where applied | Mainly API Gateway, filters | Service methods |
-
-### Q4. What should you be careful about when using the Retry pattern?
-
-1. **Ensure idempotency**: Retrying must produce the same result
-2. **Select retry targets**: Only retry transient failures (IOException, etc.)
-3. **Exponential backoff**: Gradually increase retry intervals (500ms → 1s → 2s)
-4. **Limit max attempts**: Prevent infinite retries
-
-### Q5. What happens when Circuit Breaker and Retry are used together?
-
-```
-Retry executes first, and when failures accumulate, Circuit Breaker trips:
-
-Request → Retry(3 times) → All fail → Circuit Breaker failure count +1
-Request → Retry(3 times) → All fail → Circuit Breaker failure count +2
-...
-Failure rate exceeds 50% → Circuit Breaker OPEN
-→ Subsequent requests fail immediately without Retry
-```
-
-### Q6. What are the different Fallback strategies?
-
-| Strategy | Description | Use Case |
-|------|------|----------|
-| Return default value | Empty list, default object | List queries |
-| Return cache | Previously cached data | Infrequently changing data |
-| Error response | 503 Service Unavailable | Core features |
-| Alternative service | Call backup service | High availability required |
-
----
-
-## 11. Project File Structure
-
-```
-marketplace-api/
-├── src/main/kotlin/.../
-│   ├── config/
-│   │   └── RateLimitingFilter.kt     # HTTP Rate Limiting
-│   │
-│   ├── order/
-│   │   └── OrderService.kt           # @CircuitBreaker, @Bulkhead, @Retry
-│   │
-│   ├── product/
-│   │   └── ProductService.kt         # @CircuitBreaker
-│   │
-│   └── common/
-│       └── ErrorCode.kt              # RATE_LIMITED, SERVICE_UNAVAILABLE
-│
-└── src/main/resources/
-    └── application.yml               # Resilience4j configuration
-```
+Idempotency (Part 1), transient-error filtering only, exponential backoff with jitter, and never stacking retries across both Envoy/mesh and application code.
 
 ---
 
 ## Summary
 
-### Pattern Comparison
-
-| Pattern | Purpose | When to Use |
-|------|------|----------|
-| **Circuit Breaker** | Block calls to failing services | External API, dependent service calls |
-| **Rate Limiter** | Block excessive requests | API endpoint protection |
-| **Bulkhead** | Isolate resources | Protect critical services |
-| **Retry** | Recover from transient failures | Network errors, timeouts |
-
-### Circuit Breaker States
-
-| State | Description |
-|------|------|
-| **CLOSED** | Normal state. All requests pass through |
-| **OPEN** | Blocked state. All requests fail immediately |
-| **HALF-OPEN** | Test state. Only some requests pass through to check recovery |
-
 ### Quick Checklist
 
-- [ ] Is Circuit Breaker applied to external API calls?
-- [ ] Is Rate Limiter configured for public APIs?
-- [ ] Are critical services isolated with Bulkhead?
-- [ ] Is Retry only applied to idempotent operations?
-- [ ] Are Fallback strategies properly configured?
-- [ ] Can you monitor Circuit Breaker state?
-- [ ] Is BusinessException excluded from Circuit Breaker?
+- [ ] Are `RestClient` connect/read timeouts set tightly on every external call?
+- [ ] Does every Circuit Breaker define `minimum-number-of-calls` and exclude `BusinessException`?
+- [ ] Have you verified or customized Resilience4j's default aspect order (`Retry → CB → RateLimiter → TimeLimiter → Bulkhead`)?
+- [ ] Do retries use exponential backoff + jitter, exclude `CallNotPermittedException`, and run only on idempotent calls?
+- [ ] Does every fallback avoid swallowing `BusinessException`?
+- [ ] Is global rate limiting delegated to AWS WAF / API Gateway or Redis, with Datadog/Grafana alerts on `OPEN` circuits?
 
 ---
 
-The next part covers **Database Optimization (indexes, pagination)**.
+Next, Part 5 covers **Database Optimization (Indexes, Cursor Pagination, Read Replicas, QueryDSL 7 & jOOQ)**.
 
-👉 [Next: Part 5 - Database Optimization](/en/blog/springboot-practical-guide-5)
+[Next: Part 5 - Database Optimization](/en/blog/springboot-practical-guide-5)

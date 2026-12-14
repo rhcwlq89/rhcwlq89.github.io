@@ -1,191 +1,70 @@
 ---
-title: "스프링부트 실무 가이드 6편: 모니터링과 옵저버빌리티"
-description: "Prometheus, Grafana, 커스텀 메트릭으로 시스템 상태를 실시간 파악하기"
+title: "스프링부트 실무 가이드 6편: 옵저버빌리티 (Metrics · Traces · Health)"
+description: "Spring Boot 4 Micrometer @Observed, OpenTelemetry(OTLP), 정확한 PromQL 히스토그램, 안전한 K8s Liveness/Readiness Probe, LGTM vs Datadog·AWS CloudWatch/X-Ray 실무 가이드"
 pubDate: 2026-01-25T15:00:00+09:00
-tags: ["Spring Boot", "Prometheus", "Grafana", "Monitoring", "Backend", "실무가이드"]
-heroImage: "../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Observability", "OpenTelemetry", "Prometheus", "Grafana", "Datadog", "Backend", "실무가이드"]
+heroImage: "../../assets/SpringBootPracticalGuide6.png"
 ---
 
 ## 시리즈 네비게이션
 
 | 이전 | 현재 | 다음 |
 |:---:|:---:|:---:|
-| [5편: DB 최적화](/blog/springboot-practical-guide-5) | **6편: 모니터링** | [7편: 로깅](/blog/springboot-practical-guide-7) |
+| [5편: DB 최적화](/blog/springboot-practical-guide-5) | **6편: 옵저버빌리티** | [7편: 로깅 전략](/blog/springboot-practical-guide-7) |
 
 ---
 
 ## 서론
 
-시스템이 아무리 잘 설계되어도 운영 중 문제가 발생한다. 중요한 건 **얼마나 빨리 문제를 파악하고 해결하느냐** 다. 이번 편에서는 옵저버빌리티의 핵심 개념과 Metrics 중심의 모니터링 구축 방법을 다룬다.
+아무리 튼튼하게 설계한 서비스도 운영 중에는 반드시 예기치 못한 장애를 만난다. 실무 역량의 차이는 **"장애가 났을 때 몇 시간 헤매는가, 5분 만에 원인을 찍어내는가"**에서 갈린다.
 
-> **참고:** 로그(Logs)에 대한 상세한 내용은 [7편: 로깅 실무 가이드](/blog/springboot-practical-guide-7)에서 다룬다.
+이번 편에서는 옵저버빌리티의 3대 축(Metrics · Traces · Logs) 중 **Metrics, 분산 트레이싱(OpenTelemetry), Kubernetes Probes**를 정리한다. (로그 파이프라인은 [7편: 로깅 전략](/blog/springboot-practical-guide-7)에서 이어서 다룬다.)
 
 **6편에서 다루는 내용:**
-- 옵저버빌리티의 3가지 축 (Metrics, Logs, Traces)
-- Prometheus와 Micrometer를 활용한 메트릭 수집
-- 커스텀 비즈니스 메트릭 구현
-- 헬스체크와 Kubernetes Probe
-- Grafana 대시보드와 알림 설정
+- 모니터링과 옵저버빌리티의 차이, 3대 축과 Exemplars 연결
+- Micrometer `@Observed`로 메트릭과 트레이스를 한 번에 계측하는 방법
+- 정확한 `histogram_quantile` PromQL과 카디널리티 폭발 방지
+- Kubernetes `livenessProbe` / `readinessProbe` / `startupProbe` 안전한 분리 (연쇄 재시작 방지)
+- 오픈소스 LGTM(Prometheus · Grafana · Tempo) vs Datadog APM · AWS CloudWatch/X-Ray 선택 기준
 
 ### 목차
 
-- [옵저버빌리티(Observability)란?](#1-옵저버빌리티observability란)
-- [Prometheus & Micrometer](#2-prometheus--micrometer)
-- [메트릭 유형](#3-메트릭-유형)
-- [커스텀 비즈니스 메트릭](#4-커스텀-비즈니스-메트릭)
-- [태그(Label)를 활용한 차원 분석](#5-태그label를-활용한-차원-분석)
-- [헬스체크 (Health Check)](#6-헬스체크-health-check)
-- [Grafana 대시보드](#7-grafana-대시보드)
-- [알림 설정](#8-알림-설정)
-- [FAQ](#10-면접-대비-qa)
+- [1. 옵저버빌리티의 3대 축과 OpenTelemetry](#1-옵저버빌리티의-3대-축과-opentelemetry)
+- [2. Micrometer · Prometheus · OTLP 설정 (Spring Boot 4)](#2-micrometer--prometheus--otlp-설정-spring-boot-4)
+- [3. 메트릭 유형과 `@Observed` 커스텀 계측](#3-메트릭-유형과-observed-커스텀-계측)
+- [4. 태그 카디널리티와 정확한 PromQL (RED · USE)](#4-태그-카디널리티와-정확한-promql-red--use)
+- [5. 분산 트레이싱 (W3C `traceparent` · Tempo · Exemplars)](#5-분산-트레이싱-w3c-traceparent--tempo--exemplars)
+- [6. Kubernetes Probes와 안전한 헬스체크](#6-kubernetes-probes와-안전한-헬스체크)
+- [7. 실무에서는? 오픈소스 LGTM vs Datadog · AWS 매니지드](#7-실무에서는-오픈소스-lgtm-vs-datadog--aws-매니지드)
+- [8. FAQ (면접 대비)](#8-faq-면접-대비)
 - [정리](#정리)
 
 ---
 
-## 1. 옵저버빌리티(Observability)란?
+## 1. 옵저버빌리티의 3대 축과 OpenTelemetry
 
-### 1.1 모니터링 vs 옵저버빌리티
+| 축 | 역할 | 장애 대응 질문 | 대표 오픈소스 | 대표 상용·클라우드 |
+|----|------|--------------|-------------|-----------------|
+| **Metrics** | 시계열 수치 집계 | "지금 에러율·p95가 튀었는가?" | Prometheus / Mimir | Datadog Metrics, AWS CloudWatch / AMP |
+| **Traces** | 요청 전 구간 흐름 추적 | "어느 서비스·SQL에서 5초 걸렸는가?" | Grafana Tempo / Jaeger | Datadog APM, AWS X-Ray |
+| **Logs** | 구조화된 상세 사건 기록 | "정확히 어떤 예외와 파라미터였는가?" | Grafana Alloy + Loki | Datadog Logs, AWS CloudWatch Logs |
 
-```
-모니터링 (Monitoring):
-"미리 정의한 것을 감시"
-- CPU 사용률 > 80%면 알림
-- 에러율 > 5%면 알림
-- 알려진 문제만 감지 가능
-
-옵저버빌리티 (Observability):
-"시스템 내부 상태를 외부에서 이해"
-- 왜 느려졌지? → 원인 추적 가능
-- 어디서 병목이지? → 분석 가능
-- 예상치 못한 문제도 파악 가능
-```
-
-모니터링은 "무엇을 볼지" 미리 정해야 합니다. 반면 옵저버빌리티는 시스템의 모든 상태를 수집해두고, 문제가 발생했을 때 "왜"를 추적할 수 있게 합니다.
-
-### 1.2 옵저버빌리티의 3가지 축
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Observability                        │
-│                                                         │
-│   ┌─────────────┐  ┌─────────────┐  ┌─────────────┐   │
-│   │   Metrics   │  │    Logs     │  │   Traces    │   │
-│   │   (메트릭)   │  │   (로그)    │  │  (트레이스)  │   │
-│   └─────────────┘  └─────────────┘  └─────────────┘   │
-│         │                │                │            │
-│    "무엇이"         "무슨 일이"       "어디서"         │
-│    "얼마나"         "일어났는가"      "어떤 경로로"    │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-| 축 | 설명 | 도구 예시 |
-|-----|------|----------|
-| **Metrics** | 수치화된 시계열 데이터 | Prometheus, Datadog |
-| **Logs** | 이벤트 기록 | ELK Stack, Loki |
-| **Traces** | 요청 흐름 추적 | Jaeger, Zipkin |
-
-세 가지를 조합하면 장애 원인을 빠르게 파악할 수 있습니다:
-- **Metrics**: "에러율이 5% 초과했다" (문제 발생 감지)
-- **Logs**: "PaymentService에서 timeout 에러 발생" (상세 내용)
-- **Traces**: "외부 PG사 API 호출에서 5초 지연" (병목 지점)
-
-### 1.3 실제 장애 대응 비교
-
-```
-장애 발생 시나리오:
-오전 10:05 - 사용자 "결제가 안 돼요" 신고
-
-옵저버빌리티 없이:
-├── "로그 파일 어디있지?"
-├── "어떤 서버에서 발생했지?"
-├── "재현이 안 되는데..."
-└── 3시간 후 원인 파악
-
-옵저버빌리티 있으면:
-├── 메트릭: 10:03부터 결제 API 지연 급증
-├── 로그: PaymentService에서 timeout 에러
-├── 트레이스: 외부 PG사 API 응답 5초
-└── 15분 만에 원인 파악
-```
+2026년 기준 가장 중요한 원칙은 **OpenTelemetry(OTel) 표준 계측**이다. 애플리케이션이 벤더 전용 SDK 대신 **Micrometer + OTel(OTLP)**로 데이터를 내보내면, 뒤쪽 백엔드만 `Grafana LGTM ↔ Datadog ↔ AWS X-Ray/AMP`로 코드 수정 없이 갈아끼울 수 있다.
 
 ---
 
-## 2. Prometheus & Micrometer
-
-### 2.1 Prometheus 아키텍처
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Prometheus 아키텍처                   │
-│                                                         │
-│   ┌─────────────┐     Pull      ┌─────────────┐        │
-│   │   Spring    │ ◀──────────── │ Prometheus  │        │
-│   │   Boot App  │  /actuator/   │   Server    │        │
-│   │             │  prometheus   │             │        │
-│   └─────────────┘               └──────┬──────┘        │
-│                                        │                │
-│                                        │ Query          │
-│                                        ▼                │
-│                                 ┌─────────────┐        │
-│                                 │   Grafana   │        │
-│                                 │  Dashboard  │        │
-│                                 └─────────────┘        │
-└─────────────────────────────────────────────────────────┘
-
-특징:
-- Pull 방식: Prometheus가 앱에서 메트릭을 가져감
-- 시계열 DB: 시간에 따른 메트릭 변화 저장
-- PromQL: 강력한 쿼리 언어
-```
-
-**Pull 방식의 장점:**
-- 애플리케이션은 메트릭을 노출만 하면 됨
-- Prometheus가 중앙에서 스크래핑 대상 관리
-- 애플리케이션의 독립성 유지
-
-### 2.2 Micrometer의 역할
-
-```
-Micrometer = 메트릭의 SLF4J (추상화 계층)
-
-┌─────────────────────────────────────────────────────────┐
-│                     Application Code                     │
-│                                                         │
-│              meterRegistry.counter("orders").increment() │
-│                              │                          │
-│                              ▼                          │
-│                    ┌─────────────────┐                  │
-│                    │   Micrometer    │                  │
-│                    │  (추상화 계층)   │                  │
-│                    └────────┬────────┘                  │
-│                             │                           │
-│          ┌──────────────────┼──────────────────┐       │
-│          ▼                  ▼                  ▼       │
-│   ┌────────────┐    ┌────────────┐    ┌────────────┐  │
-│   │ Prometheus │    │  Datadog   │    │ CloudWatch │  │
-│   │  Registry  │    │  Registry  │    │  Registry  │  │
-│   └────────────┘    └────────────┘    └────────────┘  │
-└─────────────────────────────────────────────────────────┘
-```
-
-Micrometer를 사용하면:
-- **벤더 중립적** 코드 작성 가능
-- 모니터링 시스템 변경 시 코드 수정 불필요
-- Spring Boot Actuator와 자동 통합
-
-### 2.3 프로젝트 설정
+## 2. Micrometer · Prometheus · OTLP 설정 (Spring Boot 4)
 
 ```kotlin
-// build.gradle.kts
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("io.micrometer:micrometer-registry-prometheus")
+    implementation("io.micrometer:micrometer-tracing-bridge-otel")
+    implementation("io.opentelemetry:opentelemetry-exporter-otlp")
 }
 ```
 
 ```yaml
-# application-prod.yml
 management:
   endpoints:
     web:
@@ -193,707 +72,220 @@ management:
         include: health, info, metrics, prometheus
   endpoint:
     health:
-      show-details: when_authorized
-  prometheus:
-    metrics:
-      export:
+      probes:
         enabled: true
+      show-details: when_authorized
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  tracing:
+    sampling:
+      probability: 0.1
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
 ```
 
-### 2.4 메트릭 엔드포인트 확인
-
-```bash
-# Prometheus 메트릭 조회
-curl http://localhost:8080/actuator/prometheus
-
-# 출력 예시
-# HELP jvm_memory_used_bytes Used JVM memory
-# TYPE jvm_memory_used_bytes gauge
-jvm_memory_used_bytes{area="heap",id="Eden Space"} 5.0331648E7
-jvm_memory_used_bytes{area="heap",id="Survivor Space"} 6291456.0
-
-# HELP http_server_requests_seconds HTTP request duration
-# TYPE http_server_requests_seconds summary
-http_server_requests_seconds_count{method="GET",uri="/api/products"} 150
-http_server_requests_seconds_sum{method="GET",uri="/api/products"} 12.5
-```
-
-Spring Boot Actuator가 자동으로 JVM, HTTP, 커넥션 풀 등의 기본 메트릭을 제공합니다.
+> **주의**: `http.server.requests`에 `percentiles-histogram: true`를 켜야만 Prometheus가 `*_bucket` 시계열을 생성해 `histogram_quantile(0.95, ...)`를 계산할 수 있다. 운영 트래픽이 크다면 트레이스 `sampling.probability`는 `1.0` 대신 `0.05~0.1`(또는 OTel Collector Tail Sampling: 에러·느린 요청만 100% 수집)로 조절한다.
 
 ---
 
-## 3. 메트릭 유형
+## 3. 메트릭 유형과 `@Observed` 커스텀 계측
 
 ### 3.1 4가지 기본 메트릭 타입
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  1. Counter (카운터)                                     │
-│     - 증가만 가능 (감소 불가)                            │
-│     - 재시작 시 0으로 리셋                               │
-│     - 예: 총 요청 수, 총 에러 수                         │
-│                                                         │
-│     0 → 1 → 2 → 3 → 4 → 5 → ...                        │
-└─────────────────────────────────────────────────────────┘
+| 타입 | 특징 | 예시 |
+|------|------|------|
+| **Counter** | 단조 증가 (`rate()`로 초당 비율 계산) | 주문 생성 수, 5xx 에러 수 |
+| **Gauge** | 증감하는 현재 스냅샷 | HikariCP 활성 커넥션, 로컬 큐 길이 |
+| **Timer** | 횟수 + 총 소요 시간 + 최대/분포 | API 지연 시간, 주문 처리 시간 |
+| **Histogram** | 버킷별 분포 (`p95`, `p99` 산출) | HTTP 응답 시간 분포 |
 
-┌─────────────────────────────────────────────────────────┐
-│  2. Gauge (게이지)                                      │
-│     - 증가/감소 모두 가능                                │
-│     - 현재 상태를 나타냄                                 │
-│     - 예: 현재 메모리 사용량, 활성 스레드 수             │
-│                                                         │
-│     50 → 70 → 45 → 80 → 30 → ...                       │
-└─────────────────────────────────────────────────────────┘
+> **Gauge 주의점**: `AtomicInteger`에 비즈니스 활성 주문 수를 담으면 Pod 재시작·다중 Pod 환경에서 값이 틀어진다. Gauge는 **JVM 힙, 스레드 수, 커넥션 풀, 로컬 큐 크기**처럼 프로세스 자체의 현재 상태에만 쓴다.
 
-┌─────────────────────────────────────────────────────────┐
-│  3. Timer (타이머)                                      │
-│     - 이벤트 지속 시간 + 발생 횟수                       │
-│     - 예: API 응답 시간, 쿼리 실행 시간                  │
-│                                                         │
-│     count: 100, sum: 5.2s, max: 0.5s                   │
-└─────────────────────────────────────────────────────────┘
+### 3.2 `@Observed`로 메트릭 + 트레이스 Span 동시 계측
 
-┌─────────────────────────────────────────────────────────┐
-│  4. Histogram (히스토그램)                               │
-│     - 값의 분포를 버킷으로 측정                          │
-│     - 예: 응답 시간 분포 (0-100ms: 50%, 100-500ms: 40%) │
-│                                                         │
-│     bucket_0.1: 50, bucket_0.5: 90, bucket_1.0: 98     │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 3.2 언제 무엇을 사용하는가?
-
-| 측정 대상 | 메트릭 타입 | 예시 |
-|----------|------------|------|
-| 누적 개수 | Counter | 주문 수, 에러 수 |
-| 현재 상태 | Gauge | 메모리 사용량, 활성 연결 수 |
-| 소요 시간 | Timer | API 응답 시간 |
-| 값 분포 | Histogram | 응답 시간 백분위 |
-
-### 3.3 Counter vs Gauge 선택 기준
-
-```
-Counter를 써야 할 때:
-- "지금까지 총 몇 건?" → 주문 수, 에러 수
-- 절대 감소하지 않는 값
-- rate() 함수로 "초당 증가율" 계산 가능
-
-Gauge를 써야 할 때:
-- "지금 현재 몇 개?" → 활성 연결 수, 큐 크기
-- 증가/감소가 모두 가능한 값
-- 순간 상태가 중요한 값
-```
-
----
-
-## 4. 커스텀 비즈니스 메트릭
-
-### 4.1 OrderMetrics 구현
+Micrometer `Observation` API(`@Observed`)를 쓰면 메서드 하나에 **Timer 메트릭**과 **분산 트레이싱 Span**을 중복 코드 없이 동시에 기록한다.
 
 ```kotlin
-// MetricsConfig.kt
-@Component
-class OrderMetrics(private val meterRegistry: MeterRegistry) {
-
-    // Counter: 주문 생성 수 (증가만)
-    private val orderCreatedCounter: Counter = Counter.builder("marketplace.orders.created")
-        .description("Total number of orders created")
-        .register(meterRegistry)
-
-    // Counter: 주문 취소 수
-    private val orderCancelledCounter: Counter = Counter.builder("marketplace.orders.cancelled")
-        .description("Total number of orders cancelled")
-        .register(meterRegistry)
-
-    // Counter: 주문 실패 수
-    private val orderFailedCounter: Counter = Counter.builder("marketplace.orders.failed")
+@Service
+class OrderService(
+    private val orderRepository: OrderJpaRepository,
+    private val meterRegistry: MeterRegistry
+) {
+    private val orderFailureCounter = Counter.builder("marketplace.orders.failed")
         .description("Total number of failed order attempts")
         .register(meterRegistry)
 
-    // Timer: 주문 생성 소요 시간
-    private val orderCreationTimer: Timer = Timer.builder("marketplace.orders.creation.time")
-        .description("Time taken to create an order")
-        .register(meterRegistry)
-
-    // Gauge: 현재 활성 주문 수
-    private val activeOrders: AtomicInteger = AtomicInteger(0)
-
-    init {
-        meterRegistry.gauge("marketplace.orders.active", activeOrders)
-    }
-
-    // 사용 메서드
-    fun incrementOrderCreated() {
-        orderCreatedCounter.increment()
-        activeOrders.incrementAndGet()
-    }
-
-    fun incrementOrderCancelled() {
-        orderCancelledCounter.increment()
-        activeOrders.decrementAndGet()
-    }
-
-    fun incrementOrderFailed() {
-        orderFailedCounter.increment()
-    }
-
-    // Timer로 소요 시간 측정
-    fun <T> timeOrderCreation(block: () -> T): T {
-        return orderCreationTimer.recordCallable(block)!!
-    }
-}
-```
-
-### 4.2 ProductMetrics 구현
-
-```kotlin
-@Component
-class ProductMetrics(private val meterRegistry: MeterRegistry) {
-
-    private val productCreatedCounter = Counter.builder("marketplace.products.created")
-        .description("Total number of products created")
-        .register(meterRegistry)
-
-    private val productViewCounter = Counter.builder("marketplace.products.views")
-        .description("Total number of product views")
-        .register(meterRegistry)
-
-    private val stockDecreasedCounter = Counter.builder("marketplace.products.stock.decreased")
-        .description("Total number of stock decrease operations")
-        .register(meterRegistry)
-
-    private val insufficientStockCounter = Counter.builder("marketplace.products.stock.insufficient")
-        .description("Total number of insufficient stock errors")
-        .register(meterRegistry)
-
-    fun incrementProductCreated() = productCreatedCounter.increment()
-    fun incrementProductView() = productViewCounter.increment()
-    fun incrementStockDecreased() = stockDecreasedCounter.increment()
-    fun incrementInsufficientStock() = insufficientStockCounter.increment()
-}
-```
-
-### 4.3 서비스에서 활용
-
-```kotlin
-// OrderService.kt에서 사용
-@Service
-class OrderService(
-    private val orderMetrics: OrderMetrics
-) {
-    fun createOrder(request: CreateOrderRequest): OrderResponse {
-        return orderMetrics.timeOrderCreation {
-            try {
-                // 주문 생성 로직
-                val order = processOrder(request)
-                orderMetrics.incrementOrderCreated()
-                order
-            } catch (e: Exception) {
-                orderMetrics.incrementOrderFailed()
-                throw e
-            }
+    @Observed(
+        name = "marketplace.order.create",
+        contextualName = "create-order",
+        lowCardinalityKeyValues = ["channel", "web"]
+    )
+    @Transactional
+    fun createOrder(buyerId: Long, request: CreateOrderRequest): OrderResponse {
+        return try {
+            val saved = orderRepository.save(Order.create(buyerId, request))
+            OrderResponse.from(saved)
+        } catch (ex: Exception) {
+            orderFailureCounter.increment()
+            throw ex
         }
     }
 }
 ```
 
-### 4.4 Prometheus에서 보이는 메트릭
-
-```
-# 주문 카운터
-marketplace_orders_created_total 150
-marketplace_orders_cancelled_total 12
-marketplace_orders_failed_total 3
-
-# 활성 주문 (Gauge)
-marketplace_orders_active 138
-
-# 주문 생성 시간 (Timer)
-marketplace_orders_creation_time_seconds_count 150
-marketplace_orders_creation_time_seconds_sum 45.2
-marketplace_orders_creation_time_seconds_max 1.2
-
-# 상품 메트릭
-marketplace_products_views_total 5000
-marketplace_products_stock_insufficient_total 23
-```
-
 ---
 
-## 5. 태그(Label)를 활용한 차원 분석
+## 4. 태그 카디널리티와 정확한 PromQL (RED · USE)
 
-### 5.1 태그의 중요성
+### 4.1 High Cardinality 금지
 
-```
-태그 없이:
-marketplace_orders_created_total 150
-→ 전체 주문 수만 알 수 있음
+`userId`, `orderId`, `requestId`처럼 무한히 늘어나는 값을 메트릭 태그에 넣으면 시계열 수가 기하급수적으로 폭발해 Prometheus OOM과 Datadog 과금 폭탄을 맞는다. 메트릭 태그에는 `status`, `payment_type`, `region`처럼 **값이 유한한 저카디널리티(Low Cardinality) 속성만** 넣고, 개별 `orderId`/`userId`는 **로그와 트레이스 속성(Span Attribute)**에 기록한다.
 
-태그 있으면:
-marketplace_orders_created_total{status="success",payment="card"} 100
-marketplace_orders_created_total{status="success",payment="bank"} 40
-marketplace_orders_created_total{status="failed",payment="card"} 10
-→ 결제 수단별, 상태별 분석 가능
-```
-
-태그를 사용하면 하나의 메트릭으로 다양한 차원의 분석이 가능합니다.
-
-### 5.2 태그 추가 방법
-
-```kotlin
-// 태그가 있는 Counter
-private fun orderCounter(status: String, paymentType: String): Counter {
-    return Counter.builder("marketplace.orders")
-        .tag("status", status)
-        .tag("payment_type", paymentType)
-        .register(meterRegistry)
-}
-
-// 사용
-fun recordOrder(paymentType: String, success: Boolean) {
-    val status = if (success) "success" else "failed"
-    orderCounter(status, paymentType).increment()
-}
-```
-
-### 5.3 태그 사용 시 주의사항
-
-```
-❌ 잘못된 사용:
-Counter.builder("orders")
-    .tag("user_id", userId)     // 사용자별로 메트릭 폭발!
-    .tag("order_id", orderId)   // 주문별로 메트릭 폭발!
-
-✓ 올바른 사용:
-Counter.builder("orders")
-    .tag("status", "success")      // 제한된 값
-    .tag("payment_type", "card")   // 제한된 값
-    .tag("region", "seoul")        // 제한된 값
-```
-
-태그의 조합 수(Cardinality)가 너무 많으면 메모리 사용량이 급증합니다.
-
-### 5.4 PromQL로 분석
+### 4.2 실무 필수 PromQL (RED & USE)
 
 ```promql
-# 전체 주문 수
-sum(marketplace_orders_created_total)
+# RED - Rate: 초당 요청 수
+sum(rate(http_server_requests_seconds_count[5m]))
 
-# 결제 수단별 주문 수
-sum by (payment_type) (marketplace_orders_created_total)
-
-# 실패율
-sum(marketplace_orders_created_total{status="failed"})
-  / sum(marketplace_orders_created_total) * 100
-
-# 최근 5분간 초당 주문 수
-rate(marketplace_orders_created_total[5m])
-```
-
----
-
-## 6. 헬스체크 (Health Check)
-
-### 6.1 헬스체크의 역할
-
-```
-"이 서비스가 정상인가?"를 판단하는 엔드포인트
-
-GET /actuator/health
-
-{
-  "status": "UP",          ← 전체 상태
-  "components": {
-    "db": { "status": "UP" },          ← DB 연결 OK
-    "redis": { "status": "UP" },       ← Redis OK
-    "kafka": { "status": "UP" },       ← Kafka OK
-    "diskSpace": { "status": "UP" }    ← 디스크 OK
-  }
-}
-
-활용:
-- Kubernetes: Liveness/Readiness Probe
-- 로드밸런서: 정상 인스턴스만 트래픽 전달
-- 모니터링: 장애 감지 및 알림
-```
-
-### 6.2 커스텀 HealthIndicator - Redis
-
-```kotlin
-// HealthIndicators.kt
-@Component
-@Profile("docker", "prod")
-class RedisHealthIndicator(
-    private val redisConnectionFactory: RedisConnectionFactory
-) : HealthIndicator {
-
-    override fun health(): Health {
-        return try {
-            val connection = redisConnectionFactory.connection
-            val pong = connection.ping()  // PING → PONG
-            connection.close()
-
-            if (pong != null) {
-                Health.up()
-                    .withDetail("status", "Redis is available")
-                    .withDetail("response", pong)
-                    .build()
-            } else {
-                Health.down()
-                    .withDetail("status", "Redis ping returned null")
-                    .build()
-            }
-        } catch (e: Exception) {
-            Health.down(e)
-                .withDetail("status", "Redis is unavailable")
-                .withDetail("error", e.message)
-                .build()
-        }
-    }
-}
-```
-
-### 6.3 커스텀 HealthIndicator - Kafka
-
-```kotlin
-@Component
-@Profile("docker", "prod")
-class KafkaHealthIndicator(
-    private val kafkaTemplate: KafkaTemplate<String, Any>
-) : HealthIndicator {
-
-    override fun health(): Health {
-        return try {
-            kafkaTemplate.producerFactory  // Producer 초기화 확인
-            Health.up()
-                .withDetail("status", "Kafka producer is initialized")
-                .build()
-        } catch (e: Exception) {
-            Health.down(e)
-                .withDetail("status", "Kafka is unavailable")
-                .build()
-        }
-    }
-}
-```
-
-### 6.4 Kubernetes Probe 설정
-
-```yaml
-# deployment.yaml
-spec:
-  containers:
-    - name: marketplace-api
-      livenessProbe:           # 살아있는지?
-        httpGet:
-          path: /actuator/health
-          port: 8080
-        initialDelaySeconds: 60
-        periodSeconds: 10
-        failureThreshold: 3    # 3번 실패하면 재시작
-
-      readinessProbe:          # 트래픽 받을 준비 됐는지?
-        httpGet:
-          path: /actuator/health
-          port: 8080
-        initialDelaySeconds: 30
-        periodSeconds: 5
-        failureThreshold: 3    # 3번 실패하면 트래픽 제외
-```
-
-### 6.5 Liveness vs Readiness
-
-| Probe | 목적 | 실패 시 |
-|-------|------|--------|
-| **Liveness** | 컨테이너 생존 확인 | 재시작 |
-| **Readiness** | 트래픽 수신 준비 확인 | 서비스 제외 (재시작 안 함) |
-
-```
-예시 시나리오:
-┌────────────────────────────────────────────────────────┐
-│ 1. Pod 시작                                            │
-│    Liveness: 체크 안 함 (initialDelaySeconds 대기)     │
-│    Readiness: FAIL → 트래픽 안 받음                    │
-│                                                        │
-│ 2. 앱 초기화 완료                                      │
-│    Liveness: UP                                        │
-│    Readiness: UP → 트래픽 받기 시작                    │
-│                                                        │
-│ 3. DB 연결 끊김                                        │
-│    Liveness: UP (앱 자체는 살아있음)                   │
-│    Readiness: DOWN → 트래픽 중단                       │
-│                                                        │
-│ 4. 앱 데드락                                           │
-│    Liveness: FAIL → 컨테이너 재시작                    │
-└────────────────────────────────────────────────────────┘
-```
-
----
-
-## 7. Grafana 대시보드
-
-### 7.1 Grafana의 역할
-
-```
-Prometheus (데이터 저장) → Grafana (시각화)
-
-┌─────────────────────────────────────────────────────────┐
-│                     Grafana Dashboard                    │
-│                                                         │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │   주문 수/분     │  │   응답 시간      │              │
-│  │   ▄▄▄█▄▄▄▄█    │  │   ___/\___/\_   │              │
-│  └─────────────────┘  └─────────────────┘              │
-│                                                         │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │   에러율         │  │   활성 사용자    │              │
-│  │      2.3%       │  │      1,234      │              │
-│  └─────────────────┘  └─────────────────┘              │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 7.2 데이터소스 설정
-
-```yaml
-# grafana/provisioning/datasources/datasources.yml
-apiVersion: 1
-datasources:
-  - name: Prometheus
-    type: prometheus
-    url: http://prometheus:9090
-    access: proxy
-    isDefault: true
-```
-
-### 7.3 유용한 PromQL 쿼리
-
-**RED Method (요청 기반 서비스):**
-
-```promql
-# Rate: 초당 요청 수
-rate(http_server_requests_seconds_count[5m])
-
-# Errors: 에러율 (%)
+# RED - Errors: 5xx 에러율 (%)
 sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
   / sum(rate(http_server_requests_seconds_count[5m])) * 100
 
-# Duration: 평균 응답 시간
-rate(http_server_requests_seconds_sum[5m])
-  / rate(http_server_requests_seconds_count[5m])
+# RED - Duration: 전체 인스턴스 기준 정확한 p95 응답 시간 (반드시 sum by (le)!)
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(http_server_requests_seconds_bucket[5m]))
+)
 
-# Duration: 95퍼센타일 응답 시간
-histogram_quantile(0.95,
-  rate(http_server_requests_seconds_bucket[5m]))
-```
-
-**USE Method (리소스):**
-
-```promql
-# Utilization: JVM 메모리 사용률
-jvm_memory_used_bytes{area="heap"}
-  / jvm_memory_max_bytes{area="heap"} * 100
-
-# Saturation: HikariCP 대기 스레드
+# USE - JVM 힙 사용률 & HikariCP 대기 스레드
+sum(jvm_memory_used_bytes{area="heap"}) / sum(jvm_memory_max_bytes{area="heap"}) * 100
 hikaricp_connections_pending
-
-# Errors: DB 연결 타임아웃
-hikaricp_connections_timeout_total
-```
-
-**비즈니스 메트릭:**
-
-```promql
-# 분당 주문 수
-rate(marketplace_orders_created_total[1m]) * 60
-
-# 주문 성공률
-sum(marketplace_orders_created_total{status="success"})
-  / sum(marketplace_orders_created_total) * 100
 ```
 
 ---
 
-## 8. 알림 설정
+## 5. 분산 트레이싱 (W3C `traceparent` · Tempo · Exemplars)
 
-### 8.1 알림 규칙 예시
+MSA나 이벤트 기반(3편 Kafka) 구조에서는 HTTP 요청 하나가 여러 서비스와 비동기 Consumer를 거친다.
+
+- **W3C `traceparent` 전파**: Spring Boot 4 + Micrometer Tracing은 `RestClient` HTTP 헤더와 Spring Kafka 메시지 헤더에 `traceparent`를 자동으로 싣고 복원한다.
+- **Exemplars(메트릭 → 트레이스 원클릭 점프)**: Prometheus가 히스토그램 버킷에 대표 `trace_id`를 함께 저장하면, Grafana p95 그래프에서 갑자기 튄 지점을 클릭하는 것만으로 **그 순간 느렸던 실제 Trace와 해당 요청의 JSON 로그까지 바로 이동**한다.
+
+---
+
+## 6. Kubernetes Probes와 안전한 헬스체크
+
+### 6.1 절대 하면 안 되는 실수: `livenessProbe`에 `/actuator/health` 지정
+
+> **치명적 장애 패턴**
+>
+> `/actuator/health`는 DB·Redis·Kafka·디스크 상태를 모두 합산한다. 이를 `livenessProbe`에 걸어두면 **Redis나 Kafka가 10초만 흔들려도 Kubernetes가 멀쩡한 앱 Pod 전부를 연쇄 재시작(CrashLoopBackOff)**해 장애를 키운다.
+
+반드시 `management.endpoint.health.probes.enabled: true`를 켜고 세 가지 Probe를 분리한다.
 
 ```yaml
-# Prometheus alerting rules
-groups:
-  - name: marketplace-alerts
-    rules:
-      # 에러율 5% 초과
-      - alert: HighErrorRate
-        expr: |
-          sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
-          / sum(rate(http_server_requests_seconds_count[5m])) > 0.05
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "High error rate detected"
-          description: "Error rate is {{ $value | humanizePercentage }}"
+spec:
+  terminationGracePeriodSeconds: 40
+  containers:
+    - name: marketplace-api
+      startupProbe:
+        httpGet:
+          path: /actuator/health/liveness
+          port: 8080
+        failureThreshold: 30
+        periodSeconds: 5
 
-      # 응답 시간 2초 초과
-      - alert: SlowResponseTime
-        expr: |
-          histogram_quantile(0.95,
-            rate(http_server_requests_seconds_bucket[5m])) > 2
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Slow response time"
+      livenessProbe:
+        httpGet:
+          path: /actuator/health/liveness
+          port: 8080
+        periodSeconds: 10
+        failureThreshold: 3
 
-      # 서비스 다운
-      - alert: ServiceDown
-        expr: up == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Service {{ $labels.instance }} is down"
+      readinessProbe:
+        httpGet:
+          path: /actuator/health/readiness
+          port: 8080
+        periodSeconds: 5
+        failureThreshold: 3
 ```
 
-### 8.2 알림 설정 팁
+| Probe | 엔드포인트 | 포함 대상 | 실패 시 동작 |
+|-------|-----------|----------|-------------|
+| **Startup** | `/actuator/health/liveness` | 초기 기동 완료 여부 | 기동 완료 전까지 Liveness·Readiness 대기 |
+| **Liveness** | `/actuator/health/liveness` | 프로세스 생존(`livenessState`)만! 외부 의존성 절대 제외 | 컨테이너 재시작 |
+| **Readiness** | `/actuator/health/readiness` | 트래픽 수신 가능(`readinessState`, 필요 시 필수 DB) + Graceful Shutdown 시 즉시 `OUT_OF_SERVICE` | 서비스 엔드포인트에서 제외 (재시작 안 함) |
 
-- **for 절**: 일시적 스파이크 무시 (5분간 지속 시에만 알림)
-- **severity 레이블**: 알림 우선순위 분류
-- **annotations**: Slack/PagerDuty 메시지에 포함될 내용
+### 6.2 커스텀 HealthIndicator 작성 시 자원 누수·가짜 체크 주의
+
+```kotlin
+@Component
+@Profile("docker", "prod")
+class KafkaBrokerHealthIndicator(
+    private val kafkaAdmin: KafkaAdmin
+) : HealthIndicator {
+
+    override fun health(): Health = try {
+        AdminClient.create(kafkaAdmin.configurationProperties).use { admin ->
+            val clusterId = admin.describeCluster().clusterId().get(2, TimeUnit.SECONDS)
+            Health.up().withDetail("clusterId", clusterId).build()
+        }
+    } catch (ex: Exception) {
+        Health.down(ex).build()
+    }
+}
+```
+
+- Redis 헬스체크는 Spring Boot 기본 `RedisHealthIndicator`를 그대로 쓰고, 직접 구현할 때도 반드시 `.use {}`로 커넥션을 닫아 누수를 막는다.
+- `kafkaTemplate.producerFactory` 객체만 읽는 코드는 브로커가 죽어 있어도 항상 `UP`이 뜨므로, 실제 클러스터 도달성을 `AdminClient`로 짧게(2초 타임아웃) 확인하되 **Liveness 그룹에는 절대 넣지 않는다.**
 
 ---
 
-## 9. 프로젝트 파일 구조
+## 7. 실무에서는? 오픈소스 LGTM vs Datadog · AWS 매니지드
 
-```
-marketplace/
-├── marketplace-api/
-│   ├── build.gradle.kts              # actuator, micrometer-prometheus
-│   └── src/main/
-│       ├── kotlin/.../config/
-│       │   ├── MetricsConfig.kt      # OrderMetrics, ProductMetrics
-│       │   └── HealthIndicators.kt   # Redis, Kafka 헬스체크
-│       └── resources/
-│           └── application-prod.yml  # Prometheus 엔드포인트 설정
-│
-├── k8s/monitoring/
-│   └── prometheus.yaml               # Prometheus 배포 설정
-│
-├── grafana/
-│   └── provisioning/
-│       └── datasources/
-│           └── datasources.yml       # Prometheus 데이터소스
-│
-└── docker-compose.yml                # Prometheus, Grafana 서비스
-```
+실무 팀의 성장 단계에 따라 옵저버빌리티 스택 선택이 달라진다.
+
+| 스택 | 구성 | 장점 | 트레이드오프 |
+|------|------|------|------------|
+| **Grafana LGTM + OTel** | Prometheus/Mimir + Grafana + Tempo + Loki/Alloy | SaaS 과금 없이 대규모 트래픽에서 비용 효율 극대화 | 스토리지·컴팩션·알람 인프라를 팀이 직접 운영 |
+| **Datadog APM & Infrastructure** | Datadog Agent / OTLP → Datadog SaaS | 설치 즉시 메트릭·트레이스·로그·DBM 자동 상관관계, 인프라 인건비 대폭 절감 | 호스트 수·커스텀 메트릭·인덱싱 로그 증가 시 월 비용 급증 (카디널리티 관리 필수) |
+| **AWS 네이티브** | CloudWatch + X-Ray / Managed Prometheus(AMP) & Grafana(AMG) | IAM·ALB·RDS·ECS/EKS와 기본 연동 | 복잡한 APM 드릴다운 UX는 Datadog 대비 아쉬울 수 있음 |
+
+**실무 성장 곡선**: 초기·성장기 팀은 **Datadog**이나 **AWS CloudWatch/X-Ray**로 엔지니어 시간을 사고, 트래픽이 커져 월 관측 비용이 억 단위로 늘어나면 **OpenTelemetry 계측은 그대로 둔 채** 백엔드만 **Grafana LGTM**으로 점진 이전하는 전략이 가장 흔하다.
 
 ---
 
-## 10. 면접 대비 Q&A
+## 8. FAQ (면접 대비)
 
-### Q1. 옵저버빌리티의 3가지 축은?
+### Q1. 왜 `livenessProbe`에 `/actuator/health`를 쓰면 안 되는가?
 
-| 축 | 목적 | 예시 |
-|---|------|------|
-| **Metrics** | 수치로 상태 파악 | CPU 80%, 에러율 2% |
-| **Logs** | 이벤트 상세 기록 | 에러 스택트레이스 |
-| **Traces** | 요청 흐름 추적 | A서비스 → B서비스 → DB |
+외부 의존성(Redis, Kafka, 외부 API)의 일시 장애가 앱 컨테이너 재시작으로 번져 정상 트래픽까지 마비시키기 때문이다. Liveness는 프로세스 생존만 보는 `/actuator/health/liveness`로 격리한다.
 
-### Q2. Counter와 Gauge의 차이는?
+### Q2. PromQL에서 `histogram_quantile(0.95, rate(..._bucket[5m]))`만 쓰면 틀리는 이유는?
 
-```
-Counter: 증가만 가능, 누적 값
-- 총 요청 수, 총 에러 수
-- 재시작 시 0으로 리셋
-- rate() 함수로 초당 증가율 계산
+인스턴스나 URI 라벨이 여러 개일 때 `sum by (le)` 없이 `histogram_quantile`을 돌리면 라벨 조합마다 별개 곡선이 쪼개져 전체 서비스 p95가 나오지 않는다. 반드시 `sum by (le)`로 버킷을 먼저 합산한다.
 
-Gauge: 증가/감소 가능, 현재 상태
-- 메모리 사용량, 활성 연결 수
-- 순간 값을 나타냄
-```
+### Q3. 왜 OpenTelemetry(OTel) 표준으로 계측해야 하는가?
 
-### Q3. Prometheus의 Pull 방식 장점은?
-
-```
-Push 방식:
-앱 → 모니터링 서버 전송
-- 앱이 모니터링 서버 주소를 알아야 함
-- 서버 장애 시 데이터 유실
-
-Pull 방식 (Prometheus):
-Prometheus → 앱에서 가져감
-- 앱은 메트릭 노출만
-- 중앙에서 스크래핑 대상 관리
-- 앱 독립성 유지
-```
-
-### Q4. Liveness와 Readiness Probe의 차이는?
-
-| Probe | 목적 | 실패 시 |
-|-------|------|--------|
-| **Liveness** | 컨테이너 생존 확인 | 재시작 |
-| **Readiness** | 트래픽 수신 준비 확인 | 서비스 제외 |
-
-Liveness는 "죽었니?"를 확인하고, Readiness는 "준비됐니?"를 확인합니다.
-
-### Q5. rate()와 increase()의 차이는?
-
-```promql
-# rate(): 초당 평균 증가율
-rate(http_requests_total[5m])  → 10.5 (초당 10.5개)
-
-# increase(): 기간 내 총 증가량
-increase(http_requests_total[5m])  → 3150 (5분간 3150개)
-
-관계: increase() ≈ rate() × 시간(초)
-```
-
-- **rate()**: 대시보드에서 초당 처리량 표시
-- **increase()**: 특정 기간 동안 총 발생 건수 확인
-
-### Q6. 어떤 메트릭을 모니터링해야 하나요?
-
-**RED Method (요청 기반 서비스):**
-- **R**ate: 초당 요청 수
-- **E**rrors: 에러율
-- **D**uration: 응답 시간
-
-**USE Method (리소스):**
-- **U**tilization: 사용률 (CPU 80%)
-- **S**aturation: 포화도 (큐 대기)
-- **E**rrors: 에러 수
-
-```
-서비스(API, 마이크로서비스) → RED Method
-리소스(CPU, 메모리, DB) → USE Method
-```
+벤더 전용 에이전트·SDK에 종속되지 않기 때문이다. OTLP 표준으로 내보내면 초기에는 Datadog이나 AWS X-Ray로 보내다가, 규모가 커졌을 때 코드 변경 없이 OTel Collector 설정만 바꿔 Grafana Tempo/Mimir로 전환할 수 있다.
 
 ---
 
-## 11. 핵심 정리
+## 정리
 
-| 개념 | 설명 | 도구 |
-|------|------|------|
-| **Metrics** | 수치 기반 시계열 데이터 | Prometheus + Micrometer |
-| **Logs** | 상세 이벤트 기록 | ELK, Loki |
-| **Traces** | 분산 요청 추적 | Jaeger, Zipkin |
-| **Counter** | 누적 카운터 (증가만) | 요청 수, 에러 수 |
-| **Gauge** | 현재 상태 (증감 가능) | 메모리, 연결 수 |
-| **Timer** | 소요 시간 + 횟수 | API 응답 시간 |
-| **HealthCheck** | 서비스 상태 확인 | Kubernetes Probe |
+### Quick Checklist
+
+- [ ] `management.endpoint.health.probes.enabled: true`를 켜고 `liveness` / `readiness` / `startup` Probe를 분리했는가?
+- [ ] `percentiles-histogram.http.server.requests: true`를 켜고 `sum by (le)`로 p95/p99를 집계하는가?
+- [ ] 메트릭 태그에서 `userId`·`orderId` 같은 고카디널리티 값을 제거했는가?
+- [ ] `@Observed` + OpenTelemetry(OTLP)로 메트릭과 분산 트레이스를 벤더 중립적으로 수집하는가?
+- [ ] 알람 규칙에 `for` 지속 시간과 `severity`를 두어 일시 스파이크 오탐을 막았는가?
 
 ---
 
-## 다음 편 예고
+다음 편에서는 **Spring Boot 4 내장 Structured Logging, OTel Trace ID 연동, Grafana Alloy(Promtail 대체)와 Datadog Logs**를 다룬다.
 
-다음 7편에서는 **옵저버빌리티의 두 번째 축인 로그(Logs)** 를 다룬다.
-
-- SLF4J, Logback, Log4j2 기술 스택 비교
-- 구조화된 로그(JSON) 설정
-- MDC를 활용한 요청 추적
-- ELK Stack, Loki를 활용한 중앙 집중식 로그 관리
-- 실무에서 주의할 점 (민감정보 마스킹, 성능 등)
-
-[7편: 로깅 실무 가이드](/blog/springboot-practical-guide-7)로 이동
+👉 [다음: 7편 - 로깅 전략과 파이프라인](/blog/springboot-practical-guide-7)
