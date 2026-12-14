@@ -1,10 +1,10 @@
 ---
-title: "Spring Boot Practical Guide Part 2: Caching Strategy and Redis"
-description: "A complete caching guide from Cache-Aside pattern to cache problem resolution, ready to apply in production"
+title: "Spring Boot Practical Guide Part 2: Caching Strategy with Redis & Valkey"
+description: "A production Spring Boot 4 caching guide covering Cache-Aside DTOs, after-commit invalidation, Stampede/Penetration/Avalanche defense, Valkey, AWS ElastiCache, CloudFront, and Datadog"
 pubDate: "2026-01-25T11:00:00+09:00"
 lang: en
-tags: ["Spring Boot", "Redis", "Cache", "Backend", "Practical Guide"]
-heroImage: "../../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Cache", "Redis", "Valkey", "Backend", "Practical Guide"]
+heroImage: "../../../assets/SpringBootPracticalGuide2.png"
 ---
 
 ## Series Navigation
@@ -17,706 +17,560 @@ heroImage: "../../../assets/PracticalGuideSeries.png"
 
 ## Introduction
 
-Caching is a powerful tool for improving performance, but when used incorrectly, it only adds complexity. In this part, we cover **when to introduce caching** and **how to implement it correctly**.
+Caching can multiply throughput overnight, but adding it without discipline introduces stale data and memory outages that are harder to debug than slow SQL. This guide explains **when to introduce caching** and **how to implement it safely on Spring Boot 4 with Redis or Valkey**.
 
 **What Part 2 covers:**
-- Criteria for deciding when to introduce caching
-- Choosing caching strategies based on data characteristics
-- Cache-Aside pattern and correct implementation (DTO caching)
-- Resolving cache data inconsistency issues
-- Cache problems (Stampede, Penetration, Avalanche)
+- Deciding when caching is actually warranted and rolling it out in stages
+- Choosing caching strategies by data volatility and access pattern
+- Cache-Aside with DTOs and safe `AFTER_COMMIT` invalidation
+- Production-safe defenses against Stampede, Penetration, Avalanche, and Hot Keys
+- Moving to Valkey after Redis's license change, plus AWS ElastiCache, CloudFront, and Datadog in production
 
 ### Table of Contents
 
-- [What is a Cache?](#1-what-is-a-cache)
-- [When to Introduce Caching](#2-when-to-introduce-caching)
-- [Strategy Selection by Data Characteristics](#3-strategy-selection-by-data-characteristics)
-- [Cache-Aside Pattern](#4-cache-aside-pattern-lazy-loading)
-- [Cache Data Inconsistency Problem](#5-cache-data-inconsistency-problem)
-- [Other Caching Patterns](#6-other-caching-patterns)
-- [Cache Invalidation Strategies](#7-cache-invalidation-strategies)
-- [Cache Problems and Solutions](#8-cache-problems-and-solutions)
-- [Local Cache vs Distributed Cache](#9-local-cache-vs-distributed-cache)
-- [Real Project Application Examples](#10-real-project-application-examples)
-- [FAQ](#11-faq-frequently-asked-questions)
+- [1. What Is Caching?](#1-what-is-caching)
+- [2. When to Introduce Caching](#2-when-to-introduce-caching)
+- [3. Choosing a Strategy by Data Characteristics](#3-choosing-a-strategy-by-data-characteristics)
+- [4. Cache-Aside Pattern (Lazy Loading)](#4-cache-aside-pattern-lazy-loading)
+- [5. Cache Consistency Issues](#5-cache-consistency-issues)
+- [6. Other Caching Patterns and Eviction Policies](#6-other-caching-patterns-and-eviction-policies)
+- [7. Cache Invalidation Strategies](#7-cache-invalidation-strategies)
+- [8. Classic Cache Failure Modes and Fixes](#8-classic-cache-failure-modes-and-fixes)
+- [9. Local vs. Distributed Cache, Valkey, and Cloud Alternatives](#9-local-vs-distributed-cache-valkey-and-cloud-alternatives)
+- [10. Real-World Spring Boot 4 Configuration](#10-real-world-spring-boot-4-configuration)
+- [11. FAQ (Frequently Asked Questions)](#11-faq-frequently-asked-questions)
 - [Summary](#summary)
 
 ---
 
-## 1. What is a Cache?
+## 1. What Is Caching?
 
-A cache is a technique that stores frequently accessed data in a fast storage layer to reduce response time and decrease DB load.
+Caching stores frequently accessed data in fast memory to cut latency and offload database queries.
 
-### 1.1 Response Time Comparison
+### 1.1 Latency Comparison
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Response Time by Storage Type                              │
+│  Typical Read Latency                                        │
 ├─────────────────────────────────────────────────────────────┤
 │                                                             │
-│  DB Query:      ~10ms   (Network + Disk I/O)               │
-│  Redis Query:   ~1ms    (Network + Memory)                  │
-│  Local Cache:   ~0.01ms (Memory only)                       │
+│  Database:          ~10ms   (Network + Disk / Buffer Pool)   │
+│  Redis / Valkey:    ~1ms    (Network + Memory)              │
+│  Local (Caffeine):  ~0.01ms (In-process JVM Heap)           │
 │                                                             │
-│  * Local cache is 100x faster than Redis                    │
+│  ※ Local cache skips network hops (~100x faster than L2)    │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### 1.2 Cache Effect Calculation
+### 1.2 Impact Example
 
 ```
-Assuming QPS 1000, DB query 10ms:
+At 1,000 QPS with a 10ms DB query:
 
-Without cache:     1000 x 10ms = 10 seconds/sec of DB load
-Cache 90% hit:     100 x 10ms = 1 second/sec of DB load (10x reduction!)
+No cache:       1,000 × 10ms = 10s/sec of DB query time
+90% hit ratio:    100 × 10ms =  1s/sec of DB query time (10x reduction)
 ```
 
-### 1.3 Cache Suitability Assessment
+### 1.3 What Should (and Should Not) Be Cached
 
-| Suitable Data | Unsuitable Data |
-|--------------|----------------|
-| Frequently read data | Frequently changing data |
-| Rarely changing data | Data requiring real-time accuracy |
-| Data with high computation cost | User-specific sensitive data |
-| Shareable data | One-time data |
+| Good Candidates | Poor Candidates |
+|-----------------|-----------------|
+| Read-heavy data | Frequently mutated data |
+| Rarely changing data | Strictly real-time data |
+| Expensive aggregations | Sensitive per-user private data |
+| Shared across many users | One-off responses |
 
 ```
-Marketplace example:
+Marketplace examples:
 
-Suitable: Product listings, categories, popular products, configuration values
-Not suitable: Stock quantities, payment status, real-time prices
+✅ Good fit: Product detail, category tree, top-10 popular products, app config
+❌ Poor fit: Inventory stock, payment status, real-time account balance
 ```
 
 ---
 
 ## 2. When to Introduce Caching
 
-> **Key point**: Caching is not "nice to have" -- it should be introduced **when a problem occurs**.
+> **Rule**: Never add a cache "just in case." Introduce it **after measuring a real bottleneck**.
 
-### 2.1 Introduction Signals (Consider caching in these situations)
+### 2.1 Signals Worth Investigating
 
 ```
-1. DB CPU usage consistently above 70%
-2. Same queries being executed repeatedly (slow query log analysis)
-3. API response time failing SLA (e.g., p95 > 500ms)
-4. DB connection pool exhaustion
-5. Expected traffic surge (events, promotions)
+1. Sustained DB CPU utilization above 70%
+2. Identical read queries dominating slow-query logs / Performance Insights
+3. API latency missing SLO targets (e.g., p95 > 500ms)
+4. HikariCP connection pool wait times spiking
+5. Upcoming promotion or flash-sale traffic surge
 ```
 
-### 2.2 SLA/SLO/SLI Terminology
+### 2.2 SLA / SLO / SLI Quick Reference
 
 | Term | Meaning | Example |
 |------|---------|---------|
-| **SLI** (Indicator) | Actual measured value | p95 response time = 320ms |
-| **SLO** (Objective) | Internal target | p95 < 500ms |
-| **SLA** (Agreement) | External commitment (compensation on violation) | p95 < 1000ms |
+| **SLI** (Indicator) | Actual measured metric | p95 latency = 320ms |
+| **SLO** (Objective) | Internal reliability target | p95 < 500ms |
+| **SLA** (Agreement) | External contractual promise | p95 < 1000ms |
 
-```
-SLA example:
-
-[Response Time]
-- p50: Under 100ms   (50% of requests respond within 100ms)
-- p95: Under 500ms   (95% of requests respond within 500ms)
-- p99: Under 1000ms  (99% of requests respond within 1 second)
-
-[Availability]
-- 99.9%  -> Approximately 43 minutes of downtime per month allowed
-- 99.99% -> Approximately 4 minutes of downtime per month allowed
-```
-
-### 2.3 Introduction Decision Flow
+### 2.3 Decision Flow
 
 ```
                         Start
                           │
                           ▼
                   ┌───────────────┐
-                  │ Is response   │
-                  │ time slow?    │
+                  │ Is latency    │
+                  │ too slow?     │
                   └───────────────┘
                      │         │
                    YES        NO
                      │         │
                      ▼         ▼
-              ┌──────────┐   Cache not needed
-              │ Is DB    │   (Avoid premature optimization)
-              │ the cause?│
+              ┌──────────┐   No cache needed
+              │ Is DB the│   (avoid premature optimization)
+              │ cause?   │
               └──────────┘
                  │    │
                YES   NO
                  │    │
                  ▼    ▼
-          ┌──────────┐  Fix other bottlenecks
-          │ Can query │  (Network, external APIs)
-          │ be optimized?│
+          ┌──────────┐  Fix other bottleneck
+          │ Can SQL/ │  (network, external API)
+          │ index fix│
           └──────────┘
              │    │
            YES   NO
              │    │
              ▼    ▼
-       Index/query  ┌──────────┐
-       tuning first │ Read:Write│
-                   │ > 10:1?  │
-                   └──────────┘
-                      │    │
-                    YES   NO
-                      │    │
-                      ▼    ▼
-                 Introduce  Consider DB
-                 caching    scale-up
+        Tune SQL/   ┌──────────┐
+        indexes     │ Read:Write│
+        first       │ > 10:1?   │
+                    └──────────┘
+                       │    │
+                     YES   NO
+                       │    │
+                       ▼    ▼
+                  Add cache  Scale DB / shard
 ```
 
-### 2.4 Pre-Introduction Checklist
+### 2.4 Staged Rollout Strategy
 
 ```
-□ Have you measured the current bottleneck? (APM, slow query logs)
-□ Have you explored solutions without caching? (Indexes, query optimization)
-□ Have you identified the read/write ratio of the data to cache?
-□ Have you defined the acceptable range of data inconsistency?
-□ Do you have a fallback strategy for cache failures?
-□ Do you have a plan for monitoring cache hit rate?
-```
+[Stage 1] Local cache (Caffeine)
+          - Zero extra infrastructure
+          - Great for single-node apps or 10–30s staleness tolerance
 
-### 2.5 When NOT to Introduce Caching
+[Stage 2] Distributed cache (Valkey / Redis)
+          - Shared across multiple app instances
+          - Consistent invalidation and larger memory footprint
 
-```
-"We'll need it when traffic grows later" -> Premature optimization
-"Other companies use Redis too" -> Baseless adoption
-Write-heavy data -> Minimal cache benefit
-Data requiring real-time accuracy -> Stock, payment status
-User-specific data -> Low cache hit rate
-```
-
-### 2.6 Phased Introduction Strategy
-
-```
-[Phase 1] Start with local cache (Caffeine)
-          - Immediate application without additional infrastructure
-          - For single server or when data inconsistency is acceptable
-
-[Phase 2] Switch to distributed cache (Redis)
-          - Multi-server environment
-          - When data consistency is needed
-
-[Phase 3] Multi-level cache setup (Caffeine + Redis)
-          - Hot data in local, everything in Redis
-          - When optimal performance is required
+[Stage 3] Multi-level cache (L0 CloudFront + L1 Caffeine + L2 Valkey/Redis)
+          - Absorbs hot-key bursts at edge and in-process memory
+          - Minimizes network hops and origin DB load at scale
 ```
 
 ---
 
-## 3. Strategy Selection by Data Characteristics
+## 3. Choosing a Strategy by Data Characteristics
 
-> **Key point**: Don't handle all data with a single strategy. Use different strategies based on characteristics!
+> **Rule**: Do not force one caching pattern and one TTL across every domain entity.
 
-### 3.1 Recommended Strategy by Characteristics
+### 3.1 Recommended Strategy Matrix
 
-| Data Characteristics | Example | Recommended Strategy | TTL |
-|---------------------|---------|---------------------|-----|
-| **Rarely changes** | Categories, terms, settings | Read-Through + Refresh-Ahead | 1 hour ~ 1 day |
-| **Occasionally changes** | Product info, profiles | Cache-Aside + Explicit invalidation | 5 ~ 30 min |
-| **Frequently changes** | Stock, prices | No caching or very short TTL | 10 ~ 30 sec |
-| **Write-heavy** | View counts, likes | Write-Behind | N/A (batch) |
-| **High computation cost** | Statistics, rankings, aggregations | Cache-Aside + Long TTL | 5 min ~ 1 hour |
-
-### 3.2 Decision Criteria
-
-```
-1. Read:Write ratio
-   - 100:1 or higher -> Aggressive caching
-   - Around 10:1 -> Selective caching
-   - 1:1 or lower -> Minimal cache benefit
-
-2. Inconsistency tolerance
-   - Not tolerable (stock, payments) -> No caching
-   - Seconds tolerable -> Short TTL (10~30 sec)
-   - Minutes tolerable -> Normal TTL + invalidation
-
-3. Access pattern
-   - Hot Data (popular products) -> Local cache + Redis (multi-level)
-   - Cold Data (old products) -> Redis only or no caching
-
-4. Computation cost
-   - Simple query -> Small cache benefit
-   - Aggregation/sorting/join -> Large cache benefit
-```
+| Data Profile | Examples | Recommended Strategy | TTL |
+|--------------|----------|---------------------|-----|
+| **Almost static** | Categories, policies, settings | Read-Through + Refresh-Ahead | 1h–24h |
+| **Occasionally updated** | Product details, profiles | Cache-Aside + after-commit eviction | 5–30m |
+| **Frequently updated** | Inventory, payment state | Do not cache (or ≤ 10–30s if relaxed) | - |
+| **Write-heavy** | View counts, likes | Write-Behind (async batch sync) | N/A |
+| **Expensive to compute** | Analytics, leaderboards | Cache-Aside + longer TTL / pre-warming | 5m–1h |
 
 ---
 
 ## 4. Cache-Aside Pattern (Lazy Loading)
 
-**The most widely used pattern.** The application directly manages the cache and DB.
+The most widely used pattern in backend services, where application code orchestrates both cache and database.
 
-### 4.1 How It Works
+### 4.1 Flow
 
 ```
 [Read - Cache Hit]
-Client -> App -> Cache (HIT) -> Return data
+Client → App → Cache (HIT) → Return value
 
 [Read - Cache Miss]
-Client -> App -> Cache (MISS) -> DB query -> Save to Cache -> Return data
+Client → App → Cache (MISS) → Query DB → Store in Cache → Return value
 
 [Write]
-Client -> App -> Save to DB -> Invalidate Cache (or update)
+Client → App → Update DB (COMMIT) → Evict Cache
 ```
 
-### 4.2 Entity Caching is an Anti-pattern!
+### 4.2 Why Caching JPA Entities Is an Anti-Pattern
 
 ```kotlin
-// Bad example: Caching Entity directly
 @Cacheable(value = ["products"], key = "#id")
-fun getProduct(id: Long): Product {  // Returns Entity
+fun getProductBadExample(id: Long): Product {
     return productRepository.findById(id).orElseThrow()
 }
 ```
 
-**Why Entity caching is problematic:**
+| Issue | Explanation |
+|-------|-------------|
+| Lazy loading failures | Detached cached entities throw `LazyInitializationException` |
+| Serialization crashes | Hibernate proxy wrappers break JSON serializers |
+| Accidental data leaks | Internal audit fields and nested relations get serialized |
+| Memory bloat | Full entity graphs consume far more RAM than needed |
+| Schema coupling | Entity refactors break deserialization of existing cache entries |
 
-| Problem | Description |
-|---------|-------------|
-| Lazy Loading errors | Entity retrieved from cache is outside persistence context -> `LazyInitializationException` |
-| Serialization issues | Hibernate Proxy object serialization can fail |
-| Unnecessary data exposure | Internal fields and associated Entities get cached/exposed |
-| Increased cache size | Storing entire Entity -> Memory waste |
-| Dirty checking malfunction | Modifying cached Entity may cause unintended DB updates |
-
-### 4.3 Correct Implementation (Using DTOs)
+### 4.3 Correct Implementation (DTO Caching)
 
 ```kotlin
-// Correct example: DTO caching
-
-// 1. Define cache DTO
 data class ProductCacheDto(
     val id: Long,
     val name: String,
     val price: BigDecimal,
     val status: ProductStatus,
-    val stockQuantity: Int,
     val categoryId: Long,
     val categoryName: String
 ) {
     companion object {
-        fun from(product: Product): ProductCacheDto {
-            return ProductCacheDto(
-                id = product.id!!,
-                name = product.name,
-                price = product.price,
-                status = product.status,
-                stockQuantity = product.stockQuantity,
-                categoryId = product.category.id!!,
-                categoryName = product.category.name
-            )
+        fun from(product: Product): ProductCacheDto = ProductCacheDto(
+            id = product.id!!,
+            name = product.name,
+            price = product.price,
+            status = product.status,
+            categoryId = product.category.id!!,
+            categoryName = product.category.name
+        )
+    }
+}
+```
+
+```kotlin
+@Service
+class ProductQueryService(
+    private val productRepository: ProductJpaRepository
+) {
+    @Transactional(readOnly = true)
+    @Cacheable(value = ["products"], key = "#id")
+    fun getProduct(id: Long): ProductCacheDto {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        return ProductCacheDto.from(product)
+    }
+}
+```
+
+---
+
+## 5. Cache Consistency Issues
+
+Because the database and cache are separate systems, concurrent reads and writes can briefly diverge.
+
+### 5.1 Case 1: Read-During-Write Race
+
+```
+[Request A: Update Price]         [Request B: Read Product]
+         │                              │
+         ├─ DB update (1000 → 2000)     │
+         │                              ├─ Cache HIT (1000) ← stale
+         ├─ Evict cache                 │
+         │                              └─ Returns 1000
+         └─ Done
+```
+
+### 5.2 Case 2: Concurrent Cache-Fill Race
+
+```
+[Request A: Read]                  [Request B: Read]
+    │                                  │
+    ├─ Cache MISS                      ├─ Cache MISS
+    ├─ DB Read (1000)                  ├─ DB Read (1000)
+    │                                  │
+    │   ← Admin updates DB to 2000 + evicts cache →
+    │                                  │
+    │                                  ├─ Cache SET (1000) ← stale value written!
+    ├─ Cache SET (1000)                │
+
+Result: DB holds 2000 while cache serves 1000 until TTL expires
+```
+
+### 5.3 Mitigation and `AFTER_COMMIT` Delayed Double Delete
+
+| Approach | How It Works | Best For |
+|----------|--------------|----------|
+| **Short TTL** | Cap staleness window to 30s–5m | Most workloads (first choice) |
+| **After-commit eviction** | Evict via `AFTER_COMMIT` listener | Avoids evicting on rolled-back TX |
+| **Delayed double delete** | Evict after commit + evict again 500ms later | Mitigates Case 2 race |
+| **Distributed lock** | Serialize cache fills | Strict consistency |
+| **Versioned keys** | Bump `product:1:v5` | Atomic bulk cutovers |
+
+> **Production Caution — Never Evict Inside an Uncommitted `@Transactional` Method**
+>
+> Calling `redisTemplate.delete()` or scheduling a delayed delete directly inside a `@Transactional` body executes before commit—even if the transaction later rolls back. Trigger invalidation from **`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`** instead.
+
+```kotlin
+data class ProductUpdatedEvent(val productId: Long)
+
+@Service
+class ProductCommandService(
+    private val productRepository: ProductJpaRepository,
+    private val eventPublisher: ApplicationEventPublisher
+) {
+    @Transactional
+    fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        product.update(request.name, request.price, request.description)
+        eventPublisher.publishEvent(ProductUpdatedEvent(id))
+        return ProductResponse.from(product)
+    }
+}
+
+@Component
+class ProductCacheInvalidationListener(
+    private val stringRedisTemplate: StringRedisTemplate
+) {
+    private val delayedExecutor = CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS)
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    fun onProductUpdated(event: ProductUpdatedEvent) {
+        val cacheKey = "products::${event.productId}"
+        stringRedisTemplate.delete(cacheKey)
+        delayedExecutor.execute {
+            stringRedisTemplate.delete(cacheKey)
         }
     }
 }
-
-// 2. Manual implementation
-fun getProduct(id: Long): ProductCacheDto {
-    val cacheKey = "product:$id"
-
-    // 1. Check cache
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
-
-    // 2. Cache Miss -> Query DB and convert to DTO
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-
-    val dto = ProductCacheDto.from(product)
-
-    // 3. Store DTO in cache (TTL 10 minutes)
-    redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
-
-    return dto
-}
-
-// 3. Using Spring @Cacheable (recommended)
-@Cacheable(value = ["products"], key = "#id")
-fun getProductWithCache(id: Long): ProductCacheDto {
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-    return ProductCacheDto.from(product)
-}
-
-// 4. Cache invalidation
-@CacheEvict(value = ["products"], key = "#id")
-fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-    product.update(request.name, request.price, request.description)
-    return ProductResponse.from(productRepository.save(product))
-}
 ```
-
-### 4.4 DTO vs Entity Caching Comparison
-
-| Aspect | Entity Caching | DTO Caching |
-|--------|---------------|-------------|
-| Lazy Loading | Errors occur | No issues |
-| Serialization | Proxy problems | Safe |
-| Cache size | Large (all fields) | Small (only what's needed) |
-| API response conversion | Additional work needed | Ready to use |
-| Associations | N+1 risk | Pre-flattened |
 
 ---
 
-## 5. Cache Data Inconsistency Problem
-
-Cache-Aside can cause data inconsistency.
-
-### 5.1 Case 1: Write-then-Read Race Condition (Most Common)
-
-```
-[Request A: Modify product price]     [Request B: Query product]
-         │                              │
-         ├─ DB update (1000 -> 2000)    │
-         │                              ├─ Cache lookup (HIT: 1000) <- Stale data!
-         ├─ Delete cache                │
-         │                              └─ Response: 1000
-         └─ Complete
-```
-
-Cause: Another request reads the cache between the DB update and cache deletion
-
-### 5.2 Case 2: Cache Refresh Race Condition
-
-Two **read requests** arrive almost simultaneously, and a **write request** sneaks in between.
-
-```
-[Request A]                           [Request B]
-   │                                  │
-   ├─ Cache lookup (MISS)             ├─ Cache lookup (MISS)
-   ├─ DB query (price: 1000)          ├─ DB query (price: 1000)
-   │                                  │
-   │  <- At this point, another request changes price to 2000 + deletes cache ->
-   │                                  │
-   │                                  ├─ Save to cache (1000) <- Old value saved to deleted cache!
-   ├─ Save to cache (1000)            │
-
-Result: DB has 2000 but cache has 1000 (inconsistent until TTL expires)
-```
-
-**Detailed timeline:**
-
-```
-Product ID: 123, Current price: 1000
-
-[09:00:00.000] User A: Request product 123 query
-[09:00:00.001] User B: Request product 123 query
-[09:00:00.002] A: Cache MISS
-[09:00:00.003] B: Cache MISS
-[09:00:00.010] A: DB query starts
-[09:00:00.011] B: DB query starts
-[09:00:00.050] A: DB query complete (price: 1000)
-[09:00:00.051] B: DB query complete (price: 1000)
-
-[09:00:00.060] Admin: Change price to 2000 + delete cache
-
-[09:00:00.070] B: Save 1000 to cache  <- Old value saved to deleted cache!
-[09:00:00.071] A: Save 1000 to cache  <- Overwrite
-
-[09:00:00.100 ~ 09:10:00.070]
-    -> All users see 1000 during TTL (actual value is 2000)
-```
-
-### 5.3 Solutions
-
-| Method | Description | Suitable Situation |
-|--------|-------------|-------------------|
-| **Short TTL** | Minimize inconsistency window (30 sec ~ 1 min) | Most cases (recommended) |
-| **Write-Through** | Update instead of delete (`@CachePut`) | When consistency matters |
-| **Delayed Delete** | Delete again 500ms after initial delete | Race condition prevention (Cases 2, 3) |
-| **Distributed Lock** | Acquire lock when updating cache | When strong consistency is needed |
-| **Version Key** | Include version like `product:1:v5` | Complex but reliable |
-
-**Delayed Double Delete implementation:**
-
-```kotlin
-@Transactional
-fun updateProduct(id: Long, request: UpdateRequest): ProductResponse {
-    // 1. Delete cache first
-    redisTemplate.delete("product:$id")
-
-    // 2. Update DB
-    val product = productRepository.save(...)
-
-    // 3. Delete again after 500ms (race condition defense)
-    CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS).execute {
-        redisTemplate.delete("product:$id")
-    }
-
-    return ProductResponse.from(product)
-}
-```
-
-**Why is this effective?**
-
-```
-In Case 2 scenario:
-
-[09:00:00.060] Admin: Price change + cache delete (1st)
-[09:00:00.070] B: Save 1000 to cache <- Stale value saved
-[09:00:00.560] Admin: Cache delete (2nd, delayed delete) <- Stale value removed!
-[09:00:00.600] Next request: Cache MISS -> DB query (2000) -> Correct!
-```
-
-> **Production recommendation:** A **short TTL** is sufficient in most cases.
-> If "seeing stale data briefly during TTL is not a business problem," complex solutions are unnecessary.
-
----
-
-## 6. Other Caching Patterns
+## 6. Other Caching Patterns and Eviction Policies
 
 ### 6.1 Read-Through
 
-The cache handles DB queries on behalf of the application. The application only looks at the cache.
-
 ```kotlin
 @Bean
-fun categoryCache(): LoadingCache<String, List<CategoryResponse>> {
-    return Caffeine.newBuilder()
+fun categoryCache(categoryRepository: CategoryJpaRepository): LoadingCache<String, List<CategoryResponse>> =
+    Caffeine.newBuilder()
         .maximumSize(100)
         .expireAfterWrite(Duration.ofHours(1))
-        .build { _ ->
-            // Automatically called on Cache Miss
+        .build {
             categoryRepository.findAll()
                 .sortedBy { it.displayOrder }
                 .map { CategoryResponse.from(it) }
         }
-}
 ```
 
-### 6.2 Write-Through
-
-On write, data is saved to both the cache and DB simultaneously.
+### 6.2 Write-Through (`@CachePut` Transaction Caveat)
 
 ```kotlin
-// Using Spring @CachePut - updates cache along with DB save
 @CachePut(value = ["products"], key = "#result.id")
 fun createProduct(request: CreateProductRequest): ProductResponse {
-    val product = Product.create(request)
-    val saved = productRepository.save(product)
+    val saved = productRepository.save(Product.create(request))
     return ProductResponse.from(saved)
 }
 ```
 
-**@CachePut and transaction issues:**
+By default, `@CachePut` writes to the cache **before** the database transaction commits. If commit fails, the cache holds phantom data. Enable `RedisCacheManagerBuilder.transactionAware()` or prefer after-commit `@CacheEvict`.
 
-`@CachePut` saves to the cache **before the transaction commits**:
+### 6.3 Write-Behind (Write-Back) — Dirty Set / `SCAN` Instead of `KEYS`
 
-```
-@Transactional + @CachePut execution order:
-
-1. Transaction starts
-2. Method executes (DB save)
-3. Cache saves with method return value  <- Cache save happens here!
-4. Transaction commits
-
-Problem: Cache is saved at step 3, but what if step 4 rolls back?
-     -> Data exists in cache but not in DB -- inconsistency!
-```
-
-**Why is @CacheEvict used more often?**
-
-| Approach | Behavior | On DB Rollback |
-|----------|----------|---------------|
-| `@CacheEvict` | Delete cache -> Cache from DB on next query | Safe |
-| `@CachePut` | Update cache immediately | Inconsistency possible |
-
-### 6.3 Write-Behind (Write-Back)
-
-Writes go only to the cache, and DB persistence is handled asynchronously.
+> **Production Anti-Pattern: `redisTemplate.keys("viewCount:*")`**
+>
+> Redis and Valkey execute commands on a single thread. Running `KEYS *` over hundreds of thousands of keys freezes every concurrent client request. Track modified product IDs in a dedicated Set (`dirty:product:views`) and drain batches with `SPOP`, or use `SCAN` if enumeration is unavoidable.
 
 ```kotlin
 @Service
 class ProductViewService(
-    private val redisTemplate: RedisTemplate<String, String>,
-    private val productRepository: ProductRepository
+    private val stringRedisTemplate: StringRedisTemplate,
+    private val productRepository: ProductJpaRepository
 ) {
-    // Record in Redis only on view (fast)
-    fun incrementViewCount(productId: Long) {
-        redisTemplate.opsForValue().increment("viewCount:$productId")
+    companion object {
+        private const val DIRTY_SET_KEY = "dirty:product:views"
     }
 
-    // Sync to DB every minute
-    @Scheduled(fixedRate = 60_000)
-    fun syncViewCountsToDB() {
-        val keys = redisTemplate.keys("viewCount:*") ?: return
+    fun incrementViewCount(productId: Long) {
+        stringRedisTemplate.opsForValue().increment("viewCount:$productId")
+        stringRedisTemplate.opsForSet().add(DIRTY_SET_KEY, productId.toString())
+    }
 
-        keys.chunked(100).forEach { batch ->
-            val updates = batch.mapNotNull { key ->
-                val productId = key.substringAfter("viewCount:").toLongOrNull()
-                val count = redisTemplate.opsForValue().getAndDelete(key)?.toLongOrNull() ?: 0
-                productId?.let { it to count }
+    @Scheduled(fixedRate = 60_000)
+    fun syncViewCountsToDb() {
+        while (true) {
+            val dirtyIds = stringRedisTemplate.opsForSet().pop(DIRTY_SET_KEY, 100)
+            if (dirtyIds.isNullOrEmpty()) break
+
+            val updates = dirtyIds.mapNotNull { rawId ->
+                val productId = rawId.toLongOrNull() ?: return@mapNotNull null
+                val delta = stringRedisTemplate.opsForValue()
+                    .getAndDelete("viewCount:$productId")
+                    ?.toLongOrNull()
+                    ?: 0L
+                if (delta > 0) productId to delta else null
             }
-            productRepository.bulkUpdateViewCounts(updates)
+
+            if (updates.isNotEmpty()) {
+                productRepository.bulkUpdateViewCounts(updates)
+            }
         }
     }
 }
 ```
 
-> **Suitable for**: Data where temporary loss is acceptable, such as view counts and likes
-
 ### 6.4 Refresh-Ahead
-
-Refreshes the cache before TTL expires.
 
 ```kotlin
 @Bean
-fun popularProductsCache(): LoadingCache<String, List<ProductResponse>> {
-    return Caffeine.newBuilder()
+fun popularProductsCache(
+    productRepository: ProductJpaRepository
+): LoadingCache<String, List<ProductResponse>> =
+    Caffeine.newBuilder()
         .maximumSize(10)
         .expireAfterWrite(Duration.ofMinutes(10))
-        .refreshAfterWrite(Duration.ofMinutes(8))  // Background refresh after 8 minutes
-        .build { _ ->
+        .refreshAfterWrite(Duration.ofMinutes(8))
+        .build {
             productRepository.findByStatusOrderBySalesCountDesc(
                 ProductStatus.ON_SALE,
                 PageRequest.of(0, 10)
             ).map { ProductResponse.from(it) }
         }
-}
 ```
 
 ### 6.5 Eviction Policies
 
-Cache memory is finite. When `maximumSize` is reached, the **eviction policy** determines which entries to remove.
-
 | Policy | Behavior | Best For |
 |--------|----------|----------|
-| **LRU** (Least Recently Used) | Removes the **least recently accessed** entry | Most cases (most common) |
-| **LFU** (Least Frequently Used) | Removes the **least frequently accessed** entry | When popular vs. unpopular data is clearly separated |
-| **FIFO** (First In First Out) | Removes the **oldest** entry | When access patterns are uniform |
-| **TTL-based** | Removes entries whose **expiry time** has passed | Time-sensitive data (sessions, tokens, etc.) |
+| **LRU** | Evicts least recently used entry | General-purpose caching |
+| **LFU** | Evicts least frequently used entry | Strong hot/cold skew |
+| **FIFO** | Evicts oldest inserted entry | Uniform access patterns |
+| **TTL** | Evicts expired entries | Time-sensitive data |
 
-**Caffeine uses W-TinyLFU, a hybrid of LRU + LFU.** It considers both recency and frequency of access, resulting in higher hit rates than pure LRU.
+Caffeine uses **W-TinyLFU**, combining recency and frequency for higher hit ratios than plain LRU.
 
-```kotlin
-Caffeine.newBuilder()
-    .maximumSize(1_000)             // Max 1000 entries — W-TinyLFU eviction when exceeded
-    .expireAfterWrite(Duration.ofMinutes(10))  // TTL 10 min — time-based eviction
-    .expireAfterAccess(Duration.ofMinutes(5))  // Evict if unused for 5 min
-    .build()
-```
-
-| Setting | Role | Tradeoff |
-|---------|------|----------|
-| `maximumSize` | Memory usage cap | Too small → low hit rate, too large → memory waste |
-| `expireAfterWrite` | Expires N min after write | Shorter → fresher data / lower hit rate |
-| `expireAfterAccess` | Expires N min after last access | Frequently used data stays cached longer |
-
-> **Redis eviction policies:** Redis determines its eviction policy via the `maxmemory-policy` setting. The default is `noeviction` (returns error when memory is full), so when using Redis as a cache, you must change it to `allkeys-lru` or `volatile-lru`.
+> **Check `maxmemory-policy` on Redis / Valkey**: The default is `noeviction`, which rejects writes once memory fills up. Always set `allkeys-lru` or `allkeys-lfu` on dedicated cache instances.
 
 ---
 
 ## 7. Cache Invalidation Strategies
 
-### 7.1 TTL-Based
+### 7.1 TTL-Based Expiration
 
 ```kotlin
-// Automatically expires after 10 minutes
-redisTemplate.opsForValue().set("key", value, Duration.ofMinutes(10))
+redisTemplate.opsForValue().set("products::1", dto, Duration.ofMinutes(10))
 ```
 
-### 7.2 Explicit Invalidation
+### 7.2 Explicit Eviction
 
 ```kotlin
-// Delete single key
 @CacheEvict(value = ["products"], key = "#id")
-fun updateProduct(id: Long, request: UpdateRequest)
+fun evictProduct(id: Long) {}
 
-// Delete all entries
 @CacheEvict(value = ["products"], allEntries = true)
-fun bulkUpdateProducts()
+fun evictAllProducts() {}
 
-// Invalidate multiple caches simultaneously
-@Caching(evict = [
-    CacheEvict(value = ["products"], key = "#id"),
-    CacheEvict(value = ["popularProducts"], allEntries = true)
-])
-fun deleteProduct(id: Long)
+@Caching(
+    evict = [
+        CacheEvict(value = ["products"], key = "#id"),
+        CacheEvict(value = ["popularProducts"], allEntries = true)
+    ]
+)
+fun evictProductAndRanking(id: Long) {}
 ```
 
-**allEntries=true vs key specification:**
-
-| Approach | Behavior | Suitable Situation |
-|----------|----------|-------------------|
-| `key = "#id"` | Delete 1 specific key | Individual product cache |
-| `allEntries = true` | Delete all keys in the cache | List/aggregation cache |
+> Avoid `allEntries = true` on large Redis namespaces (tens of thousands of keys), as clearing every matching key can trigger latency spikes. Reserve it for small lists like categories or rankings.
 
 ---
 
-## 8. Cache Problems and Solutions
+## 8. Classic Cache Failure Modes and Fixes
 
 ### 8.1 Cache Stampede (Thundering Herd)
 
-**Problem**: Multiple requests simultaneously query the DB when cache expires
-
-```
-At TTL expiration
-     │
-     ├── Request 1 -> Cache Miss -> DB query
-     ├── Request 2 -> Cache Miss -> DB query  <- DB overload!
-     ├── Request 3 -> Cache Miss -> DB query
-     └── ...
-```
-
-**Solution: Distributed Lock**
+When a hot key expires, hundreds of concurrent misses slam the database at once. Protect rebuilds with **Lua owner-token lock release** and a **bounded retry loop** (never unbounded recursion or blind `DEL`):
 
 ```kotlin
-fun getProductWithLock(id: Long): ProductCacheDto {
-    val cacheKey = "product:$id"
-    val lockKey = "lock:product:$id"
+@Service
+class StampedeSafeProductCacheService(
+    private val productRepository: ProductJpaRepository,
+    private val redisTemplate: RedisTemplate<String, Any>,
+    private val stringRedisTemplate: StringRedisTemplate
+) {
+    companion object {
+        private val RELEASE_LOCK_SCRIPT = DefaultRedisScript(
+            """
+            if redis.call('get', KEYS[1]) == ARGV[1] then
+                return redis.call('del', KEYS[1])
+            else
+                return 0
+            end
+            """.trimIndent(),
+            Long::class.java
+        )
+    }
 
-    // Check cache
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
+    fun getProduct(id: Long): ProductCacheDto {
+        val cacheKey = "products::$id"
+        findCached(cacheKey)?.let { return it }
 
-    // Acquire distributed lock (SETNX)
-    val acquired = redisTemplate.opsForValue()
-        .setIfAbsent(lockKey, "locked", Duration.ofSeconds(5))
+        val lockKey = "lock:products:$id"
+        val lockToken = UUID.randomUUID().toString()
+        val acquired = stringRedisTemplate.opsForValue()
+            .setIfAbsent(lockKey, lockToken, Duration.ofSeconds(5))
 
-    if (acquired == true) {
-        try {
-            // Double-check
-            redisTemplate.opsForValue().get(cacheKey)?.let { return it }
-
-            // Only 1 request queries DB
-            val product = productRepository.findById(id).orElseThrow()
-            val dto = ProductCacheDto.from(product)
-            redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
-            return dto
-        } finally {
-            redisTemplate.delete(lockKey)
+        if (acquired == true) {
+            return try {
+                findCached(cacheKey)?.let { return it }
+                loadAndCache(id, cacheKey)
+            } finally {
+                stringRedisTemplate.execute(RELEASE_LOCK_SCRIPT, listOf(lockKey), lockToken)
+            }
         }
-    } else {
-        // Lock acquisition failed -> Wait briefly and retry
-        Thread.sleep(50)
-        return getProductWithLock(id)
+
+        repeat(3) {
+            Thread.sleep(50)
+            findCached(cacheKey)?.let { return it }
+        }
+
+        return loadFromDb(id)
+    }
+
+    private fun findCached(cacheKey: String): ProductCacheDto? =
+        redisTemplate.opsForValue().get(cacheKey) as? ProductCacheDto
+
+    private fun loadAndCache(id: Long, cacheKey: String): ProductCacheDto {
+        val dto = loadFromDb(id)
+        redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
+        return dto
+    }
+
+    private fun loadFromDb(id: Long): ProductCacheDto {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        return ProductCacheDto.from(product)
     }
 }
 ```
 
 ### 8.2 Cache Penetration
 
-**Problem**: Repeated queries for non-existent data -> DB query every time
+Repeated queries for non-existent IDs bypass the cache and hit the database every time.
 
-**Solution: Null Caching**
+**Defense 1 — Short-TTL Empty Marker:**
 
 ```kotlin
 fun getProductSafe(id: Long): ProductCacheDto? {
-    val cacheKey = "product:$id"
+    val cacheKey = "products::$id"
+    val emptyKey = "$cacheKey:empty"
 
-    // Check EMPTY marker
-    if (redisTemplate.hasKey("$cacheKey:empty") == true) {
+    if (stringRedisTemplate.hasKey(emptyKey) == true) {
         return null
     }
 
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
+    (redisTemplate.opsForValue().get(cacheKey) as? ProductCacheDto)?.let { return it }
 
     val product = productRepository.findById(id).orElse(null)
-
     if (product == null) {
-        // Cache non-existent data with short TTL
-        redisTemplate.opsForValue().set("$cacheKey:empty", "1", Duration.ofMinutes(1))
+        stringRedisTemplate.opsForValue().set(emptyKey, "1", Duration.ofMinutes(1))
         return null
     }
 
@@ -726,260 +580,288 @@ fun getProductSafe(id: Long): ProductCacheDto? {
 }
 ```
 
+**Defense 2 — Bloom Filter:** Under randomized-ID flooding attacks, empty markers alone can still bloat Redis memory. Place a **Bloom Filter** (Guava or Valkey/Redis Bloom module) in front of the lookup to reject impossible IDs in a few megabytes of memory.
+
 ### 8.3 Cache Avalanche
 
-**Problem**: Many caches expire simultaneously -> DB overload
-
-**Solution: TTL Jitter**
+When thousands of keys expire at the exact same second, origin DB load spikes. Apply **second-granularity ±20% TTL jitter** (e.g., 10 minutes spreads evenly across `480s–720s`):
 
 ```kotlin
-fun cacheWithJitter(key: String, value: Any, baseTtlMinutes: Long) {
-    // Add +/-20% random to base TTL
-    val jitter = (baseTtlMinutes * 0.2 * Random.nextDouble()).toLong()
-    val ttl = baseTtlMinutes + jitter
-
-    redisTemplate.opsForValue().set(key, value, Duration.ofMinutes(ttl))
+fun cacheWithJitter(key: String, value: Any, baseTtl: Duration) {
+    val baseSeconds = baseTtl.seconds
+    val jitterRatio = Random.nextDouble(-0.2, 0.2)
+    val jitteredSeconds = (baseSeconds * (1.0 + jitterRatio)).toLong().coerceAtLeast(1L)
+    redisTemplate.opsForValue().set(key, value, Duration.ofSeconds(jitteredSeconds))
 }
-
-// Example: Base 10 min -> Distributed between 8~12 min
 ```
 
-### 8.4 Hot Key Problem
+### 8.4 Hot Keys: L1 + L2 Multi-Level Cache with Pub/Sub Eviction
 
-**Problem**: Requests concentrated on a specific key -> Single Redis node overload
-
-**Solution: Local Cache Combination (Multi-level)**
+Absorb hot-key bursts in **L1 Caffeine** while propagating invalidations across all pods via **Redis / Valkey Pub/Sub**:
 
 ```kotlin
-// L1: Local cache (Caffeine) - 30 sec (fast)
-// L2: Redis - 10 min (shared across servers)
+@Service
+class MultiLevelPopularProductCache(
+    private val redisTemplate: RedisTemplate<String, Any>,
+    private val stringRedisTemplate: StringRedisTemplate,
+    private val productRepository: ProductJpaRepository
+) {
+    companion object {
+        const val INVALIDATION_CHANNEL = "cache:evict:l1"
+        private const val CACHE_KEY = "popularProducts::top10"
+    }
 
-private val localCache = Caffeine.newBuilder()
-    .maximumSize(100)
-    .expireAfterWrite(Duration.ofSeconds(30))
-    .build<String, List<ProductResponse>>()
+    private val localCache: Cache<String, List<ProductResponse>> = Caffeine.newBuilder()
+        .maximumSize(100)
+        .expireAfterWrite(Duration.ofSeconds(30))
+        .recordStats()
+        .build()
 
-fun getPopularProducts(): List<ProductResponse> {
-    val cacheKey = "popularProducts:top10"
+    fun getPopularProducts(): List<ProductResponse> {
+        localCache.getIfPresent(CACHE_KEY)?.let { return it }
 
-    // L1 lookup (local)
-    localCache.getIfPresent(cacheKey)?.let { return it }
+        val fromL2 = redisTemplate.opsForValue().get(CACHE_KEY) as? List<ProductResponse>
+        if (fromL2 != null) {
+            localCache.put(CACHE_KEY, fromL2)
+            return fromL2
+        }
 
-    // L2 lookup (Redis)
-    val products = redisTemplate.opsForValue().get(cacheKey)
-        ?: fetchAndCacheToRedis()
+        val loaded = productRepository.findByStatusOrderBySalesCountDesc(
+            ProductStatus.ON_SALE,
+            PageRequest.of(0, 10)
+        ).map { ProductResponse.from(it) }
 
-    // Save to L1
-    localCache.put(cacheKey, products)
-    return products
+        redisTemplate.opsForValue().set(CACHE_KEY, loaded, Duration.ofMinutes(10))
+        localCache.put(CACHE_KEY, loaded)
+        return loaded
+    }
+
+    fun evictAcrossAllPods() {
+        redisTemplate.delete(CACHE_KEY)
+        stringRedisTemplate.convertAndSend(INVALIDATION_CHANNEL, CACHE_KEY)
+    }
+
+    fun onInvalidationMessage(evictedKey: String) {
+        localCache.invalidate(evictedKey)
+    }
 }
 ```
 
 ---
 
-## 9. Local Cache vs Distributed Cache
+## 9. Local vs. Distributed Cache, Valkey, and Cloud Alternatives
 
-### 9.1 Comparison
+### 9.1 Local vs. Distributed Cache
 
-| Aspect | Local Cache (Caffeine) | Distributed Cache (Redis) |
-|--------|----------------------|--------------------------|
-| **Speed** | ~0.01ms | ~1ms |
-| **Capacity** | Limited by JVM heap | Tens of GB or more |
-| **Consistency** | Inconsistent across servers | Consistency guaranteed |
-| **Failure impact** | Independent per server | Affects all servers |
+| Aspect | Local Cache (Caffeine) | Distributed Cache (Valkey / Redis) |
+|--------|------------------------|------------------------------------|
+| **Latency** | ~0.01ms | ~1ms |
+| **Capacity** | Bounded by JVM heap | Tens to hundreds of GB |
+| **Consistency** | Independent per pod (pair with Pub/Sub) | Shared centrally |
+| **Blast Radius** | Single pod | Entire service (`CacheErrorHandler` required) |
 
-### 9.2 Selection Guide
+### 9.2 Redis License Shift and Adopting Valkey
 
-```
-Q1. Do multiple servers need the same data?
-    YES -> Distributed cache (Redis)
-    NO  -> Go to Q2
+Following Redis's 2024 license shift (RSALv2/SSPL), **Valkey**—the Linux Foundation fork of Redis 7.2 backed by AWS, Google, and Oracle—has become the default open-source and cloud-managed choice.
 
-Q2. Does the data change frequently?
-    YES -> Distributed cache
-    NO  -> Local cache (Caffeine)
-```
+- **Drop-in protocol compatibility**: Spring Data Redis, Lettuce, and Redisson work against Valkey without changing a line of application code.
+- **Lower cloud cost**: AWS ElastiCache for Valkey is typically 20–33% cheaper than equivalent Redis nodes.
+
+### 9.3 In Production: Self-Hosted Open Source vs. Cloud & Managed Alternatives
+
+| Area | Self-Hosted Open Source | Cloud / Commercial Managed | Practical Guidance |
+|------|------|------|------|
+| **Distributed Cache** | Self-hosted Valkey / Redis Cluster | **AWS ElastiCache for Valkey** (Node / Serverless) | Without dedicated SREs for patching, failover, and resharding, ElastiCache is more cost-effective. Serverless removes idle over-provisioning on bursty traffic. |
+| **Public API / Static Responses** | Application-level Redis | **Amazon CloudFront** (`Cache-Control`, `Stale-While-Revalidate`) | Offload shared catalog/notice/media responses at the CDN edge before traffic ever reaches your app servers or Redis. |
+| **Cache Observability** | Micrometer + Prometheus + Grafana | **Datadog (Redis / ElastiCache Integration)** | Track hit ratio (`cache.gets`), `evicted_keys`, `mem_fragmentation_ratio`, and p99 command latency to spot cache thrashing before an outage. |
 
 ---
 
-## 10. Real Project Application Examples
+## 10. Real-World Spring Boot 4 Configuration
 
-### 10.1 Category List (Cache-Aside)
+### 10.1 Spring Boot 4 Properties (`application.yml`)
 
-Categories rarely change, so caching is highly effective.
+Spring Boot 4 removes the legacy `spring.redis.*` prefix; always configure `spring.data.redis.*`.
+
+```yaml
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+      lettuce:
+        shutdown-timeout: 100ms
+```
+
+### 10.2 Local (Caffeine) vs. Production (Redis / Valkey) `CacheConfig` + Fault Isolation
+
+When using `@Cacheable`, a Redis outage throws exceptions straight out as HTTP 500s unless you register a **`CachingConfigurer.errorHandler()`** to log and fall through to the underlying DB call.
+
+```kotlin
+@Configuration
+@EnableCaching
+@Profile("local")
+class LocalCacheConfig {
+
+    @Bean
+    fun cacheManager(): CacheManager =
+        CaffeineCacheManager("popularProducts", "categories", "products").apply {
+            setCaffeine(
+                Caffeine.newBuilder()
+                    .expireAfterWrite(10, TimeUnit.MINUTES)
+                    .maximumSize(1_000)
+                    .recordStats()
+            )
+        }
+}
+```
+
+```kotlin
+@Configuration
+@EnableCaching
+@Profile("!local")
+class RedisCacheConfig : CachingConfigurer {
+
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @Bean
+    fun cacheManager(connectionFactory: RedisConnectionFactory): RedisCacheManager {
+        val serializer = RedisSerializationContext.SerializationPair.fromSerializer(
+            GenericJacksonJsonRedisSerializer.builder().build()
+        )
+        val defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
+            .entryTtl(Duration.ofMinutes(10))
+            .serializeValuesWith(serializer)
+            .disableCachingNullValues()
+
+        val perCacheConfig = mapOf(
+            "categories" to defaultConfig.entryTtl(Duration.ofHours(1)),
+            "popularProducts" to defaultConfig.entryTtl(Duration.ofMinutes(5)),
+            "products" to defaultConfig.entryTtl(Duration.ofMinutes(10))
+        )
+
+        return RedisCacheManager.builder(connectionFactory)
+            .cacheDefaults(defaultConfig)
+            .withInitialCacheConfigurations(perCacheConfig)
+            .transactionAware()
+            .build()
+    }
+
+    override fun errorHandler(): CacheErrorHandler = object : CacheErrorHandler {
+        override fun handleCacheGetError(ex: RuntimeException, cache: Cache, key: Any) {
+            log.warn("Cache GET failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCachePutError(ex: RuntimeException, cache: Cache, key: Any, value: Any?) {
+            log.warn("Cache PUT failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCacheEvictError(ex: RuntimeException, cache: Cache, key: Any) {
+            log.warn("Cache EVICT failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCacheClearError(ex: RuntimeException, cache: Cache) {
+            log.warn("Cache CLEAR failed [cache={}]: {}", cache.name, ex.message)
+        }
+    }
+}
+```
+
+### 10.3 Category Service Example
 
 ```kotlin
 @Service
 class CategoryService(
     private val categoryJpaRepository: CategoryJpaRepository
 ) {
-    // Retrieve from cache, query DB and cache if not found
+    @Transactional(readOnly = true)
     @Cacheable(value = ["categories"], key = "'all'")
-    fun getAllCategories(): List<CategoryResponse> {
-        return categoryJpaRepository.findAll()
+    fun getAllCategories(): List<CategoryResponse> =
+        categoryJpaRepository.findAll()
             .sortedBy { it.displayOrder }
-            .map { CategoryResponse.from(it) }  // Entity -> DTO conversion
-    }
+            .map { CategoryResponse.from(it) }
 
-    // Invalidate entire cache when creating a category
     @Transactional
     @CacheEvict(value = ["categories"], allEntries = true)
     fun createCategory(req: CreateCategoryRequest): CategoryResponse {
-        // ... creation logic
+        val saved = categoryJpaRepository.save(Category(name = req.name, displayOrder = req.displayOrder))
+        return CategoryResponse.from(saved)
     }
 }
 ```
 
-### 10.2 Popular Product List (Cache-Aside)
-
-Popular products have high computation cost (sorting) and a slight delay is acceptable.
-
-```kotlin
-@Service
-class ProductService(
-    private val productJpaRepository: ProductJpaRepository
-) {
-    // Cache popular products TOP 10
-    @Cacheable(value = ["popularProducts"], key = "'top10'")
-    fun getPopularProducts(): List<ProductResponse> {
-        return productJpaRepository.findByStatusOrderBySalesCountDesc(
-            ProductStatus.ON_SALE,
-            PageRequest.of(0, 10)
-        ).map { ProductResponse.from(it) }
-    }
-
-    // Invalidate popular products cache when updating a product
-    @Transactional
-    @CacheEvict(value = ["popularProducts"], allEntries = true)
-    fun updateProduct(sellerId: Long, productId: Long, req: UpdateProductRequest): ProductResponse {
-        // ... update logic
-    }
-}
-```
-
-### 10.3 Cache Configuration (CacheConfig)
-
-```kotlin
-@Configuration
-@EnableCaching
-@Profile("local")  // Caffeine for local, Redis for Docker/Prod
-class CacheConfig {
-
-    @Bean
-    fun cacheManager(): CacheManager {
-        return CaffeineCacheManager("popularProducts", "categories").apply {
-            setCaffeine(
-                Caffeine.newBuilder()
-                    .expireAfterWrite(10, TimeUnit.MINUTES)  // TTL 10 minutes
-                    .maximumSize(1000)
-                    .recordStats()  // Hit rate monitoring
-            )
-        }
-    }
-}
-```
+With `.transactionAware()` enabled on `RedisCacheManager`, `@CacheEvict` aligns cleanly with transaction commit.
 
 ---
 
 ## 11. FAQ (Frequently Asked Questions)
 
-### Q1. What should I do before introducing caching?
+### Q1. What should I do before adding a cache?
 
-Measure your current bottleneck. Identify the cause using APM or slow query logs, then first evaluate whether it can be resolved with index/query optimization.
+Measure the bottleneck first using APM (Datadog, Pinpoint, etc.) and slow-query logs, then check whether proper indexing or query tuning already solves it.
 
-### Q2. Why shouldn't I cache Entities?
+### Q2. Why shouldn't I cache JPA entities directly?
 
-There are 5 problems:
-1. `LazyInitializationException` occurs
-2. Hibernate Proxy serialization issues
-3. Unnecessary data exposure
-4. Increased cache size
-5. Dirty checking malfunction
+Detached entities trigger `LazyInitializationException`, proxy serialization errors, over-exposed fields, memory waste, and brittle deserialization across deploys. Always convert to a dedicated DTO.
 
-Always convert to DTO before caching.
+### Q3. How should I choose TTL values?
 
-### Q3. How should I set TTL?
+Match the business staleness tolerance:
+- Almost static (categories, config): 1–24 hours
+- Occasionally updated (product details): 5–30 minutes
+- Real-time critical (inventory, payments): do not cache
 
-It depends on data characteristics:
-- Rarely changes (categories): 1 hour ~ 1 day
-- Occasionally changes (product info): 5 ~ 30 minutes
-- Frequently changes (stock): No caching or 10 ~ 30 seconds
+### Q4. What if cache invalidation fails?
 
-Define the acceptable inconsistency range and set accordingly.
+Combine three layers of defense: short TTL as an automatic safety net, `AFTER_COMMIT` eviction (plus delayed double delete where contention is high), and `CacheErrorHandler` alerts.
 
-### Q4. What happens if cache invalidation fails?
+### Q5. Does a Redis outage break `@Cacheable` endpoints with HTTP 500s?
 
-The DB has the new value while the cache has the old value. Solutions:
-- Set short TTL (last line of defense)
-- Delayed delete (once more after 500ms)
-- Logging/alerting on invalidation failure
+By default, yes. Implementing `CachingConfigurer.errorHandler()` (Section 10.2) logs the failure and transparently falls back to executing the method against the database. Pair it with Circuit Breakers and Rate Limiters (Part 4) so fallback traffic does not overwhelm the DB.
 
-### Q5. How should I handle cache failures?
+### Q6. Should real-time inventory be cached?
 
-Prepare a fallback strategy:
-
-```kotlin
-fun getPopularProducts(): List<ProductResponse> {
-    return try {
-        redisTemplate.opsForValue().get("popularProducts:top10")
-            ?: fetchFromDB()
-    } catch (e: RedisConnectionException) {
-        log.warn("Redis connection failed, falling back to DB")
-        fetchFromDB()  // Query DB directly
-    }
-}
-```
-
-### Q6. Should I cache real-time data like stock quantities?
-
-No. Do not cache data that requires real-time accuracy. Handle it directly in the DB with atomic UPDATE operations.
+No. Keep real-time stock strictly in the database and update it with conditional atomic UPDATEs as shown in Part 1.
 
 ---
 
 ## Summary
 
-### Strategy by Data Characteristics
+### Strategy by Data Profile
 
-| Data Characteristics | Recommended Strategy | TTL | Example |
-|---------------------|---------------------|-----|---------|
-| **Rarely changes** | Read-Through + Refresh-Ahead | 1 hour ~ 1 day | Categories, settings |
-| **Occasionally changes** | Cache-Aside + Explicit invalidation | 5 ~ 30 min | Product info |
-| **Frequently changes** | No caching | - | Stock, payment status |
-| **Write-heavy** | Write-Behind | Batch | View counts, likes |
-| **High computation cost** | Cache-Aside + Long TTL | 5 min ~ 1 hour | Rankings, statistics |
+| Data Profile | Strategy | TTL | Examples |
+|--------------|----------|-----|----------|
+| **Almost static** | Read-Through + Refresh-Ahead | 1–24h | Categories, settings |
+| **Occasionally updated** | Cache-Aside + `AFTER_COMMIT` eviction | 5–30m | Product details |
+| **Frequently updated** | No cache | - | Inventory, payment state |
+| **Write-heavy** | Write-Behind (Dirty Set / `SCAN`) | Batch | Views, likes |
+| **Expensive to compute** | Cache-Aside + longer TTL / L1+L2 | 5m–1h | Rankings, analytics |
 
-### Caching Pattern Comparison
+### Failure Modes and Defenses
 
-| Pattern | Key Point | Suitable Situation |
-|---------|-----------|-------------------|
-| **Cache-Aside** | App manages cache/DB directly | General purpose, read-heavy (recommended) |
-| **Read-Through** | Cache handles DB queries | Consistent cache logic |
-| **Write-Through** | Save to cache + DB simultaneously | When consistency matters |
-| **Write-Behind** | Save to cache only, DB async | When write performance matters |
-| **Refresh-Ahead** | Refresh before TTL expires | Hot Key |
-
-### Solutions by Problem
-
-| Problem | Solution |
-|---------|----------|
-| **Cache Stampede** | Distributed lock, probabilistic early refresh |
-| **Cache Penetration** | Null caching |
-| **Cache Avalanche** | TTL Jitter |
-| **Hot Key** | Local cache combination, key replication |
-| **Data inconsistency** | Short TTL, delayed delete |
+| Problem | Production Fix |
+|---------|----------------|
+| **Cache Stampede** | Lua owner-token lock + bounded retry loop |
+| **Cache Penetration** | Short-TTL empty marker + Bloom Filter |
+| **Cache Avalanche** | Second-granularity ±20% TTL jitter |
+| **Hot Key** | L1 Caffeine + L2 Valkey/Redis + Pub/Sub eviction / CloudFront |
+| **Stale Data** | Short TTL + `AFTER_COMMIT` eviction / delayed double delete |
+| **Cache Outage** | `CacheErrorHandler` DB fallback |
 
 ### Quick Checklist
 
-- [ ] Have you measured the bottleneck before introducing caching?
-- [ ] Have you first evaluated whether index/query optimization can solve it?
-- [ ] Are you caching DTOs instead of Entities?
-- [ ] Have you set TTL appropriate for data characteristics?
-- [ ] Is the cache invalidation strategy clear?
-- [ ] Do you have a fallback strategy for cache failures?
-- [ ] Can you monitor cache hit rate?
+- [ ] Did you measure the bottleneck and rule out index/SQL fixes first?
+- [ ] Are you caching DTOs rather than JPA entities?
+- [ ] Have you replaced `KEYS` with Dirty Sets or `SCAN` in Write-Behind jobs?
+- [ ] Does invalidation run after commit (`transactionAware()` / `AFTER_COMMIT`)?
+- [ ] Does stampede locking verify owner tokens and cap retries?
+- [ ] Does TTL jitter spread evenly across ±20% in seconds?
+- [ ] Is `CacheErrorHandler` configured so cache outages degrade gracefully?
+- [ ] Is `maxmemory-policy` set to `allkeys-lru` / `allkeys-lfu` with hit-ratio and eviction alerts?
 
 ---
 
-The next part covers **Event-Driven Architecture and Kafka**.
+Next, Part 3 covers **Event-Driven Architecture with Kafka 4.0 (KRaft) and the Outbox Pattern**.
 
 [Next: Part 3 - Event-Driven Architecture](/en/blog/springboot-practical-guide-3)

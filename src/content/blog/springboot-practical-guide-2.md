@@ -1,9 +1,9 @@
 ---
-title: "스프링부트 실무 가이드 2편: 캐싱 전략과 Redis 활용"
-description: "Cache-Aside 패턴부터 캐시 문제 해결까지, 실무에서 바로 적용 가능한 캐싱 완벽 가이드"
+title: "스프링부트 실무 가이드 2편: 캐싱 전략과 Redis · Valkey 활용"
+description: "Spring Boot 4 기준으로 Cache-Aside DTO 캐싱, 커밋 후 무효화, Stampede·Penetration·Avalanche 방어, Valkey/ElastiCache·CloudFront·Datadog 실무 전략까지 정리하는 캐싱 완벽 가이드"
 pubDate: 2026-01-25T11:00:00+09:00
-tags: ["Spring Boot", "Cache", "Redis", "Backend", "실무가이드", "캐싱"]
-heroImage: "../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Cache", "Redis", "Valkey", "Backend", "실무가이드", "캐싱"]
+heroImage: "../../assets/SpringBootPracticalGuide2.png"
 ---
 
 ## 시리즈 네비게이션
@@ -16,35 +16,35 @@ heroImage: "../../assets/PracticalGuideSeries.png"
 
 ## 서론
 
-캐시는 성능 향상의 강력한 도구지만, 잘못 사용하면 오히려 복잡성만 증가시킨다. 이번 편에서는 **언제 캐시를 도입해야 하는지**, 그리고 **어떻게 올바르게 구현하는지** 다룬다.
+캐시는 성능을 극적으로 끌어올리는 강력한 도구지만, 설계 없이 붙이면 데이터 불일치와 메모리 장애라는 더 큰 복잡성을 끌어안게 된다. 이번 편에서는 **언제 캐시를 도입해야 하는지**, 그리고 **Spring Boot 4 + Redis / Valkey 환경에서 장애 없이 구현하는 방법**을 정리한다.
 
 **2편에서 다루는 내용:**
-- 캐시 도입 시점 판단 기준
+- 캐시 도입 시점 판단 기준과 단계별 도입 전략
 - 데이터 특성별 캐싱 전략 선택
-- Cache-Aside 패턴과 올바른 구현 (DTO 캐싱)
-- 캐시 데이터 불일치 문제 해결
-- 캐시 문제들 (Stampede, Penetration, Avalanche)
+- Cache-Aside 패턴과 DTO 캐싱, 커밋 이후(`AFTER_COMMIT`) 안전한 무효화
+- 캐시 장애 패턴(Stampede, Penetration, Avalanche, Hot Key)과 버그 없는 방어 코드
+- Redis 라이선스 변화 이후 Valkey 전환과 AWS ElastiCache · CloudFront · Datadog 실무 운영
 
 ### 목차
 
-- [캐시란 무엇인가?](#1-캐시란-무엇인가)
-- [캐시 도입 시점](#2-캐시-도입-시점)
-- [데이터 특성별 전략 선택](#3-데이터-특성별-전략-선택)
-- [Cache-Aside 패턴](#4-cache-aside-패턴-lazy-loading)
-- [캐시 데이터 불일치 문제](#5-캐시-데이터-불일치-문제)
-- [기타 캐싱 패턴](#6-기타-캐싱-패턴)
-- [캐시 무효화 전략](#7-캐시-무효화-전략)
-- [캐시 문제와 해결책](#8-캐시-문제와-해결책)
-- [로컬 캐시 vs 분산 캐시](#9-로컬-캐시-vs-분산-캐시)
-- [실제 프로젝트 적용 사례](#10-실제-프로젝트-적용-사례)
-- [FAQ](#11-faq-자주-묻는-질문)
+- [1. 캐시란 무엇인가?](#1-캐시란-무엇인가)
+- [2. 캐시 도입 시점](#2-캐시-도입-시점)
+- [3. 데이터 특성별 전략 선택](#3-데이터-특성별-전략-선택)
+- [4. Cache-Aside 패턴 (Lazy Loading)](#4-cache-aside-패턴-lazy-loading)
+- [5. 캐시 데이터 불일치 문제](#5-캐시-데이터-불일치-문제)
+- [6. 기타 캐싱 패턴과 퇴거 정책](#6-기타-캐싱-패턴과-퇴거-정책)
+- [7. 캐시 무효화 전략](#7-캐시-무효화-전략)
+- [8. 캐시 문제와 해결책](#8-캐시-문제와-해결책)
+- [9. 로컬 캐시 vs 분산 캐시, 그리고 Valkey · 클라우드 대안](#9-로컬-캐시-vs-분산-캐시-그리고-valkey--클라우드-대안)
+- [10. 실제 프로젝트 적용 사례 (Spring Boot 4)](#10-실제-프로젝트-적용-사례-spring-boot-4)
+- [11. FAQ (자주 묻는 질문)](#11-faq-자주-묻는-질문)
 - [정리](#정리)
 
 ---
 
 ## 1. 캐시란 무엇인가?
 
-자주 접근하는 데이터를 빠른 저장소에 보관하여 응답 시간을 단축하고 DB 부하를 줄이는 기술입니다.
+자주 조회하는 데이터를 빠른 메모리 저장소에 보관해 응답 시간을 단축하고 DB 부하를 줄이는 기술이다.
 
 ### 1.1 응답 시간 비교
 
@@ -53,11 +53,11 @@ heroImage: "../../assets/PracticalGuideSeries.png"
 │  저장소별 응답 시간                                           │
 ├─────────────────────────────────────────────────────────────┤
 │                                                             │
-│  DB 조회:     ~10ms   (네트워크 + 디스크 I/O)                │
-│  Redis 조회:  ~1ms    (네트워크 + 메모리)                    │
-│  로컬 캐시:   ~0.01ms (메모리만)                             │
+│  DB 조회:          ~10ms   (네트워크 + 디스크 I/O)           │
+│  Redis/Valkey 조회: ~1ms    (네트워크 + 메모리)              │
+│  로컬 캐시(Caffeine): ~0.01ms (JVM 힙 메모리)               │
 │                                                             │
-│  ※ 로컬 캐시는 Redis보다 100배 빠름                          │
+│  ※ 로컬 캐시는 네트워크를 타지 않아 분산 캐시보다 약 100배 빠름 │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -65,10 +65,10 @@ heroImage: "../../assets/PracticalGuideSeries.png"
 ### 1.2 캐시 효과 계산
 
 ```
-QPS 1000, DB 조회 10ms 가정:
+QPS 1,000, DB 조회 10ms 가정:
 
-캐시 없음:     1000 × 10ms = 10초/초의 DB 부하
-캐시 90% 히트: 100 × 10ms = 1초/초의 DB 부하 (10배 감소!)
+캐시 없음:     1,000 × 10ms = 10초/초의 DB 부하
+캐시 90% 히트:   100 × 10ms =  1초/초의 DB 부하 (10배 감소)
 ```
 
 ### 1.3 캐시 적합성 판단
@@ -77,51 +77,51 @@ QPS 1000, DB 조회 10ms 가정:
 |--------------|----------------|
 | 자주 읽히는 데이터 | 자주 변경되는 데이터 |
 | 변경이 드문 데이터 | 실시간 정확성 필수 데이터 |
-| 계산 비용이 높은 데이터 | 사용자별 민감 데이터 |
-| 공유 가능한 데이터 | 일회성 데이터 |
+| 계산·집계 비용이 높은 데이터 | 사용자별 민감 데이터 |
+| 다수 사용자가 공유하는 데이터 | 일회성 데이터 |
 
 ```
 마켓플레이스 예시:
 
-✅ 적합: 상품 목록, 카테고리, 인기 상품, 설정값
-❌ 부적합: 재고 수량, 결제 상태, 실시간 가격
+✅ 적합: 상품 상세, 카테고리 목록, 인기 상품 TOP 10, 서비스 설정값
+❌ 부적합: 재고 수량, 결제 상태, 실시간 잔액
 ```
 
 ---
 
 ## 2. 캐시 도입 시점
 
-> **핵심**: 캐시는 "있으면 좋다"가 아니라 **문제가 발생했을 때** 도입합니다.
+> **핵심**: 캐시는 "있으면 좋다"가 아니라 **병목을 측정한 뒤 근거가 있을 때** 도입한다.
 
 ### 2.1 도입 신호 (이런 상황이면 검토)
 
 ```
 1. DB CPU 사용률 지속 70% 이상
-2. 동일 쿼리가 반복 실행됨 (슬로우 쿼리 로그 분석)
-3. API 응답 시간 SLA 미달 (예: p95 > 500ms)
-4. DB 커넥션 풀 고갈 현상
-5. 트래픽 급증 예정 (이벤트, 프로모션)
+2. 동일 조회 쿼리가 반복 실행 (슬로우 쿼리 로그·Performance Insights 확인)
+3. API 응답 시간 SLO 미달 (예: p95 > 500ms)
+4. DB 커넥션 풀(HikariCP) 대기 시간 급증
+5. 대규모 프로모션·이벤트 트래픽 급증 예정
 ```
 
-### 2.2 SLA/SLO/SLI 용어 정리
+### 2.2 SLA / SLO / SLI 용어 정리
 
 | 용어 | 의미 | 예시 |
 |------|------|------|
 | **SLI** (Indicator) | 실제 측정값 | p95 응답시간 = 320ms |
 | **SLO** (Objective) | 내부 목표 | p95 < 500ms |
-| **SLA** (Agreement) | 외부 약속 (위반 시 보상) | p95 < 1000ms |
+| **SLA** (Agreement) | 외부 계약 약속 (위반 시 보상) | p95 < 1000ms |
 
 ```
-SLA 예시:
+목표 예시:
 
 [응답 시간]
-- p50: 100ms 이하   (50%의 요청이 100ms 안에 응답)
-- p95: 500ms 이하   (95%의 요청이 500ms 안에 응답)
-- p99: 1000ms 이하  (99%의 요청이 1초 안에 응답)
+- p50:  100ms 이하  (요청의 50%가 100ms 이내 응답)
+- p95:  500ms 이하  (요청의 95%가 500ms 이내 응답)
+- p99: 1000ms 이하  (요청의 99%가 1초 이내 응답)
 
 [가용성]
-- 99.9%  → 한 달에 약 43분 다운타임 허용
-- 99.99% → 한 달에 약 4분 다운타임 허용
+- 99.9%  → 한 달 약 43분 다운타임 허용
+- 99.99% → 한 달 약 4분 다운타임 허용
 ```
 
 ### 2.3 도입 판단 플로우
@@ -162,89 +162,79 @@ SLA 예시:
                     YES   NO
                       │    │
                       ▼    ▼
-                 캐시 도입  DB 스케일업 검토
+                 캐시 도입  DB 스케일업/샤딩 검토
 ```
 
 ### 2.4 도입 전 체크리스트
 
 ```
 □ 현재 병목 지점을 측정했는가? (APM, 슬로우 쿼리 로그)
-□ 캐시 없이 해결 가능한 방법을 검토했는가? (인덱스, 쿼리 최적화)
-□ 캐시할 데이터의 읽기/쓰기 비율을 파악했는가?
-□ 데이터 불일치 허용 범위를 정의했는가?
-□ 캐시 장애 시 fallback 전략이 있는가?
-□ 캐시 히트율 모니터링 계획이 있는가?
+□ 인덱스·쿼리 최적화로 먼저 해결할 수 있는지 검토했는가?
+□ 캐시 대상 데이터의 읽기/쓰기 비율을 파악했는가?
+□ 데이터 불일치 허용 시간(Staleness)을 정의했는가?
+□ 캐시 장애 시 DB fallback 전략(`CacheErrorHandler`)이 있는가?
+□ 캐시 히트율과 퇴거 수 모니터링 계획이 있는가?
 ```
 
-### 2.5 도입하지 말아야 할 상황
-
-```
-❌ "나중에 트래픽 많아지면 필요하니까" → 섣부른 최적화
-❌ "다른 회사도 Redis 쓰니까" → 근거 없는 도입
-❌ 쓰기가 읽기보다 많은 데이터 → 캐시 효과 미미
-❌ 실시간 정확성이 필수인 데이터 → 재고, 결제 상태
-❌ 사용자별로 다른 데이터 → 캐시 히트율 낮음
-```
-
-### 2.6 단계별 도입 전략
+### 2.5 단계별 도입 전략
 
 ```
 [1단계] 로컬 캐시로 시작 (Caffeine)
-        - 인프라 추가 없이 즉시 적용
-        - 단일 서버 또는 데이터 불일치 허용 시
+        - 별도 인프라 없이 즉시 적용
+        - 단일 서버 또는 짧은 불일치(10~30초) 허용 시
 
-[2단계] 분산 캐시 전환 (Redis)
+[2단계] 분산 캐시 전환 (Valkey / Redis)
         - 다중 서버 환경
-        - 데이터 일관성 필요 시
+        - 서버 간 일관된 캐시 상태와 대용량 메모리 필요 시
 
-[3단계] 다단계 캐시 구성 (Caffeine + Redis)
-        - Hot 데이터는 로컬, 전체는 Redis
-        - 최적의 성능 필요 시
+[3단계] 다단계 캐시 구성 (L1 Caffeine + L2 Valkey/Redis + L0 CloudFront)
+        - Hot Key 트래픽을 로컬과 엣지에서 흡수
+        - 대규모 트래픽에서 네트워크 비용과 지연 최소화
 ```
 
 ---
 
 ## 3. 데이터 특성별 전략 선택
 
-> **핵심**: 단일 전략으로 모든 데이터를 처리하지 마세요. 특성에 따라 다르게!
+> **핵심**: 모든 데이터를 단일 전략과 단일 TTL로 묶지 말고, 변경 주기와 일관성 요구에 따라 나눈다.
 
 ### 3.1 특성별 권장 전략
 
 | 데이터 특성 | 예시 | 권장 전략 | TTL |
 |------------|------|----------|-----|
 | **거의 안 변함** | 카테고리, 약관, 설정 | Read-Through + Refresh-Ahead | 1시간~1일 |
-| **가끔 변함** | 상품 정보, 프로필 | Cache-Aside + 명시적 무효화 | 5~30분 |
-| **자주 변함** | 재고, 가격 | 캐시 안 함 또는 매우 짧은 TTL | 10~30초 |
-| **쓰기가 많음** | 조회수, 좋아요 | Write-Behind | N/A (배치) |
-| **계산 비용 높음** | 통계, 랭킹, 집계 | Cache-Aside + 긴 TTL | 5분~1시간 |
+| **가끔 변함** | 상품 정보, 프로필 | Cache-Aside + 커밋 후 명시적 무효화 | 5~30분 |
+| **자주 변함** | 재고, 결제 상태 | 캐시 안 함 (필요 시 10~30초 이하) | - |
+| **쓰기가 많음** | 조회수, 좋아요 | Write-Behind (비동기 배치 반영) | N/A |
+| **계산 비용 높음** | 통계, 랭킹, 집계 | Cache-Aside + 긴 TTL / 배치 워밍 | 5분~1시간 |
 
 ### 3.2 판단 기준
 
 ```
 1. 읽기:쓰기 비율
    - 100:1 이상 → 적극 캐싱
-   - 10:1 정도 → 선택적 캐싱
-   - 1:1 이하 → 캐싱 효과 미미
+   - 10:1 수준  → 선택적 캐싱
+   - 1:1 이하   → 캐싱 효과 미미
 
 2. 불일치 허용 범위
    - 허용 불가 (재고, 결제) → 캐시 안 함
    - 수 초 허용 → 짧은 TTL (10~30초)
-   - 수 분 허용 → 일반 TTL + 무효화
+   - 수 분 허용 → 일반 TTL + 명시적 무효화
 
 3. 접근 패턴
-   - Hot Data (인기 상품) → 로컬 캐시 + Redis (다단계)
-   - Cold Data (오래된 상품) → Redis만 또는 캐시 안 함
+   - Hot Data (인기 상품) → L1 로컬 캐시 + L2 분산 캐시
+   - Cold Data (오래된 상품) → L2만 사용 또는 캐시 안 함
 
 4. 계산 비용
-   - 단순 조회 → 캐시 효과 작음
-   - 집계/정렬/조인 → 캐시 효과 큼
+   - PK 단건 조회 → 캐시 효과 제한적
+   - 집계·정렬·다중 조인 → 캐시 효과 매우 큼
 ```
 
 ---
 
 ## 4. Cache-Aside 패턴 (Lazy Loading)
 
-**가장 널리 사용되는 패턴.** 애플리케이션이 캐시와 DB를 직접 관리합니다.
+실무에서 가장 널리 쓰는 패턴이다. 애플리케이션이 캐시와 DB를 직접 제어한다.
 
 ### 4.1 동작 방식
 
@@ -256,93 +246,64 @@ Client → App → Cache (HIT) → 데이터 반환
 Client → App → Cache (MISS) → DB 조회 → Cache 저장 → 데이터 반환
 
 [쓰기]
-Client → App → DB 저장 → Cache 무효화 (또는 갱신)
+Client → App → DB 저장 (COMMIT) → Cache 무효화
 ```
 
-### 4.2 Entity 캐싱은 안티패턴!
+### 4.2 Entity 캐싱은 안티패턴
 
 ```kotlin
-// ❌ 잘못된 예시: Entity 직접 캐싱
 @Cacheable(value = ["products"], key = "#id")
-fun getProduct(id: Long): Product {  // Entity 반환
+fun getProductBadExample(id: Long): Product {
     return productRepository.findById(id).orElseThrow()
 }
 ```
 
-**Entity 캐싱이 문제인 이유:**
+JPA Entity를 캐시에 직접 넣으면 아래 문제가 터진다.
 
 | 문제 | 설명 |
 |------|------|
-| Lazy Loading 오류 | 캐시에서 꺼낸 Entity는 영속성 컨텍스트 밖 → `LazyInitializationException` |
-| 직렬화 문제 | Hibernate Proxy 객체 직렬화 실패 가능 |
-| 불필요한 데이터 노출 | 내부 필드, 연관 Entity까지 캐싱/노출 |
-| 캐시 크기 증가 | Entity 전체 저장 → 메모리 낭비 |
-| 변경 감지 오작동 | 캐시된 Entity 수정 시 의도치 않은 DB 반영 |
+| Lazy Loading 오류 | 캐시에서 꺼낸 Entity는 영속성 컨텍스트 밖이라 `LazyInitializationException` 발생 |
+| 직렬화 실패 | Hibernate Proxy 객체가 JSON 직렬화 과정에서 오류 유발 |
+| 불필요한 데이터 노출 | 내부 감사 필드나 연관 Entity 전체가 의도치 않게 직렬화 |
+| 메모리 낭비 | 필요한 응답 필드보다 훨씬 큰 객체 그래프 저장 |
+| 스키마 결합 | Entity 필드 변경 시 기존 캐시 역직렬화 실패 |
 
-### 4.3 올바른 구현 (DTO 사용)
+### 4.3 올바른 구현 (DTO 캐싱)
 
 ```kotlin
-// ✅ 올바른 예시: DTO 캐싱
-
-// 1. 캐시용 DTO 정의
 data class ProductCacheDto(
     val id: Long,
     val name: String,
     val price: BigDecimal,
     val status: ProductStatus,
-    val stockQuantity: Int,
     val categoryId: Long,
     val categoryName: String
 ) {
     companion object {
-        fun from(product: Product): ProductCacheDto {
-            return ProductCacheDto(
-                id = product.id!!,
-                name = product.name,
-                price = product.price,
-                status = product.status,
-                stockQuantity = product.stockQuantity,
-                categoryId = product.category.id!!,
-                categoryName = product.category.name
-            )
-        }
+        fun from(product: Product): ProductCacheDto = ProductCacheDto(
+            id = product.id!!,
+            name = product.name,
+            price = product.price,
+            status = product.status,
+            categoryId = product.category.id!!,
+            categoryName = product.category.name
+        )
     }
 }
+```
 
-// 2. 직접 구현
-fun getProduct(id: Long): ProductCacheDto {
-    val cacheKey = "product:$id"
-
-    // 1. 캐시 조회
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
-
-    // 2. Cache Miss → DB 조회 후 DTO 변환
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-
-    val dto = ProductCacheDto.from(product)
-
-    // 3. 캐시에 DTO 저장 (TTL 10분)
-    redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
-
-    return dto
-}
-
-// 3. Spring @Cacheable 사용 (권장)
-@Cacheable(value = ["products"], key = "#id")
-fun getProductWithCache(id: Long): ProductCacheDto {
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-    return ProductCacheDto.from(product)
-}
-
-// 4. 캐시 무효화
-@CacheEvict(value = ["products"], key = "#id")
-fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
-    val product = productRepository.findById(id)
-        .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
-    product.update(request.name, request.price, request.description)
-    return ProductResponse.from(productRepository.save(product))
+```kotlin
+@Service
+class ProductQueryService(
+    private val productRepository: ProductJpaRepository
+) {
+    @Transactional(readOnly = true)
+    @Cacheable(value = ["products"], key = "#id")
+    fun getProduct(id: Long): ProductCacheDto {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        return ProductCacheDto.from(product)
+    }
 }
 ```
 
@@ -350,259 +311,227 @@ fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
 
 | 항목 | Entity 캐싱 | DTO 캐싱 |
 |------|------------|---------|
-| Lazy Loading | 오류 발생 | 문제 없음 |
-| 직렬화 | Proxy 문제 | 안전 |
-| 캐시 크기 | 큼 (전체 필드) | 작음 (필요한 것만) |
-| API 응답 변환 | 추가 작업 필요 | 바로 사용 가능 |
-| 연관 관계 | N+1 위험 | 미리 평탄화 |
+| Lazy Loading | 오류 위험 | 안전 |
+| Jackson 3 직렬화 | Proxy 문제 | 안정적 |
+| 캐시 크기 | 큼 (전체 필드) | 작음 (필요한 필드만) |
+| API 응답 변환 | 추가 변환 필요 | 바로 반환 가능 |
+| 연관 관계 | N+1 위험 | 조회 시점에 평탄화 |
 
 ---
 
 ## 5. 캐시 데이터 불일치 문제
 
-Cache-Aside는 데이터 불일치가 발생할 수 있습니다.
+Cache-Aside 구조에서는 DB와 캐시가 별도 저장소이므로 경쟁 조건에 따른 불일치가 생길 수 있다.
 
-### 5.1 케이스 1: 쓰기 후 읽기 경쟁 (가장 흔함)
+### 5.1 케이스 1: 쓰기 후 읽기 경쟁
 
 ```
 [요청 A: 상품 가격 수정]          [요청 B: 상품 조회]
          │                              │
          ├─ DB 업데이트 (1000 → 2000)   │
-         │                              ├─ 캐시 조회 (HIT: 1000) ← 오래된 데이터!
+         │                              ├─ 캐시 조회 (HIT: 1000) ← 오래된 값
          ├─ 캐시 삭제                   │
          │                              └─ 응답: 1000원
          └─ 완료
 ```
 
-원인: DB 업데이트와 캐시 삭제 사이에 다른 요청이 캐시를 읽음
+DB 업데이트와 캐시 삭제 사이의 짧은 구간에 들어온 요청이 옛날 값을 읽는다.
 
 ### 5.2 케이스 2: 캐시 갱신 경쟁 조건
 
-두 개의 **읽기 요청** 이 거의 동시에 들어오고, 그 사이에 **쓰기 요청** 이 끼어드는 상황입니다.
+두 읽기 요청이 동시에 Cache Miss를 겪고, 그 사이에 쓰기 요청이 DB 수정과 캐시 삭제를 끝내는 상황이다.
 
 ```
-[요청 A]                           [요청 B]
-   │                                  │
-   ├─ 캐시 조회 (MISS)                ├─ 캐시 조회 (MISS)
-   ├─ DB 조회 (가격: 1000)            ├─ DB 조회 (가격: 1000)
-   │                                  │
-   │  ← 이 시점에 다른 요청이 가격을 2000으로 수정 + 캐시 삭제 →
-   │                                  │
-   │                                  ├─ 캐시 저장 (1000) ← 삭제된 캐시에 옛날 값 저장!
-   ├─ 캐시 저장 (1000)                │
+[요청 A: 조회]                      [요청 B: 조회]
+    │                                  │
+    ├─ 캐시 MISS                       ├─ 캐시 MISS
+    ├─ DB 조회 (1000원)                ├─ DB 조회 (1000원)
+    │                                  │
+    │   ← 관리자: 가격 2000원으로 수정 + 캐시 삭제 →
+    │                                  │
+    │                                  ├─ 캐시에 1000원 저장 ← 삭제된 캐시에 옛날 값 기록!
+    ├─ 캐시에 1000원 저장               │
 
-결과: DB는 2000인데 캐시는 1000 (TTL까지 불일치)
+결과: DB는 2000원인데 TTL 만료 전까지 캐시는 1000원 유지
 ```
 
-**구체적인 타임라인:**
-
-```
-상품 ID: 123, 현재 가격: 1000원
-
-[09:00:00.000] 사용자 A: 상품 123 조회 요청
-[09:00:00.001] 사용자 B: 상품 123 조회 요청
-[09:00:00.002] A: 캐시 MISS
-[09:00:00.003] B: 캐시 MISS
-[09:00:00.010] A: DB 조회 시작
-[09:00:00.011] B: DB 조회 시작
-[09:00:00.050] A: DB 조회 완료 (가격: 1000원)
-[09:00:00.051] B: DB 조회 완료 (가격: 1000원)
-
-[09:00:00.060] ★ 관리자: 가격 2000원으로 수정 + 캐시 삭제
-
-[09:00:00.070] B: 캐시에 1000원 저장  ← 삭제된 캐시에 옛날 값 저장!
-[09:00:00.071] A: 캐시에 1000원 저장  ← 덮어쓰기
-
-[09:00:00.100 ~ 09:10:00.070]
-    → TTL 동안 모든 사용자가 1000원으로 보게 됨 (실제는 2000원)
-```
-
-### 5.3 해결 방법
+### 5.3 해결 방법과 `AFTER_COMMIT` 지연 삭제
 
 | 방법 | 설명 | 적합한 상황 |
 |------|------|------------|
-| **짧은 TTL** | 불일치 시간 최소화 (30초~1분) | 대부분의 경우 (권장) |
-| **Write-Through** | 삭제 대신 갱신 (`@CachePut`) | 일관성 중요 |
-| **지연 삭제** | 삭제 후 500ms 뒤 한 번 더 삭제 | 경쟁 조건 대비 (케이스 2, 3) |
-| **분산 락** | 캐시 갱신 시 락 획득 | 강한 일관성 필요 |
-| **버전 키** | `product:1:v5` 처럼 버전 포함 | 복잡하지만 확실 |
+| **짧은 TTL** | 불일치 창을 30초~5분으로 제한 | 대부분의 경우 (1순위 권장) |
+| **커밋 후 무효화** | `AFTER_COMMIT` 이벤트로 삭제 | 트랜잭션 롤백 시 오삭제 방지 |
+| **지연 이중 삭제** | 커밋 후 삭제 + 500ms 뒤 재삭제 | 케이스 2 경쟁 조건 완화 |
+| **분산 락** | 캐시 갱신 시 락 획득 | 강한 일관성 필요 시 |
+| **버전 키** | `product:1:v5` 형태로 키 교체 | 무중단 일괄 전환 필요 시 |
 
-**지연 삭제 (Delayed Double Delete) 구현:**
+> **실무 주의 — `@Transactional` 내부에서 바로 캐시를 삭제하면 안 된다**
+>
+> 트랜잭션 메서드 본문에서 직접 `redisTemplate.delete()`나 지연 삭제 타이머를 걸면, DB 커밋이 아직 끝나지 않았거나 예외로 롤백된 경우에도 캐시가 삭제한다. 반드시 **`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`**에서 커밋 확정 후 무효화를 실행한다.
 
 ```kotlin
-@Transactional
-fun updateProduct(id: Long, request: UpdateRequest): ProductResponse {
-    // 1. 캐시 먼저 삭제
-    redisTemplate.delete("product:$id")
+data class ProductUpdatedEvent(val productId: Long)
 
-    // 2. DB 업데이트
-    val product = productRepository.save(...)
-
-    // 3. 500ms 후 한 번 더 삭제 (경쟁 조건 방어)
-    CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS).execute {
-        redisTemplate.delete("product:$id")
+@Service
+class ProductCommandService(
+    private val productRepository: ProductJpaRepository,
+    private val eventPublisher: ApplicationEventPublisher
+) {
+    @Transactional
+    fun updateProduct(id: Long, request: UpdateProductRequest): ProductResponse {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        product.update(request.name, request.price, request.description)
+        eventPublisher.publishEvent(ProductUpdatedEvent(id))
+        return ProductResponse.from(product)
     }
+}
 
-    return ProductResponse.from(product)
+@Component
+class ProductCacheInvalidationListener(
+    private val stringRedisTemplate: StringRedisTemplate
+) {
+    private val delayedExecutor = CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS)
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    fun onProductUpdated(event: ProductUpdatedEvent) {
+        val cacheKey = "products::${event.productId}"
+        stringRedisTemplate.delete(cacheKey)
+        delayedExecutor.execute {
+            stringRedisTemplate.delete(cacheKey)
+        }
+    }
 }
 ```
 
-**왜 효과적인가?**
-
-```
-케이스 2 상황에서:
-
-[09:00:00.060] 관리자: 가격 수정 + 캐시 삭제 (1차)
-[09:00:00.070] B: 캐시에 1000원 저장 ← 오래된 값 저장됨
-[09:00:00.560] 관리자: 캐시 삭제 (2차, 지연 삭제) ← 오래된 값 제거!
-[09:00:00.600] 다음 요청: 캐시 MISS → DB 조회 (2000원) → 정상!
-```
-
-> **실무 권장:** 대부분 **짧은 TTL** 만으로 충분합니다.
-> "TTL 동안 잠깐 옛날 데이터가 보여도 비즈니스에 문제없다"면 복잡한 해결책은 불필요합니다.
+> **실무 권장**: 대부분의 조회 데이터는 **짧은 TTL + 커밋 후 1회 삭제**만으로 충분하다. 지연 이중 삭제는 실제로 읽기-쓰기 경합이 빈번한 인기 상품 등에만 선별 적용한다.
 
 ---
 
-## 6. 기타 캐싱 패턴
+## 6. 기타 캐싱 패턴과 퇴거 정책
 
 ### 6.1 Read-Through
 
-캐시가 DB 조회를 대행합니다. 애플리케이션은 캐시만 바라봅니다.
+캐시 라이브러리가 Miss 시 DB 조회를 대행한다. 애플리케이션 코드는 캐시 API만 바라본다.
 
 ```kotlin
 @Bean
-fun categoryCache(): LoadingCache<String, List<CategoryResponse>> {
-    return Caffeine.newBuilder()
+fun categoryCache(categoryRepository: CategoryJpaRepository): LoadingCache<String, List<CategoryResponse>> =
+    Caffeine.newBuilder()
         .maximumSize(100)
         .expireAfterWrite(Duration.ofHours(1))
-        .build { _ ->
-            // Cache Miss 시 자동으로 호출됨
+        .build {
             categoryRepository.findAll()
                 .sortedBy { it.displayOrder }
                 .map { CategoryResponse.from(it) }
         }
-}
 ```
 
-### 6.2 Write-Through
-
-쓰기 시 캐시와 DB에 동시에 저장합니다.
+### 6.2 Write-Through (`@CachePut` 주의점)
 
 ```kotlin
-// Spring @CachePut 사용 - DB 저장 후 캐시도 함께 갱신
 @CachePut(value = ["products"], key = "#result.id")
 fun createProduct(request: CreateProductRequest): ProductResponse {
-    val product = Product.create(request)
-    val saved = productRepository.save(product)
+    val saved = productRepository.save(Product.create(request))
     return ProductResponse.from(saved)
 }
 ```
 
-**@CachePut과 트랜잭션 문제:**
-
-`@CachePut`은 **트랜잭션 커밋 전에** 캐시에 저장합니다:
-
-```
-@Transactional + @CachePut 실행 순서:
-
-1. 트랜잭션 시작
-2. 메서드 실행 (DB 저장)
-3. 메서드 반환값으로 캐시 저장  ← 여기서 캐시 저장!
-4. 트랜잭션 커밋
-
-문제: 3번에서 캐시에 저장되지만, 4번에서 롤백되면?
-     → DB에는 없고, 캐시에만 데이터가 존재하는 불일치 발생!
-```
-
-**왜 @CacheEvict를 더 많이 쓰는가?**
+`@CachePut`은 기본 AOP 순서상 **트랜잭션 커밋 전**에 캐시를 갱신한다. 커밋 단계에서 제약조건 위반 등으로 롤백이 나면 DB에는 없고 캐시에만 데이터가 남는다. 그래서 운영에서는 `RedisCacheManagerBuilder.transactionAware()`를 켜거나, 수정 시 `@CachePut`보다 **커밋 후 `@CacheEvict`**를 더 자주 선택한다.
 
 | 방식 | 동작 | DB 롤백 시 |
 |------|------|-----------|
-| `@CacheEvict` | 캐시 삭제 → 다음 조회 시 DB에서 캐싱 | ✅ 안전 |
-| `@CachePut` | 캐시 즉시 갱신 | ⚠️ 불일치 가능 |
+| 커밋 후 무효화 (`AFTER_COMMIT` / `transactionAware`) | 캐시 삭제 → 다음 조회 시 DB 재적재 | ✅ 안전 |
+| 일반 `@CachePut` | 메서드 반환 시 즉시 캐시 갱신 | ⚠️ 롤백 불일치 위험 |
 
-### 6.3 Write-Behind (Write-Back)
+### 6.3 Write-Behind (Write-Back) — `KEYS` 대신 Dirty Set / `SCAN` 사용
 
-쓰기를 캐시에만 하고, DB 저장은 비동기로 처리합니다.
+조회수·좋아요처럼 쓰기 빈도가 매우 높고 일시적 유실을 허용할 수 있는 데이터에 쓴다.
+
+> **프로덕션 금지 패턴: `redisTemplate.keys("viewCount:*")`**
+>
+> Redis/Valkey는 싱글 스레드로 명령을 처리한다. 수십만 키가 쌓인 운영 인스턴스에서 `KEYS *`를 호출하면 수백 ms~수 초 동안 전체 요청이 멈춘다. 변경된 상품 ID만 별도 Set(`dirty:viewCount`)에 모아 `SPOP`으로 꺼내거나, 불가피하게 키를 훑어야 하면 `SCAN`을 쓴다.
 
 ```kotlin
 @Service
 class ProductViewService(
-    private val redisTemplate: RedisTemplate<String, String>,
-    private val productRepository: ProductRepository
+    private val stringRedisTemplate: StringRedisTemplate,
+    private val productRepository: ProductJpaRepository
 ) {
-    // 조회 시 Redis에만 기록 (빠름)
-    fun incrementViewCount(productId: Long) {
-        redisTemplate.opsForValue().increment("viewCount:$productId")
+    companion object {
+        private const val DIRTY_SET_KEY = "dirty:product:views"
     }
 
-    // 1분마다 DB 동기화
-    @Scheduled(fixedRate = 60_000)
-    fun syncViewCountsToDB() {
-        val keys = redisTemplate.keys("viewCount:*") ?: return
+    fun incrementViewCount(productId: Long) {
+        stringRedisTemplate.opsForValue().increment("viewCount:$productId")
+        stringRedisTemplate.opsForSet().add(DIRTY_SET_KEY, productId.toString())
+    }
 
-        keys.chunked(100).forEach { batch ->
-            val updates = batch.mapNotNull { key ->
-                val productId = key.substringAfter("viewCount:").toLongOrNull()
-                val count = redisTemplate.opsForValue().getAndDelete(key)?.toLongOrNull() ?: 0
-                productId?.let { it to count }
+    @Scheduled(fixedRate = 60_000)
+    fun syncViewCountsToDb() {
+        while (true) {
+            val dirtyIds = stringRedisTemplate.opsForSet().pop(DIRTY_SET_KEY, 100)
+            if (dirtyIds.isNullOrEmpty()) break
+
+            val updates = dirtyIds.mapNotNull { rawId ->
+                val productId = rawId.toLongOrNull() ?: return@mapNotNull null
+                val delta = stringRedisTemplate.opsForValue()
+                    .getAndDelete("viewCount:$productId")
+                    ?.toLongOrNull()
+                    ?: 0L
+                if (delta > 0) productId to delta else null
             }
-            productRepository.bulkUpdateViewCounts(updates)
+
+            if (updates.isNotEmpty()) {
+                productRepository.bulkUpdateViewCounts(updates)
+            }
         }
     }
 }
 ```
 
-> **적합한 상황**: 조회수, 좋아요 등 일시적 유실 허용 가능한 데이터
-
 ### 6.4 Refresh-Ahead
 
-TTL 만료 전에 미리 캐시를 갱신합니다.
+TTL이 만료되기 전에 백그라운드에서 미리 갱신해 사용자가 Miss 지연을 겪지 않게 한다.
 
 ```kotlin
 @Bean
-fun popularProductsCache(): LoadingCache<String, List<ProductResponse>> {
-    return Caffeine.newBuilder()
+fun popularProductsCache(
+    productRepository: ProductJpaRepository
+): LoadingCache<String, List<ProductResponse>> =
+    Caffeine.newBuilder()
         .maximumSize(10)
         .expireAfterWrite(Duration.ofMinutes(10))
-        .refreshAfterWrite(Duration.ofMinutes(8))  // 8분 후 백그라운드 갱신
-        .build { _ ->
+        .refreshAfterWrite(Duration.ofMinutes(8))
+        .build {
             productRepository.findByStatusOrderBySalesCountDesc(
                 ProductStatus.ON_SALE,
                 PageRequest.of(0, 10)
             ).map { ProductResponse.from(it) }
         }
-}
 ```
 
 ### 6.5 퇴거 정책 (Eviction Policy)
 
-캐시 메모리는 유한하다. `maximumSize`에 도달했을 때 **어떤 항목을 제거할지** 결정하는 것이 퇴거 정책이다.
-
 | 정책 | 동작 | 적합한 상황 |
 |------|------|-----------|
-| **LRU** (Least Recently Used) | 가장 **오래 전에 사용된** 항목 제거 | 대부분의 경우 (가장 보편적) |
-| **LFU** (Least Frequently Used) | **사용 빈도가 가장 낮은** 항목 제거 | 인기 데이터와 비인기 데이터가 명확히 구분될 때 |
-| **FIFO** (First In First Out) | **먼저 들어온** 항목 제거 | 데이터 접근 패턴이 균일할 때 |
-| **TTL 기반** | **만료 시간**이 지난 항목 제거 | 시간에 민감한 데이터 (세션, 토큰 등) |
+| **LRU** (Least Recently Used) | 가장 오래 전에 쓴 항목 제거 | 범용 캐시 |
+| **LFU** (Least Frequently Used) | 사용 빈도가 가장 낮은 항목 제거 | 인기·비인기 편차가 클 때 |
+| **FIFO** (First In First Out) | 먼저 들어온 항목 제거 | 접근 패턴이 균일할 때 |
+| **TTL 기반** | 만료 시간이 지난 항목 제거 | 세션, 토큰, 시간 민감 데이터 |
 
-**Caffeine은 LRU + LFU를 혼합한 W-TinyLFU 알고리즘**을 사용한다. 최근 접근 빈도와 사용 시점을 모두 고려하기 때문에 단순 LRU보다 캐시 적중률이 높다.
+Caffeine은 LRU와 LFU의 장점을 결합한 **W-TinyLFU** 알고리즘을 사용해 단순 LRU보다 적중률이 높다.
 
 ```kotlin
 Caffeine.newBuilder()
-    .maximumSize(1_000)             // 최대 1000개 — 초과 시 W-TinyLFU로 퇴거
-    .expireAfterWrite(Duration.ofMinutes(10))  // TTL 10분 — 시간 기반 퇴거
-    .expireAfterAccess(Duration.ofMinutes(5))  // 5분간 미사용 시 퇴거
-    .build()
+    .maximumSize(1_000)
+    .expireAfterWrite(Duration.ofMinutes(10))
+    .expireAfterAccess(Duration.ofMinutes(5))
+    .recordStats()
+    .build<String, ProductCacheDto>()
 ```
 
-| 설정 | 역할 | 트레이드오프 |
-|------|------|-----------|
-| `maximumSize` | 메모리 사용량 상한 | 너무 작으면 적중률 ↓, 너무 크면 메모리 낭비 |
-| `expireAfterWrite` | 작성 후 N분 뒤 만료 | 짧으면 최신성 ↑ / 적중률 ↓ |
-| `expireAfterAccess` | 마지막 접근 후 N분 뒤 만료 | 자주 쓰는 데이터는 오래 유지됨 |
-
-> **Redis의 퇴거 정책:** Redis는 `maxmemory-policy` 설정으로 퇴거 정책을 결정한다. 기본값은 `noeviction`(메모리 초과 시 에러 반환)이므로, 캐시 용도로 쓸 때는 반드시 `allkeys-lru` 또는 `volatile-lru`로 변경해야 한다.
+> **Redis / Valkey `maxmemory-policy` 필수 확인**: 기본값은 `noeviction`(메모리가 차면 쓰기 명령마다 에러 반환)이다. 캐시 전용 인스턴스라면 반드시 `allkeys-lru` 또는 `allkeys-lfu`로 설정한다.
 
 ---
 
@@ -611,35 +540,31 @@ Caffeine.newBuilder()
 ### 7.1 TTL 기반
 
 ```kotlin
-// 10분 후 자동 만료
-redisTemplate.opsForValue().set("key", value, Duration.ofMinutes(10))
+redisTemplate.opsForValue().set("products::1", dto, Duration.ofMinutes(10))
 ```
 
 ### 7.2 명시적 무효화
 
 ```kotlin
-// 단일 키 삭제
 @CacheEvict(value = ["products"], key = "#id")
-fun updateProduct(id: Long, request: UpdateRequest)
+fun evictProduct(id: Long) {}
 
-// 전체 삭제
 @CacheEvict(value = ["products"], allEntries = true)
-fun bulkUpdateProducts()
+fun evictAllProducts() {}
 
-// 여러 캐시 동시 무효화
-@Caching(evict = [
-    CacheEvict(value = ["products"], key = "#id"),
-    CacheEvict(value = ["popularProducts"], allEntries = true)
-])
-fun deleteProduct(id: Long)
+@Caching(
+    evict = [
+        CacheEvict(value = ["products"], key = "#id"),
+        CacheEvict(value = ["popularProducts"], allEntries = true)
+    ]
+)
+fun evictProductAndRanking(id: Long) {}
 ```
 
-**allEntries=true vs key 지정:**
-
-| 방식 | 동작 | 적합한 상황 |
-|------|------|------------|
-| `key = "#id"` | 특정 키 1개 삭제 | 개별 상품 캐시 |
-| `allEntries = true` | 해당 캐시의 모든 키 삭제 | 목록/집계 캐시 |
+| 방식 | 동작 | 주의점 |
+|------|------|--------|
+| `key = "#id"` | 특정 키 1개만 삭제 | 개별 상품·프로필에 적합 |
+| `allEntries = true` | 캐시 네임스페이스 전체 삭제 | Redis에서 키가 수만 개면 `KEYS`/`DEL` 스파이크 유발 → 소규모 목록/집계 캐시에만 사용 |
 
 ---
 
@@ -647,74 +572,104 @@ fun deleteProduct(id: Long)
 
 ### 8.1 Cache Stampede (Thundering Herd)
 
-**문제**: 캐시 만료 시 다수의 요청이 동시에 DB 조회
+**문제**: 인기 키의 TTL이 만료하는 순간 수많은 요청이 동시에 DB를 두드린다.
 
 ```
 TTL 만료 시점
      │
      ├── Request 1 → Cache Miss → DB 조회
-     ├── Request 2 → Cache Miss → DB 조회  ← DB 폭주!
+     ├── Request 2 → Cache Miss → DB 조회  ← DB 부하 급증
      ├── Request 3 → Cache Miss → DB 조회
      └── ...
 ```
 
-**해결책: 분산 락**
+**해결책: 소유 토큰 검증 + 최대 재시도 제한을 둔 분산 락**
+
+단순 `delete(lockKey)`는 락 TTL 만료 뒤 남의 락을 지울 수 있고, 무한 재귀 호출은 `StackOverflowError` 위험이 있다. 아래처럼 **Lua 소유 토큰 해제**와 **유한 재시도 루프**로 안전하게 구현한다.
 
 ```kotlin
-fun getProductWithLock(id: Long): ProductCacheDto {
-    val cacheKey = "product:$id"
-    val lockKey = "lock:product:$id"
+@Service
+class StampedeSafeProductCacheService(
+    private val productRepository: ProductJpaRepository,
+    private val redisTemplate: RedisTemplate<String, Any>,
+    private val stringRedisTemplate: StringRedisTemplate
+) {
+    companion object {
+        private val RELEASE_LOCK_SCRIPT = DefaultRedisScript(
+            """
+            if redis.call('get', KEYS[1]) == ARGV[1] then
+                return redis.call('del', KEYS[1])
+            else
+                return 0
+            end
+            """.trimIndent(),
+            Long::class.java
+        )
+    }
 
-    // 캐시 확인
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
+    fun getProduct(id: Long): ProductCacheDto {
+        val cacheKey = "products::$id"
+        findCached(cacheKey)?.let { return it }
 
-    // 분산 락 획득 (SETNX)
-    val acquired = redisTemplate.opsForValue()
-        .setIfAbsent(lockKey, "locked", Duration.ofSeconds(5))
+        val lockKey = "lock:products:$id"
+        val lockToken = UUID.randomUUID().toString()
+        val acquired = stringRedisTemplate.opsForValue()
+            .setIfAbsent(lockKey, lockToken, Duration.ofSeconds(5))
 
-    if (acquired == true) {
-        try {
-            // Double-check
-            redisTemplate.opsForValue().get(cacheKey)?.let { return it }
-
-            // 1개만 DB 조회
-            val product = productRepository.findById(id).orElseThrow()
-            val dto = ProductCacheDto.from(product)
-            redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
-            return dto
-        } finally {
-            redisTemplate.delete(lockKey)
+        if (acquired == true) {
+            return try {
+                findCached(cacheKey)?.let { return it }
+                loadAndCache(id, cacheKey)
+            } finally {
+                stringRedisTemplate.execute(RELEASE_LOCK_SCRIPT, listOf(lockKey), lockToken)
+            }
         }
-    } else {
-        // 락 획득 실패 → 잠시 대기 후 재시도
-        Thread.sleep(50)
-        return getProductWithLock(id)
+
+        repeat(3) {
+            Thread.sleep(50)
+            findCached(cacheKey)?.let { return it }
+        }
+
+        return loadFromDb(id)
+    }
+
+    private fun findCached(cacheKey: String): ProductCacheDto? =
+        redisTemplate.opsForValue().get(cacheKey) as? ProductCacheDto
+
+    private fun loadAndCache(id: Long, cacheKey: String): ProductCacheDto {
+        val dto = loadFromDb(id)
+        redisTemplate.opsForValue().set(cacheKey, dto, Duration.ofMinutes(10))
+        return dto
+    }
+
+    private fun loadFromDb(id: Long): ProductCacheDto {
+        val product = productRepository.findById(id)
+            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        return ProductCacheDto.from(product)
     }
 }
 ```
 
 ### 8.2 Cache Penetration
 
-**문제**: 존재하지 않는 데이터 반복 조회 → 매번 DB 조회
+**문제**: 존재하지 않는 ID(`id = -1`, 무작위 UUID 등)로 반복 조회하면 매번 Cache Miss가 나 DB로 직행한다.
 
-**해결책: Null 캐싱**
+**해결책 1 — 짧은 TTL의 Null(Empty) 캐싱:**
 
 ```kotlin
 fun getProductSafe(id: Long): ProductCacheDto? {
-    val cacheKey = "product:$id"
+    val cacheKey = "products::$id"
+    val emptyKey = "$cacheKey:empty"
 
-    // EMPTY 마커 체크
-    if (redisTemplate.hasKey("$cacheKey:empty") == true) {
+    if (stringRedisTemplate.hasKey(emptyKey) == true) {
         return null
     }
 
-    redisTemplate.opsForValue().get(cacheKey)?.let { return it }
+    (redisTemplate.opsForValue().get(cacheKey) as? ProductCacheDto)?.let { return it }
 
     val product = productRepository.findById(id).orElse(null)
-
     if (product == null) {
-        // 없는 데이터도 짧은 TTL로 캐싱
-        redisTemplate.opsForValue().set("$cacheKey:empty", "1", Duration.ofMinutes(1))
+        stringRedisTemplate.opsForValue().set(emptyKey, "1", Duration.ofMinutes(1))
         return null
     }
 
@@ -724,213 +679,262 @@ fun getProductSafe(id: Long): ProductCacheDto? {
 }
 ```
 
+**해결책 2 — Bloom Filter 조합 (랜덤 ID 대량 공격 방어):**
+
+공격자가 매번 다른 없는 ID를 수십만 건씩 보내면 Empty 마커만으로도 Redis 메모리가 차오른다. ID 집합이 예측 가능하고 규모가 크다면, DB 조회 앞단에 **Bloom Filter**(Guava 또는 Valkey/Redis Bloom 모듈)를 두어 "존재할 수 없는 키"를 메모리 수 MB 수준에서 즉시 걸러낸다.
+
 ### 8.3 Cache Avalanche
 
-**문제**: 다수의 캐시가 동시에 만료 → DB 과부하
+**문제**: 같은 시점에 적재한 대량의 캐시 키가 동시에 만료하면서 DB 부하가 한꺼번에 쏠린다.
 
-**해결책: TTL Jitter**
+**해결책: 초 단위 ±20% TTL Jitter**
+
+분(minute) 단위로 버림(`toLong()`)하면 분산 폭이 뭉개지고, `Random.nextDouble()`만 쓰면 양수 방향만 추가한다. **초(seconds) 단위로 `Random.nextDouble(-0.2, 0.2)`를 곱해** 정확히 ±20%(예: 10분 기준 `480초 ~ 720초`)로 흩뿌린다.
 
 ```kotlin
-fun cacheWithJitter(key: String, value: Any, baseTtlMinutes: Long) {
-    // 기본 TTL에 ±20% 랜덤 추가
-    val jitter = (baseTtlMinutes * 0.2 * Random.nextDouble()).toLong()
-    val ttl = baseTtlMinutes + jitter
-
-    redisTemplate.opsForValue().set(key, value, Duration.ofMinutes(ttl))
+fun cacheWithJitter(key: String, value: Any, baseTtl: Duration) {
+    val baseSeconds = baseTtl.seconds
+    val jitterRatio = Random.nextDouble(-0.2, 0.2)
+    val jitteredSeconds = (baseSeconds * (1.0 + jitterRatio)).toLong().coerceAtLeast(1L)
+    redisTemplate.opsForValue().set(key, value, Duration.ofSeconds(jitteredSeconds))
 }
-
-// 예: 기본 10분 → 8~12분 사이로 분산
 ```
 
-### 8.4 Hot Key 문제
+### 8.4 Hot Key 문제와 L1 + L2 다단계 캐시
 
-**문제**: 특정 키에 요청 집중 → 단일 Redis 노드 과부하
+**문제**: 특정 인기 상품이나 메인 배너 키 하나에 초당 수만 요청이 몰리면 Redis/Valkey 단일 샤드 CPU가 포화한다.
 
-**해결책: 로컬 캐시 조합 (다단계)**
+**해결책: L1(Caffeine) + L2(Valkey/Redis) + Pub/Sub 무효화 전파**
+
+L1 로컬 캐시가 트래픽 대부분을 흡수하고, 상품이 수정되면 Redis/Valkey Pub/Sub 채널로 모든 Pod의 L1을 즉시 비운다.
 
 ```kotlin
-// L1: 로컬 캐시 (Caffeine) - 30초 (빠름)
-// L2: Redis - 10분 (서버 간 공유)
+@Service
+class MultiLevelPopularProductCache(
+    private val redisTemplate: RedisTemplate<String, Any>,
+    private val stringRedisTemplate: StringRedisTemplate,
+    private val productRepository: ProductJpaRepository
+) {
+    companion object {
+        const val INVALIDATION_CHANNEL = "cache:evict:l1"
+        private const val CACHE_KEY = "popularProducts::top10"
+    }
 
-private val localCache = Caffeine.newBuilder()
-    .maximumSize(100)
-    .expireAfterWrite(Duration.ofSeconds(30))
-    .build<String, List<ProductResponse>>()
+    private val localCache: Cache<String, List<ProductResponse>> = Caffeine.newBuilder()
+        .maximumSize(100)
+        .expireAfterWrite(Duration.ofSeconds(30))
+        .recordStats()
+        .build()
 
-fun getPopularProducts(): List<ProductResponse> {
-    val cacheKey = "popularProducts:top10"
+    fun getPopularProducts(): List<ProductResponse> {
+        localCache.getIfPresent(CACHE_KEY)?.let { return it }
 
-    // L1 조회 (로컬)
-    localCache.getIfPresent(cacheKey)?.let { return it }
+        val fromL2 = redisTemplate.opsForValue().get(CACHE_KEY) as? List<ProductResponse>
+        if (fromL2 != null) {
+            localCache.put(CACHE_KEY, fromL2)
+            return fromL2
+        }
 
-    // L2 조회 (Redis)
-    val products = redisTemplate.opsForValue().get(cacheKey)
-        ?: fetchAndCacheToRedis()
+        val loaded = productRepository.findByStatusOrderBySalesCountDesc(
+            ProductStatus.ON_SALE,
+            PageRequest.of(0, 10)
+        ).map { ProductResponse.from(it) }
 
-    // L1에 저장
-    localCache.put(cacheKey, products)
-    return products
+        redisTemplate.opsForValue().set(CACHE_KEY, loaded, Duration.ofMinutes(10))
+        localCache.put(CACHE_KEY, loaded)
+        return loaded
+    }
+
+    fun evictAcrossAllPods() {
+        redisTemplate.delete(CACHE_KEY)
+        stringRedisTemplate.convertAndSend(INVALIDATION_CHANNEL, CACHE_KEY)
+    }
+
+    fun onInvalidationMessage(evictedKey: String) {
+        localCache.invalidate(evictedKey)
+    }
 }
 ```
 
 ---
 
-## 9. 로컬 캐시 vs 분산 캐시
+## 9. 로컬 캐시 vs 분산 캐시, 그리고 Valkey · 클라우드 대안
 
-### 9.1 비교
+### 9.1 로컬 캐시 vs 분산 캐시 비교
 
-| 항목 | 로컬 캐시 (Caffeine) | 분산 캐시 (Redis) |
-|------|---------------------|-------------------|
+| 항목 | 로컬 캐시 (Caffeine) | 분산 캐시 (Valkey / Redis) |
+|------|---------------------|--------------------------|
 | **속도** | ~0.01ms | ~1ms |
-| **용량** | JVM 힙 제한 | 수십 GB 이상 |
-| **일관성** | 서버 간 불일치 | 일관성 보장 |
-| **장애 영향** | 서버별 독립 | 전체 영향 |
+| **용량** | JVM 힙 크기 제한 | 수십~수백 GB (클러스터 확장) |
+| **일관성** | Pod별 독립 (Pub/Sub 보완 필요) | 중앙 공유로 일관성 높음 |
+| **장애 영향** | 해당 Pod만 영향 | 전체 서비스 영향 (`CacheErrorHandler` 필수) |
 
-### 9.2 선택 가이드
+### 9.2 Redis 라이선스 변화와 Valkey 전환
 
-```
-Q1. 여러 서버에서 동일한 데이터가 필요한가?
-    YES → 분산 캐시 (Redis)
-    NO  → Q2로
+2024년 Redis가 오픈소스 BSD 라이선스를 소스 공개 라이선스(RSALv2/SSPL)로 변경한 이후, Linux Foundation 주도로 Redis 7.2에서 포크한 **Valkey**가 오픈소스 및 클라우드 생태계의 새 주류로 자리 잡았다.
 
-Q2. 데이터가 자주 변경되는가?
-    YES → 분산 캐시
-    NO  → 로컬 캐시 (Caffeine)
-```
+- **코드 호환성 100%**: RESP 프로토콜이 호환하므로 Spring Data Redis, Lettuce, Redisson 코드를 한 줄도 고치지 않고 서버만 Valkey로 교체한다.
+- **클라우드 비용 우위**: AWS ElastiCache for Valkey는 동일 사양 Redis 엔진 대비 약 20~33% 저렴한 가격으로 제공한다.
+
+### 9.3 실무에서는? 오픈소스 직접 운영 vs 클라우드·상용 매니지드
+
+| 영역 | 오픈소스 직접 운영 | 클라우드·상용 매니지드 대안 | 실무 선택 기준 |
+|------|------|------|------|
+| **분산 캐시 엔진** | Self-hosted Valkey / Redis Cluster | **AWS ElastiCache for Valkey** (노드형 / Serverless) | 패치·페일오버·샤딩 리밸런싱을 감당할 인프라 전담 인력이 없다면 ElastiCache가 운영 비용 면에서 유리하다. 트래픽 변동이 크면 Serverless 옵션으로 유휴 비용을 줄인다. |
+| **API·정적 응답 캐싱** | 앱 레벨 Redis 캐싱 | **Amazon CloudFront** (`Cache-Control`, `Stale-While-Revalidate`) | 모든 사용자가 같은 결과를 보는 상품 카탈로그·공지·이미지 응답은 앱 Redis까지 오기 전에 **엣지(CDN)에서 차단**하는 편이 훨씬 싸고 빠르다. |
+| **캐시 관측성** | Micrometer + Prometheus + Grafana | **Datadog (Redis / ElastiCache Integration)** | 히트율(`cache.gets`), 메모리 퇴거(`evicted_keys`), 단편화(`mem_fragmentation_ratio`), 커맨드 지연(p99)을 모니터링해 캐시 효율 저하나 OOM 직전 상태를 조기 탐지한다. |
 
 ---
 
-## 10. 실제 프로젝트 적용 사례
+## 10. 실제 프로젝트 적용 사례 (Spring Boot 4)
 
-### 10.1 카테고리 목록 (Cache-Aside)
+### 10.1 Spring Boot 4 설정 (`application.yml`)
 
-카테고리는 거의 변하지 않으므로 캐싱 효과가 큽니다.
+Spring Boot 4에서는 `spring.redis.*`가 제거되었으므로 반드시 `spring.data.redis.*`를 사용한다.
+
+```yaml
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+      lettuce:
+        shutdown-timeout: 100ms
+```
+
+### 10.2 로컬(Caffeine) vs 운영(Redis/Valkey) `CacheConfig` + 장애 격리
+
+`@Cacheable`을 쓰는 서비스에서 Redis/Valkey가 순간 끊어졌을 때 500 에러가 퍼지지 않게 하려면, **`CachingConfigurer.errorHandler()`**를 반드시 등록한다.
+
+```kotlin
+@Configuration
+@EnableCaching
+@Profile("local")
+class LocalCacheConfig {
+
+    @Bean
+    fun cacheManager(): CacheManager =
+        CaffeineCacheManager("popularProducts", "categories", "products").apply {
+            setCaffeine(
+                Caffeine.newBuilder()
+                    .expireAfterWrite(10, TimeUnit.MINUTES)
+                    .maximumSize(1_000)
+                    .recordStats()
+            )
+        }
+}
+```
+
+```kotlin
+@Configuration
+@EnableCaching
+@Profile("!local")
+class RedisCacheConfig : CachingConfigurer {
+
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @Bean
+    fun cacheManager(connectionFactory: RedisConnectionFactory): RedisCacheManager {
+        val serializer = RedisSerializationContext.SerializationPair.fromSerializer(
+            GenericJacksonJsonRedisSerializer.builder().build()
+        )
+        val defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
+            .entryTtl(Duration.ofMinutes(10))
+            .serializeValuesWith(serializer)
+            .disableCachingNullValues()
+
+        val perCacheConfig = mapOf(
+            "categories" to defaultConfig.entryTtl(Duration.ofHours(1)),
+            "popularProducts" to defaultConfig.entryTtl(Duration.ofMinutes(5)),
+            "products" to defaultConfig.entryTtl(Duration.ofMinutes(10))
+        )
+
+        return RedisCacheManager.builder(connectionFactory)
+            .cacheDefaults(defaultConfig)
+            .withInitialCacheConfigurations(perCacheConfig)
+            .transactionAware()
+            .build()
+    }
+
+    override fun errorHandler(): CacheErrorHandler = object : CacheErrorHandler {
+        override fun handleCacheGetError(ex: RuntimeException, cache: Cache, key: Any) {
+            log.warn("Cache GET failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCachePutError(ex: RuntimeException, cache: Cache, key: Any, value: Any?) {
+            log.warn("Cache PUT failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCacheEvictError(ex: RuntimeException, cache: Cache, key: Any) {
+            log.warn("Cache EVICT failed [cache={}, key={}]: {}", cache.name, key, ex.message)
+        }
+
+        override fun handleCacheClearError(ex: RuntimeException, cache: Cache) {
+            log.warn("Cache CLEAR failed [cache={}]: {}", cache.name, ex.message)
+        }
+    }
+}
+```
+
+### 10.3 카테고리 및 인기 상품 적용
 
 ```kotlin
 @Service
 class CategoryService(
     private val categoryJpaRepository: CategoryJpaRepository
 ) {
-    // 캐시에서 조회, 없으면 DB 조회 후 캐싱
+    @Transactional(readOnly = true)
     @Cacheable(value = ["categories"], key = "'all'")
-    fun getAllCategories(): List<CategoryResponse> {
-        return categoryJpaRepository.findAll()
+    fun getAllCategories(): List<CategoryResponse> =
+        categoryJpaRepository.findAll()
             .sortedBy { it.displayOrder }
-            .map { CategoryResponse.from(it) }  // Entity → DTO 변환
-    }
+            .map { CategoryResponse.from(it) }
 
-    // 카테고리 생성 시 캐시 전체 무효화
     @Transactional
     @CacheEvict(value = ["categories"], allEntries = true)
     fun createCategory(req: CreateCategoryRequest): CategoryResponse {
-        // ... 생성 로직
+        val saved = categoryJpaRepository.save(Category(name = req.name, displayOrder = req.displayOrder))
+        return CategoryResponse.from(saved)
     }
 }
 ```
 
-### 10.2 인기 상품 목록 (Cache-Aside)
-
-인기 상품은 계산 비용이 높고(정렬), 약간의 지연이 허용됩니다.
-
-```kotlin
-@Service
-class ProductService(
-    private val productJpaRepository: ProductJpaRepository
-) {
-    // 인기 상품 TOP 10 캐싱
-    @Cacheable(value = ["popularProducts"], key = "'top10'")
-    fun getPopularProducts(): List<ProductResponse> {
-        return productJpaRepository.findByStatusOrderBySalesCountDesc(
-            ProductStatus.ON_SALE,
-            PageRequest.of(0, 10)
-        ).map { ProductResponse.from(it) }
-    }
-
-    // 상품 수정 시 인기 상품 캐시 무효화
-    @Transactional
-    @CacheEvict(value = ["popularProducts"], allEntries = true)
-    fun updateProduct(sellerId: Long, productId: Long, req: UpdateProductRequest): ProductResponse {
-        // ... 수정 로직
-    }
-}
-```
-
-### 10.3 캐시 설정 (CacheConfig)
-
-```kotlin
-@Configuration
-@EnableCaching
-@Profile("local")  // 로컬에서는 Caffeine, Docker/Prod에서는 Redis
-class CacheConfig {
-
-    @Bean
-    fun cacheManager(): CacheManager {
-        return CaffeineCacheManager("popularProducts", "categories").apply {
-            setCaffeine(
-                Caffeine.newBuilder()
-                    .expireAfterWrite(10, TimeUnit.MINUTES)  // TTL 10분
-                    .maximumSize(1000)
-                    .recordStats()  // 히트율 모니터링
-            )
-        }
-    }
-}
-```
+`RedisCacheManager`에 `.transactionAware()`를 켜 두면, `@Transactional` 메서드의 `@CacheEvict`가 커밋 시점에 맞춰 안전하게 동작한다.
 
 ---
 
 ## 11. FAQ (자주 묻는 질문)
 
-### Q1. 캐시 도입 전 무엇을 먼저 해야 하나요?
+### Q1. 캐시 도입 전 무엇을 먼저 해야 하는가?
 
-현재 병목을 측정하세요. APM이나 슬로우 쿼리 로그로 원인을 파악한 후, 인덱스/쿼리 최적화로 해결 가능한지 먼저 검토하세요.
+현재 병목을 측정한다. APM(Datadog, Pinpoint 등)이나 슬로우 쿼리 로그로 원인을 파악한 뒤, 인덱스·쿼리 튜닝으로 해결할 수 있는지 먼저 검토한다.
 
-### Q2. Entity를 캐싱하면 왜 안 되나요?
+### Q2. Entity를 캐싱하면 왜 안 되는가?
 
-5가지 문제가 있습니다:
-1. `LazyInitializationException` 발생
-2. Hibernate Proxy 직렬화 문제
-3. 불필요한 데이터 노출
-4. 캐시 크기 증가
-5. 변경 감지 오작동
+`LazyInitializationException`, Hibernate Proxy 직렬화 실패, 불필요한 연관 데이터 노출, 메모리 낭비, 스키마 변경 시 역직렬화 깨짐이 발생한다. 반드시 전용 DTO로 변환해 캐싱한다.
 
-반드시 DTO로 변환 후 캐싱하세요.
+### Q3. TTL은 어떻게 설정하는가?
 
-### Q3. TTL은 어떻게 설정해야 하나요?
+비즈니스가 허용하는 최대 지연(Staleness)을 기준으로 잡는다.
+- 거의 안 변함(카테고리·설정): 1시간 ~ 1일
+- 가끔 변함(상품 상세·프로필): 5분 ~ 30분
+- 자주 변함(재고·결제 상태): 캐싱하지 않음
 
-데이터 특성에 따라 다릅니다:
-- 거의 안 변함 (카테고리): 1시간~1일
-- 가끔 변함 (상품 정보): 5~30분
-- 자주 변함 (재고): 캐시 안 함 또는 10~30초
+### Q4. 캐시 무효화가 실패하면 어떻게 대응하는가?
 
-불일치 허용 범위를 정의하고 그에 맞게 설정하세요.
+세 겹의 안전망을 둔다.
+1. 짧은 TTL(최종 자동 복구 안전망)
+2. 커밋 후(`AFTER_COMMIT`) 삭제 + 필요 시 지연 이중 삭제
+3. `CacheErrorHandler` 로깅 + 알람으로 무효화 실패 조기 감지
 
-### Q4. 캐시 무효화가 실패하면 어떻게 되나요?
+### Q5. `@Cacheable`을 쓸 때 Redis가 죽으면 서비스 전체가 500 에러를 뱉는가?
 
-DB는 새 값, 캐시는 옛날 값이 됩니다. 해결책:
-- TTL을 짧게 설정 (최종 방어선)
-- 지연 삭제 (500ms 후 한 번 더)
-- 무효화 실패 시 로깅/알람
+기본 설정에서는 예외가 그대로 전파해 500 에러가 난다. 10.2절처럼 **`CachingConfigurer.errorHandler()`**를 구현해 예외를 삼키고 경고 로그만 남기면, 자동으로 원본 메서드(DB 조회)로 fallback한다. (단, DB로 트래픽이 몰릴 수 있으므로 4편의 Circuit Breaker / Rate Limiter와 함께 조합한다.)
 
-### Q5. 캐시 장애 시 어떻게 대응하나요?
+### Q6. 재고 같은 실시간 데이터도 캐싱해야 하는가?
 
-fallback 전략을 준비하세요:
-
-```kotlin
-fun getPopularProducts(): List<ProductResponse> {
-    return try {
-        redisTemplate.opsForValue().get("popularProducts:top10")
-            ?: fetchFromDB()
-    } catch (e: RedisConnectionException) {
-        log.warn("Redis 연결 실패, DB fallback")
-        fetchFromDB()  // DB 직접 조회
-    }
-}
-```
-
-### Q6. 재고 같은 실시간 데이터도 캐싱해야 하나요?
-
-아니요. 실시간 정확성이 필요한 데이터는 캐싱하지 마세요. 원자적 UPDATE로 DB에서 직접 처리하세요.
+아니다. 실시간 정확성이 필수인 데이터는 캐싱하지 않고 1편에서 다룬 **원자적 UPDATE**로 DB에서 직접 처리한다.
 
 ---
 
@@ -941,43 +945,35 @@ fun getPopularProducts(): List<ProductResponse> {
 | 데이터 특성 | 권장 전략 | TTL | 예시 |
 |------------|----------|-----|------|
 | **거의 안 변함** | Read-Through + Refresh-Ahead | 1시간~1일 | 카테고리, 설정 |
-| **가끔 변함** | Cache-Aside + 명시적 무효화 | 5~30분 | 상품 정보 |
+| **가끔 변함** | Cache-Aside + `AFTER_COMMIT` 무효화 | 5~30분 | 상품 상세 |
 | **자주 변함** | 캐시 안 함 | - | 재고, 결제 상태 |
-| **쓰기 많음** | Write-Behind | 배치 | 조회수, 좋아요 |
-| **계산 비용 높음** | Cache-Aside + 긴 TTL | 5분~1시간 | 랭킹, 통계 |
-
-### 캐싱 패턴 비교
-
-| 패턴 | 핵심 | 적합한 상황 |
-|------|------|------------|
-| **Cache-Aside** | 앱이 캐시/DB 직접 관리 | 범용, 읽기 위주 (권장) |
-| **Read-Through** | 캐시가 DB 조회 대행 | 일관된 캐시 로직 |
-| **Write-Through** | 캐시+DB 동시 저장 | 일관성 중요 |
-| **Write-Behind** | 캐시만 저장, DB는 비동기 | 쓰기 성능 중요 |
-| **Refresh-Ahead** | TTL 전 미리 갱신 | Hot Key |
+| **쓰기 많음** | Write-Behind (Dirty Set / `SCAN`) | 배치 | 조회수, 좋아요 |
+| **계산 비용 높음** | Cache-Aside + 긴 TTL / L1+L2 | 5분~1시간 | 랭킹, 통계 |
 
 ### 문제별 해결책
 
-| 문제 | 해결책 |
+| 문제 | 핵심 해결책 |
 |------|--------|
-| **Cache Stampede** | 분산 락, 확률적 조기 갱신 |
-| **Cache Penetration** | Null 캐싱 |
-| **Cache Avalanche** | TTL Jitter |
-| **Hot Key** | 로컬 캐시 조합, 키 복제 |
-| **데이터 불일치** | 짧은 TTL, 지연 삭제 |
+| **Cache Stampede** | Lua 소유 토큰 분산 락 + 유한 재시도 루프 |
+| **Cache Penetration** | 짧은 Null 캐싱 + Bloom Filter |
+| **Cache Avalanche** | 초 단위 ±20% TTL Jitter |
+| **Hot Key** | L1(Caffeine) + L2(Valkey/Redis) + Pub/Sub 무효화 / CloudFront |
+| **데이터 불일치** | 짧은 TTL + `AFTER_COMMIT` 무효화 / 지연 이중 삭제 |
+| **캐시 서버 장애** | `CacheErrorHandler`로 DB fallback |
 
 ### Quick Checklist
 
-- [ ] 캐시 도입 전 병목 지점을 측정했는가?
-- [ ] 인덱스/쿼리 최적화로 해결 가능한지 먼저 검토했는가?
-- [ ] Entity가 아닌 DTO로 캐싱하고 있는가?
-- [ ] 데이터 특성에 맞는 TTL을 설정했는가?
-- [ ] 캐시 무효화 전략이 명확한가?
-- [ ] 캐시 장애 시 fallback 전략이 있는가?
-- [ ] 캐시 히트율 모니터링이 가능한가?
+- [ ] 인덱스·쿼리 최적화로 해결할 수 없는 병목인지 먼저 측정했는가?
+- [ ] JPA Entity가 아니라 DTO로 캐싱하는가?
+- [ ] 운영 Redis/Valkey에서 `KEYS` 대신 `SCAN` 또는 Dirty Set을 쓰는가?
+- [ ] 캐시 무효화가 트랜잭션 커밋 이후(`transactionAware()` / `AFTER_COMMIT`) 실행하는가?
+- [ ] Stampede 방어 락에 소유 토큰 검증과 최대 재시도 상한이 있는가?
+- [ ] TTL Jitter가 초 단위 ±비율로 고르게 분산하는가?
+- [ ] `CacheErrorHandler`로 Redis/Valkey 장애 시 DB fallback을 보장하는가?
+- [ ] `maxmemory-policy`를 `allkeys-lru` / `allkeys-lfu`로 설정하고 히트율·퇴거 수를 모니터링하는가?
 
 ---
 
-다음 편에서는 **이벤트 드리븐 아키텍처와 Kafka** 에 대해 다룹니다.
+다음 편에서는 **이벤트 드리븐 아키텍처와 Kafka 4.0(KRaft) · Outbox 패턴**을 다룬다.
 
 👉 [다음: 3편 - 이벤트 드리븐 아키텍처](/blog/springboot-practical-guide-3)
