@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 7: Advanced Patterns — Spring Boot 4 · Kotlin 2.3 · Events · Async · Multi-module"
 description: "On Spring Boot 4 with Kotlin 2.3, the patterns that make your assignment stand out. Domain-and-side-effect separation via @TransactionalEventListener, async fan-out with @Async + CompletableFuture, file upload validation, URI versioning, layered vs Hexagonal vs CQRS, and multi-module Option A (DIP) vs Option B (pragmatic) — written without Lombok, using Kotlin primary constructors and val/var."
 pubDate: "2026-01-21T10:00:00+09:00"
+updatedDate: "2026-12-15T00:15:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Event", "Async", "Architecture", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide7.png"
@@ -148,6 +149,10 @@ sequenceDiagram
 | `AFTER_COMPLETION` | Regardless of commit/rollback | Resource cleanup |
 | `BEFORE_COMMIT` | Just before commit | Additional validation |
 
+> <strong>Two production pitfalls — `REQUIRES_NEW` and event loss</strong>:
+> - <strong>DB writes inside the listener</strong>: By `AFTER_COMMIT`, the original transaction is already closed. Annotate any DB-writing listener with `@Transactional(propagation = Propagation.REQUIRES_NEW)` so writes actually commit.
+> - <strong>Event loss & Transactional Outbox</strong>: In-memory Spring Events are lost if the JVM crashes or a downstream call fails after commit. For must-deliver events (payments, settlements), persist events to an Outbox table in the same transaction (<strong>Transactional Outbox pattern</strong>).
+
 ### 1.3 Async Event Processing
 
 If the notification service depends on a slow external system, making the listener `@Async` prevents blocking the main thread.
@@ -176,17 +181,17 @@ class OrderEventListener(
 | External system integration | Events + Async | Main logic unaffected by failures |
 | Multiple modules reacting | Events | Publisher doesn't need to know subscribers |
 
-**Recommended for assignments**: Keep core logic as direct calls and separate notifications/logging into events — this signals good design to reviewers.
+<strong>Recommended for assignments</strong>: Keep core logic as direct calls and separate notifications/logging into events — this signals good design to reviewers.
 
 </details>
 
 <details>
 <summary><strong>Cautions When Using Events</strong></summary>
 
-1. **Transaction boundary** — `@EventListener` runs in the same transaction; listener exceptions cause a full rollback.
-2. **Circular references** — A → publish event → B listener → call A → infinite loop.
-3. **Testing challenges** — Event publishing/subscribing needs verification. Use `@SpyBean` or test listeners.
-4. **Debugging difficulty** — Flow tracing is harder with events. Ensure thorough logging.
+1. <strong>Transaction boundary</strong> — `@EventListener` runs in the same transaction; listener exceptions cause a full rollback.
+2. <strong>Circular references</strong> — A → publish event → B listener → call A → infinite loop.
+3. <strong>Testing challenges</strong> — Event publishing/subscribing needs verification. Use Boot 4's `@MockitoSpyBean` or test listeners.
+4. <strong>Debugging difficulty</strong> — Flow tracing is harder with events. Ensure thorough logging.
 
 </details>
 
@@ -210,6 +215,18 @@ class AsyncConfig : AsyncConfigurer {
         executor.setQueueCapacity(100)
         executor.setThreadNamePrefix("async-")
         executor.setRejectedExecutionHandler(ThreadPoolExecutor.CallerRunsPolicy())
+        // Propagate MDC (requestId from Part 3) into async threads via TaskDecorator
+        executor.setTaskDecorator { runnable ->
+            val contextMap = MDC.getCopyOfContextMap()
+            Runnable {
+                try {
+                    contextMap?.let { MDC.setContextMap(it) }
+                    runnable.run()
+                } finally {
+                    MDC.clear()
+                }
+            }
+        }
         executor.initialize()
         return executor
     }
@@ -257,17 +274,14 @@ Running independent queries sequentially adds up their latencies. `CompletableFu
 class ProductAggregationService(
     private val productService: ProductService,
     private val reviewService: ReviewService,
-    private val inventoryService: InventoryService
+    private val inventoryService: InventoryService,
+    private val asyncExecutor: Executor
 ) {
-    /**
-     * Fetch data from multiple services in parallel
-     */
     fun getProductDetail(productId: Long): ProductDetailResponse {
-        val productFuture = CompletableFuture.supplyAsync { productService.getProduct(productId) }
-        val reviewsFuture = CompletableFuture.supplyAsync { reviewService.getReviews(productId) }
-        val stockFuture = CompletableFuture.supplyAsync { inventoryService.getStock(productId) }
+        val productFuture = CompletableFuture.supplyAsync({ productService.getProduct(productId) }, asyncExecutor)
+        val reviewsFuture = CompletableFuture.supplyAsync({ reviewService.getReviews(productId) }, asyncExecutor)
+        val stockFuture = CompletableFuture.supplyAsync({ inventoryService.getStock(productId) }, asyncExecutor)
 
-        // Wait for all async tasks to complete
         CompletableFuture.allOf(productFuture, reviewsFuture, stockFuture).join()
 
         return ProductDetailResponse.of(
@@ -277,12 +291,9 @@ class ProductAggregationService(
         )
     }
 
-    /**
-     * With timeout
-     */
     fun getProductDetailWithTimeout(productId: Long): ProductDetailResponse {
         return try {
-            val future = CompletableFuture.supplyAsync { getProductDetail(productId) }
+            val future = CompletableFuture.supplyAsync({ getProductDetail(productId) }, asyncExecutor)
             future.get(5, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
             throw ServiceTimeoutException("Product detail fetch timeout")
@@ -292,6 +303,10 @@ class ProductAggregationService(
     }
 }
 ```
+
+> <strong>Two production concurrency notes</strong>:
+> - <strong>Avoid `ForkJoinPool.commonPool()`</strong>: Omitting the `Executor` argument in `supplyAsync` runs blocking I/O on the shared JVM common pool and starves unrelated parallel tasks. Always pass a dedicated `Executor`.
+> - <strong>Java 21/25 Virtual Threads</strong>: Enabling `spring.threads.virtual.enabled: true` in Spring Boot 4 handles high-concurrency blocking I/O without tuning platform thread pools (see [Java Concurrency Practical Patterns](/en/blog/java-concurrent-practical-patterns)).
 
 <details>
 <summary><strong>Sync vs Async: Decision Guide</strong></summary>
@@ -304,17 +319,17 @@ class ProductAggregationService(
 | Transaction required | Synchronous | Transaction propagation is difficult |
 | Multiple tasks in parallel | Asynchronous | Reduces processing time |
 
-**In assignments**: Processing tasks like notification sending asynchronously (when not needed in the response) can earn a good evaluation.
+<strong>In assignments</strong>: Processing tasks like notification sending asynchronously (when not needed in the response) can earn a good evaluation.
 
 </details>
 
 <details>
 <summary><strong>Cautions When Using @Async</strong></summary>
 
-1. **Self-invocation doesn't work** — Proxy-based, so calling `@Async` methods from within the same class runs them synchronously. Always call from a different bean.
-2. **No transaction propagation** — `@Async` methods run in a separate thread. Add `@Transactional` explicitly if a new transaction is needed.
-3. **Exception handling** — Exceptions may be silently ignored with void return type. `AsyncUncaughtExceptionHandler` is essential.
-4. **Thread pool exhaustion** — Set queue capacity and max thread count appropriately. Monitoring is required.
+1. <strong>Self-invocation doesn't work</strong> — Proxy-based, so calling `@Async` methods from within the same class runs them synchronously. Always call from a different bean.
+2. <strong>No transaction propagation</strong> — `@Async` methods run in a separate thread. Add `@Transactional` explicitly if a new transaction is needed.
+3. <strong>Exception handling</strong> — Exceptions may be silently ignored with void return type. `AsyncUncaughtExceptionHandler` is essential.
+4. <strong>Thread pool exhaustion</strong> — Set queue capacity and max thread count appropriately. Monitoring is required.
 
 </details>
 
@@ -390,9 +405,11 @@ class FileService(
 }
 ```
 
+> <strong>Note</strong>: Checking only the filename extension is trivial to spoof by renaming a script to `.png`. In security-sensitive production apps, inspect <strong>Magic Bytes</strong> (e.g., via Apache Tika) as well.
+
 ### 3.2 File Download
 
-The most important security concern in file download is path traversal defense. Call `resolve().normalize()` to canonicalize the path, then verify the result stays inside the upload directory.
+The most important security concern in file download is path traversal defense. Call `resolve().normalize()` to canonicalize the path, then explicitly verify with `startsWith(basePath)` that the resolved path stays inside the upload directory.
 
 ```kotlin
 @GetMapping("/{filename}")
@@ -413,7 +430,13 @@ fun downloadFile(@PathVariable filename: String): ResponseEntity<Resource> {
 
 ```kotlin
 fun loadAsResource(filename: String): Resource {
-    val filePath = Paths.get(uploadDir).resolve(filename).normalize()
+    val basePath = Paths.get(uploadDir).toAbsolutePath().normalize()
+    val filePath = basePath.resolve(filename).normalize()
+
+    if (!filePath.startsWith(basePath)) {
+        throw InvalidFileException("Invalid file path: $filename")
+    }
+
     val resource = UrlResource(filePath.toUri())
 
     return if (resource.exists() && resource.isReadable) {
@@ -429,20 +452,10 @@ fun loadAsResource(filename: String): Resource {
 Local file storage is difficult to share across multiple servers. S3 offers high scalability and durability and integrates easily with CDNs. Showing S3 integration or an interface abstraction earns bonus credit in assignments.
 
 ```kotlin
-// settings.gradle.kts
-dependencyResolutionManagement {
-    versionCatalogs {
-        create("libs") {
-            library("aws.sdk.s3", "software.amazon.awssdk:s3:2.21.0")
-        }
-    }
-}
-```
-
-```kotlin
-// build.gradle.kts
+// build.gradle.kts — manage AWS SDK v2 via BOM
 dependencies {
-    implementation(libs.aws.sdk.s3)
+    implementation(platform("software.amazon.awssdk:bom:2.31.1"))
+    implementation("software.amazon.awssdk:s3")
 }
 ```
 
@@ -492,15 +505,18 @@ class S3FileService(
 }
 ```
 
+> <strong>Production large-file pattern — S3 Presigned URL</strong>:
+> Streaming large uploads through the application server consumes heap memory and network bandwidth. In production, generate a short-lived <strong>Presigned PUT URL</strong> via `S3Presigner` so the client uploads directly to S3.
+
 <details>
 <summary><strong>Local File vs Cloud Storage</strong></summary>
 
 | Approach | Pros | Cons | When to Use |
 |----------|------|------|-------------|
-| **Local file** | Simple, no network cost | Difficult to share when scaling | Single server, development/testing |
-| **S3/GCS** | Scalability, durability, CDN integration | Cost, network latency | Production, large-scale |
+| <strong>Local file</strong> | Simple, no network cost | Difficult to share when scaling | Single server, development/testing |
+| <strong>S3/GCS</strong> | Scalability, durability, CDN integration | Cost, network latency | Production, large-scale |
 
-**Recommended for assignments**: Implement with local file system as the base, and add S3 integration or interface abstraction for bonus credit.
+<strong>Recommended for assignments</strong>: Implement with local file system as the base, and add S3 integration or interface abstraction for bonus credit.
 
 </details>
 
@@ -572,17 +588,43 @@ class ProductController {
 }
 ```
 
+### 4.4 Spring Boot 4 / Spring Framework 7 Native API Versioning
+
+Spring Framework 7 (Spring Boot 4) adds first-class <strong>native API versioning</strong> directly on controller mappings via the `version` attribute. Configure the extraction strategy (path segment, header, query parameter, or media type) in `WebMvcConfigurer` alongside RFC 9745 `Deprecation`/`Sunset` headers.
+
+```kotlin
+@Configuration
+class WebApiVersionConfig : WebMvcConfigurer {
+    override fun configureApiVersioning(configurer: ApiVersionConfigurer) {
+        configurer
+            .usePathSegment(1)          // /api/{version}/products — or useRequestHeader("API-Version")
+            .setDefaultVersion("1.0")
+    }
+}
+
+@RestController
+@RequestMapping("/api/{version}/products")
+class ProductVersionedController {
+
+    @GetMapping(value = ["/{id}"], version = "1.0")
+    fun getProductV1(@PathVariable id: Long): ProductResponseV1 = TODO()
+
+    @GetMapping(value = ["/{id}"], version = "2.0")
+    fun getProductV2(@PathVariable id: Long): ProductResponseV2 = TODO()
+}
+```
+
 <details>
 <summary><strong>Versioning Strategy Comparison</strong></summary>
 
 | Approach | Pros | Cons |
 |----------|------|------|
-| **URI** | Clear, cache-friendly, easy to test | Requires URL changes |
-| **Header** | Clean URLs | Difficult to test/document |
-| **Accept** | RESTful | Complex, harder to understand |
-| **Parameter** | Simple | Confused with optional parameters |
+| <strong>URI</strong> | Clear, cache-friendly, easy to test | Requires URL changes |
+| <strong>Header</strong> | Clean URLs | Difficult to test/document |
+| <strong>Accept</strong> | RESTful | Complex, harder to understand |
+| <strong>Parameter</strong> | Simple | Confused with optional parameters |
 
-**Recommended for assignments**: URI versioning (`/api/v1/...`) is the clearest and most common approach.
+<strong>Recommended for assignments</strong>: URI versioning (`/api/v1/...`) is the clearest and most common approach. On Spring Boot 4, mentioning native `version` support in your README is a nice signal of framework currency.
 
 </details>
 
@@ -724,7 +766,7 @@ class OrderCommandService(
     }
 
     fun cancelOrder(orderId: Long) {
-        val order = orderRepository.findById(orderId)
+        val order = orderRepository.findByIdOrNull(orderId)
             ?: throw OrderNotFoundException(orderId)
         order.cancel()
     }
@@ -748,7 +790,7 @@ class OrderQueryService(
 <details>
 <summary><strong>Beware of Architecture Over-Engineering</strong></summary>
 
-**Architecture selection for assignments**:
+<strong>Architecture selection for assignments</strong>:
 
 | Assignment Scale | Recommended Architecture |
 |-----------------|------------------------|
@@ -756,9 +798,9 @@ class OrderQueryService(
 | Complex domain | Layered + DDD elements (domain services, value objects) |
 | Read/write separation needed | Partial CQRS adoption |
 
-**Caution**: Assignments typically need to be completed within 1–2 weeks. Excessive abstraction can actually lead to point deductions. State your architecture choice rationale in the README.
+<strong>Caution</strong>: Assignments typically need to be completed within 1–2 weeks. Excessive abstraction can actually lead to point deductions. State your architecture choice rationale in the README.
 
-**When to apply Hexagonal**: Assignments with many external system integrations, where testability is emphasized, or when clean architecture is explicitly required.
+<strong>When to apply Hexagonal</strong>: Assignments with many external system integrations, where testability is emphasized, or when clean architecture is explicitly required.
 
 </details>
 
@@ -786,17 +828,17 @@ There are two approaches to multi-module design. Choose one before starting and 
 
 | Option | Characteristics | Service Location | Repository Handling |
 |--------|----------------|-----------------|-------------------|
-| **Option A (Canonical)** | Strict DIP applied | domain module | Interface/implementation separation |
-| **Option B (Simplified)** | Pragmatic approach | api module | Direct JpaRepository usage |
+| <strong>Option A (Canonical)</strong> | Strict DIP applied | domain module | Interface/implementation separation |
+| <strong>Option B (Simplified)</strong> | Pragmatic approach | api module | Direct JpaRepository usage |
 
 <details>
 <summary><strong>Which option should you choose?</strong></summary>
 
-**When to choose Option A**: Clean architecture is explicitly required; many external integrations (payments, notifications) make test isolation important; domain logic must be fully decoupled from infrastructure technology.
+<strong>When to choose Option A</strong>: Clean architecture is explicitly required; many external integrations (payments, notifications) make test isolation important; domain logic must be fully decoupled from infrastructure technology.
 
-**When to choose Option B**: A pragmatic and simple structure is wanted; JPA/QueryDSL is used directly in the domain layer; the Repository wrapper layer only does simple delegation.
+<strong>When to choose Option B</strong>: A pragmatic and simple structure is wanted; JPA/QueryDSL is used directly in the domain layer; the Repository wrapper layer only does simple delegation.
 
-For most assignments, **Option B** is sufficient and helps avoid over-engineering.
+For most assignments, <strong>Option B</strong> is sufficient and helps avoid over-engineering.
 
 </details>
 
@@ -817,11 +859,12 @@ include("marketplace-common")
 ```kotlin
 // build.gradle.kts (root)
 plugins {
-    kotlin("jvm") version "2.3" apply false
-    kotlin("plugin.spring") version "2.3" apply false
-    kotlin("plugin.jpa") version "2.3" apply false
+    kotlin("jvm") version "2.3.0" apply false
+    kotlin("plugin.spring") version "2.3.0" apply false
+    kotlin("plugin.jpa") version "2.3.0" apply false
+    id("com.google.devtools.ksp") version "2.3.0-2.0.0" apply false
     id("org.springframework.boot") version "4.0.0" apply false
-    id("io.spring.dependency-management") version "1.1.4" apply false
+    id("io.spring.dependency-management") version "1.1.7" apply false
 }
 
 allprojects {
@@ -855,14 +898,6 @@ subprojects {
         useJUnitPlatform()
     }
 }
-
-tasks.named<org.springframework.boot.gradle.tasks.bundling.BootJar>("bootJar") {
-    enabled = false
-}
-
-tasks.named<Jar>("jar") {
-    enabled = false
-}
 ```
 
 #### marketplace-common (Common Module)
@@ -889,6 +924,11 @@ marketplace-common/
 
 ```kotlin
 // marketplace-domain/build.gradle.kts
+plugins {
+    kotlin("plugin.jpa")
+    kotlin("plugin.spring") // Needed in Option A when @Service/@Transactional live here
+}
+
 dependencies {
     implementation(project(":marketplace-common"))
 
@@ -951,12 +991,13 @@ Services live in the api module, and Repositories directly use JpaRepository fro
 
 #### marketplace-infra (Infrastructure Module)
 
-QueryDSL follows the kapt pattern from §5.2 of Part 4. Use `kapt` instead of `annotationProcessor` to generate Q-classes from Kotlin source files.
+QueryDSL follows the <strong>OpenFeign QueryDSL 7.x + KSP</strong> pattern from Parts 2 and 4.
 
 ```kotlin
 // marketplace-infra/build.gradle.kts
 plugins {
-    kotlin("kapt") version "2.3"
+    kotlin("plugin.spring")
+    id("com.google.devtools.ksp")
 }
 
 dependencies {
@@ -968,11 +1009,9 @@ dependencies {
     runtimeOnly("com.h2database:h2")
     runtimeOnly("com.mysql:mysql-connector-j")
 
-    // QueryDSL (optional)
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
-    kapt("jakarta.annotation:jakarta.annotation-api")
-    kapt("jakarta.persistence:jakarta.persistence-api")
+    // OpenFeign QueryDSL 7 + KSP (optional)
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 
     // Redis (optional)
     implementation("org.springframework.boot:spring-boot-starter-data-redis")
@@ -1033,7 +1072,7 @@ Part 5 adopted the `oauth2-resource-server` pattern for JWT, so multi-module fol
 // marketplace-api/build.gradle.kts
 plugins {
     id("org.springframework.boot")
-    kotlin("plugin.spring") version "2.3"
+    kotlin("plugin.spring")
 }
 
 dependencies {
@@ -1041,20 +1080,24 @@ dependencies {
     implementation(project(":marketplace-domain"))
     implementation(project(":marketplace-infra"))
 
-    // Web
-    implementation("org.springframework.boot:spring-boot-starter-web")
+    // Web (Spring Boot 4 recommended starter)
+    implementation("org.springframework.boot:spring-boot-starter-webmvc")
 
     // Security (oauth2-resource-server pattern from Part 5)
     implementation("org.springframework.boot:spring-boot-starter-security")
     implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
 
-    // Swagger
-    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.3.0")
+    // Swagger (SpringDoc 3.x for Spring Boot 4)
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.0.3")
 }
 
 tasks.named<org.springframework.boot.gradle.tasks.bundling.BootJar>("bootJar") {
     enabled = true
     archiveFileName.set("marketplace-api.jar")
+}
+
+tasks.named<Jar>("jar") {
+    enabled = false
 }
 ```
 
@@ -1138,7 +1181,7 @@ flowchart TB
     Infra --> Common
 ```
 
-**Key point**: No domain → infra dependency. Arrows always point toward the domain.
+<strong>Key point</strong>: No domain → infra dependency. Arrows always point toward the domain.
 
 #### Option B (Simplified) — Pragmatic Approach
 
@@ -1156,7 +1199,7 @@ flowchart TB
     Infra --> Domain
 ```
 
-**Key point**: api combines both domain and infra. domain contains only pure Entities.
+<strong>Key point</strong>: api combines both domain and infra. domain contains only pure Entities.
 
 ### 6.5 Repository Implementation Patterns
 
@@ -1314,13 +1357,13 @@ class ProductService(
 
 | Criteria | Option A (DIP) | Option B (QueryDSL Custom) |
 |----------|---------------|---------------------------|
-| **Abstraction level** | High (complete separation) | Medium (JPA dependency) |
-| **Code volume** | High (wrappers needed) | Low |
-| **Testability** | Easy mock replacement | Leverages Spring Data testing |
-| **Flexibility** | Easy DB replacement | Optimized for JPA ecosystem |
-| **Learning curve** | High | Low |
+| <strong>Abstraction level</strong> | High (complete separation) | Medium (JPA dependency) |
+| <strong>Code volume</strong> | High (wrappers needed) | Low |
+| <strong>Testability</strong> | Easy mock replacement | Leverages Spring Data testing |
+| <strong>Flexibility</strong> | Easy DB replacement | Optimized for JPA ecosystem |
+| <strong>Learning curve</strong> | High | Low |
 
-**Recommendation**: For most assignments, **Option B** is suitable. Choose Option A when there are many external integrations or when clean architecture is explicitly required.
+<strong>Recommendation</strong>: For most assignments, <strong>Option B</strong> is suitable. Choose Option A when there are many external integrations or when clean architecture is explicitly required.
 
 </details>
 
@@ -1343,11 +1386,11 @@ class ProductService(
 
 ### 6.7 Docker Configuration (Multi-Module)
 
-Follow the multi-stage pattern from Part 6. The Builder stage uses `gradle:8.10-jdk21`, and the build file copy includes `.kts` extensions.
+Follow the multi-stage pattern from Part 6. The Builder stage uses `gradle:8.14-jdk21` (Spring Boot 4 requires Gradle 8.14+ or Gradle 9), and the build file copy includes `.kts` extensions.
 
 ```dockerfile
 # Dockerfile
-FROM gradle:8.10-jdk21 AS builder
+FROM gradle:8.14-jdk21 AS builder
 
 WORKDIR /app
 
@@ -1375,7 +1418,7 @@ RUN addgroup -S spring && adduser -S spring -G spring
 USER spring:spring
 
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
 
 <details>
@@ -1383,14 +1426,14 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 
 | Aspect | Single Module | Multi-Module |
 |--------|--------------|-------------|
-| **Complexity** | Simple | Complex initial setup |
-| **Build time** | Fast | Optimizable with per-module caching |
-| **Dependency management** | Implicit | Explicit, enforced |
-| **Testing** | Full testing | Independent testing per module |
-| **Scalability** | Limited | Easy to add modules |
-| **Team collaboration** | Potential conflicts | Easy to divide work by module |
+| <strong>Complexity</strong> | Simple | Complex initial setup |
+| <strong>Build time</strong> | Fast | Optimizable with per-module caching |
+| <strong>Dependency management</strong> | Implicit | Explicit, enforced |
+| <strong>Testing</strong> | Full testing | Independent testing per module |
+| <strong>Scalability</strong> | Limited | Easy to add modules |
+| <strong>Team collaboration</strong> | Potential conflicts | Easy to divide work by module |
 
-**Selection criteria for assignments**:
+<strong>Selection criteria for assignments</strong>:
 
 | Scenario | Recommendation |
 |----------|---------------|
@@ -1411,7 +1454,7 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 - <strong>API versioning</strong> — URI versioning is the clearest and most cache-friendly option. Decide the strategy before the first deployment and document the rationale in the README.
 - <strong>Multi-module</strong> — Apply Option A (DIP) or Option B (pragmatic) consistently. Mixing them breaks dependency direction in both directions.
 
-This concludes Part 7 and the series. From the Core Application Layer in Part 1 to Advanced Patterns here in Part 7, we've covered the major areas a pre-interview assignment reviewer examines. The next step is the **Comprehensive Assignment** — applying what you've learned across Parts 1–7 to a real project, and clearly documenting in the README which patterns you chose and why. That final write-up is often what separates a good submission from a great one.
+This concludes Part 7 and the series. From the Core Application Layer in Part 1 to Advanced Patterns here in Part 7, we've covered the major areas a pre-interview assignment reviewer examines. The next step is the [Comprehensive Assignment](/en/blog/spring-boot-pre-interview-assignment) — applying what you've learned across Parts 1–7 to a real project, and clearly documenting in the README which patterns you chose and why. That final write-up is often what separates a good submission from a great one.
 
 ---
 
@@ -1422,11 +1465,11 @@ This concludes Part 7 and the series. From the Core Application Layer in Part 1 
 <details>
 <summary><strong>Five Differentiators</strong></summary>
 
-1. **Leverage events** — Separate order completion → notification sending into events. Use `@TransactionalEventListener(AFTER_COMMIT)`.
-2. **Async processing** — Process email/SMS sending with `@Async`. Include thread pool configuration.
-3. **Interface abstraction** — Abstract external integrations (payments, notifications) with interfaces. Use mock implementations for testing.
-4. **Apply multi-module** — Separate into api / domain / infra / common. Ensure testability through dependency inversion. Include a module structure diagram in the README.
-5. **State design intent in README** — Why you chose this architecture, what trade-offs you considered.
+1. <strong>Leverage events</strong> — Separate order completion → notification sending into events. Use `@TransactionalEventListener(AFTER_COMMIT)`.
+2. <strong>Async processing</strong> — Process email/SMS sending with `@Async`. Include thread pool configuration.
+3. <strong>Interface abstraction</strong> — Abstract external integrations (payments, notifications) with interfaces. Use mock implementations for testing.
+4. <strong>Apply multi-module</strong> — Separate into api / domain / infra / common. Ensure testability through dependency inversion. Include a module structure diagram in the README.
+5. <strong>State design intent in README</strong> — Why you chose this architecture, what trade-offs you considered.
 
 </details>
 
@@ -1435,11 +1478,11 @@ This concludes Part 7 and the series. From the Core Application Layer in Part 1 
 <details>
 <summary><strong>Five Frequent Mistakes and How to Avoid Them</strong></summary>
 
-1. **Event overuse** — Processing all logic through events makes the flow hard to follow. Direct calls are clearer for core logic.
-2. **Ignoring async exceptions** — void return + unhandled exceptions means errors go unnoticed. `AsyncUncaughtExceptionHandler` is essential.
-3. **Missing file validation** — Saving without extension/size validation creates security vulnerabilities. Malicious file upload prevention is needed.
-4. **Excessive architecture** — Applying Hexagonal to simple CRUD only increases complexity. Match the architecture to the assignment scale.
-5. **Inconsistent multi-module structure** — Mixing Option A and B causes confusion. Missing Component scan scope configuration is also common.
+1. <strong>Event overuse</strong> — Processing all logic through events makes the flow hard to follow. Direct calls are clearer for core logic.
+2. <strong>Ignoring async exceptions</strong> — void return + unhandled exceptions means errors go unnoticed. `AsyncUncaughtExceptionHandler` is essential.
+3. <strong>Missing file validation</strong> — Saving without extension/size validation creates security vulnerabilities. Malicious file upload prevention is needed.
+4. <strong>Excessive architecture</strong> — Applying Hexagonal to simple CRUD only increases complexity. Match the architecture to the assignment scale.
+5. <strong>Inconsistent multi-module structure</strong> — Mixing Option A and B causes confusion. Missing Component scan scope configuration is also common.
 
 </details>
 
@@ -1448,30 +1491,30 @@ This concludes Part 7 and the series. From the Core Application Layer in Part 1 
 <details>
 <summary><strong>Tips and Pitfalls</strong></summary>
 
-**Prevent circular dependencies**:
+<strong>Prevent circular dependencies</strong>:
 ```
 // Wrong example: A -> B -> A
 marketplace-domain -> marketplace-infra (X)
 marketplace-infra -> marketplace-domain (O)
 ```
 
-**Prevent common module bloat**: Don't put everything in the common module. Include only what is truly shared. Domain-specific logic belongs in the respective module.
+<strong>Prevent common module bloat</strong>: Don't put everything in the common module. Include only what is truly shared. Domain-specific logic belongs in the respective module.
 
-**Clarify module responsibilities**:
+<strong>Clarify module responsibilities</strong>:
 - api: HTTP request handling, DTO conversion, security
 - domain: Business logic, domain rules
 - infra: Technical implementation (DB, cache, external APIs)
 - common: Utilities, common exceptions
 
-**Configuration file location**: `application.yml` in the api module. Use `@ConfigurationProperties` for module-specific configuration.
+<strong>Configuration file location</strong>: `application.yml` in the api module. Use `@ConfigurationProperties` for module-specific configuration.
 
-**Component scan setup**:
+<strong>Component scan setup</strong>:
 ```kotlin
 @SpringBootApplication(scanBasePackages = ["com.example"])
 class MarketplaceApplication
 ```
 
-**Test setup**: Each module's tests run within that module. Integration tests run in the api module.
+<strong>Test setup</strong>: Each module's tests run within that module. Integration tests run in the api module.
 
 </details>
 

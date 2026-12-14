@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 7편: Advanced Patterns — Spring Boot 4 · Kotlin 2.3 · Events · Async · 멀티 모듈"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 사전과제 차별화를 만드는 고급 패턴. @TransactionalEventListener로 도메인과 부가 기능 분리, @Async + CompletableFuture로 응답 시간 단축, 파일 업로드 검증, URI 버저닝, 계층형·Hexagonal·CQRS 비교, 멀티 모듈 Option A(DIP) vs Option B(간소화) — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 7편."
 pubDate: 2026-01-21T10:00:00+09:00
+updatedDate: 2026-12-15T00:15:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -154,6 +155,11 @@ sequenceDiagram
 | `AFTER_COMPLETION` | 커밋/롤백 상관없이 | 리소스 정리 |
 | `BEFORE_COMMIT` | 커밋 직전 | 추가 검증 |
 
+> <strong>실무 함정 2가지 — `REQUIRES_NEW`와 이벤트 유실</strong>:
+> - <strong>리스너 안 DB 쓰기</strong>: `AFTER_COMMIT` 시점에는 원래 트랜잭션이 이미 종료됐다. 리스너에서 DB를 수정하려면 `@Transactional(propagation = Propagation.REQUIRES_NEW)`를 붙여야 커밋된다.
+> - <strong>이벤트 유실과 Transactional Outbox</strong>: 인메모리 Spring Events는 커밋 직후 서버가 죽거나 외부 API가 실패하면 유실된다.
+>   결제·정산처럼 반드시 전달해야 하는 이벤트는 같은 트랜잭션으로 Outbox 테이블에 기록하는 <strong>Transactional Outbox 패턴</strong>으로 확장한다.
+
 ### 1.3 비동기 이벤트 처리
 
 알림 발송이 느린 외부 시스템에 의존한다면, 리스너를 `@Async`로 만들면 메인 스레드를 블록하지 않는다.
@@ -182,17 +188,17 @@ class OrderEventListener(
 | 외부 시스템 연동 | 이벤트 + 비동기 | 실패해도 메인 로직 영향 없음 |
 | 여러 모듈에서 반응 | 이벤트 | 발행자가 구독자를 몰라도 됨 |
 
-**과제에서 권장**: 핵심 로직은 직접 호출, 알림/로깅 등은 이벤트로 분리하면 좋은 설계로 평가받을 수 있다.
+<strong>과제에서 권장</strong>: 핵심 로직은 직접 호출, 알림/로깅 등은 이벤트로 분리하면 좋은 설계로 평가받을 수 있다.
 
 </details>
 
 <details>
 <summary><strong>이벤트 사용 시 주의점</strong></summary>
 
-1. **트랜잭션 경계 주의** — `@EventListener`는 같은 트랜잭션 내에서 실행되어 리스너 예외 시 전체 롤백.
-2. **순환 참조 주의** — A → 이벤트 발행 → B 리스너 → A 호출 → 무한 루프.
-3. **테스트 어려움** — 이벤트 발행/구독 검증 필요. `@SpyBean`이나 테스트용 리스너 활용.
-4. **디버깅 어려움** — 흐름 추적이 어려우므로 로깅을 충실히 남길 것.
+1. <strong>트랜잭션 경계 주의</strong> — `@EventListener`는 같은 트랜잭션 내에서 실행되어 리스너 예외 시 전체 롤백.
+2. <strong>순환 참조 주의</strong> — A → 이벤트 발행 → B 리스너 → A 호출 → 무한 루프.
+3. <strong>테스트 어려움</strong> — 이벤트 발행/구독 검증 필요. Boot 4의 `@MockitoSpyBean`이나 테스트용 리스너 활용.
+4. <strong>디버깅 어려움</strong> — 흐름 추적이 어려우므로 로깅을 충실히 남길 것.
 
 </details>
 
@@ -216,6 +222,18 @@ class AsyncConfig : AsyncConfigurer {
         executor.setQueueCapacity(100)
         executor.setThreadNamePrefix("async-")
         executor.setRejectedExecutionHandler(ThreadPoolExecutor.CallerRunsPolicy())
+        // 3편 MDC(requestId)를 비동기 스레드로 전파하려면 TaskDecorator 연결
+        executor.setTaskDecorator { runnable ->
+            val contextMap = MDC.getCopyOfContextMap()
+            Runnable {
+                try {
+                    contextMap?.let { MDC.setContextMap(it) }
+                    runnable.run()
+                } finally {
+                    MDC.clear()
+                }
+            }
+        }
         executor.initialize()
         return executor
     }
@@ -263,17 +281,14 @@ class NotificationService(
 class ProductAggregationService(
     private val productService: ProductService,
     private val reviewService: ReviewService,
-    private val inventoryService: InventoryService
+    private val inventoryService: InventoryService,
+    private val asyncExecutor: Executor
 ) {
-    /**
-     * 여러 서비스에서 데이터를 병렬로 조회
-     */
     fun getProductDetail(productId: Long): ProductDetailResponse {
-        val productFuture = CompletableFuture.supplyAsync { productService.getProduct(productId) }
-        val reviewsFuture = CompletableFuture.supplyAsync { reviewService.getReviews(productId) }
-        val stockFuture = CompletableFuture.supplyAsync { inventoryService.getStock(productId) }
+        val productFuture = CompletableFuture.supplyAsync({ productService.getProduct(productId) }, asyncExecutor)
+        val reviewsFuture = CompletableFuture.supplyAsync({ reviewService.getReviews(productId) }, asyncExecutor)
+        val stockFuture = CompletableFuture.supplyAsync({ inventoryService.getStock(productId) }, asyncExecutor)
 
-        // 모든 비동기 작업 완료 대기
         CompletableFuture.allOf(productFuture, reviewsFuture, stockFuture).join()
 
         return ProductDetailResponse.of(
@@ -283,12 +298,9 @@ class ProductAggregationService(
         )
     }
 
-    /**
-     * 타임아웃 적용
-     */
     fun getProductDetailWithTimeout(productId: Long): ProductDetailResponse {
         return try {
-            val future = CompletableFuture.supplyAsync { getProductDetail(productId) }
+            val future = CompletableFuture.supplyAsync({ getProductDetail(productId) }, asyncExecutor)
             future.get(5, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
             throw ServiceTimeoutException("Product detail fetch timeout")
@@ -298,6 +310,11 @@ class ProductAggregationService(
     }
 }
 ```
+
+> <strong>실전 동시성 포인트 2가지</strong>:
+> - <strong>`ForkJoinPool.commonPool()` 회피</strong>: `supplyAsync`에 `Executor`를 생략하면 JVM 전역 공용 풀을 블로킹 I/O가 점유해 다른 병렬 작업까지 멈춘다. 반드시 전용 `Executor`를 넘긴다.
+> - <strong>Java 21/25 Virtual Threads 대안</strong>: Spring Boot 4에서 `spring.threads.virtual.enabled: true`를 켜면 플랫폼 스레드풀 튜닝 없이 I/O 바운드 작업을 가볍게 처리한다.
+>   세부 패턴은 [Java 동시성 실무 패턴 가이드](/blog/java-concurrent-practical-patterns)를 참고한다.
 
 <details>
 <summary><strong>동기 vs 비동기 처리 판단 기준</strong></summary>
@@ -310,17 +327,17 @@ class ProductAggregationService(
 | 트랜잭션 필수 | 동기 | 트랜잭션 전파 어려움 |
 | 여러 작업 병렬 실행 | 비동기 | 처리 시간 단축 |
 
-**과제에서**: 알림 발송 등 응답에 필요 없는 작업을 비동기로 처리하면 좋은 평가를 받을 수 있다.
+<strong>과제에서</strong>: 알림 발송 등 응답에 필요 없는 작업을 비동기로 처리하면 좋은 평가를 받을 수 있다.
 
 </details>
 
 <details>
 <summary><strong>@Async 사용 시 주의점</strong></summary>
 
-1. **같은 클래스 내 호출 불가** — 프록시 기반이므로 self-invocation 시 동기로 실행. 다른 Bean에서 호출해야 한다.
-2. **트랜잭션 전파 안됨** — `@Async` 메서드는 별도 스레드에서 실행. 새로운 트랜잭션이 필요하면 `@Transactional`을 추가한다.
-3. **예외 처리** — void 반환 시 예외가 무시될 수 있음. `AsyncUncaughtExceptionHandler` 설정이 필수다.
-4. **스레드풀 고갈** — 큐 용량과 최대 스레드 수를 적절히 설정하고 모니터링이 필요하다.
+1. <strong>같은 클래스 내 호출 불가</strong> — 프록시 기반이므로 self-invocation 시 동기로 실행. 다른 Bean에서 호출해야 한다.
+2. <strong>트랜잭션 전파 안됨</strong> — `@Async` 메서드는 별도 스레드에서 실행. 새로운 트랜잭션이 필요하면 `@Transactional`을 추가한다.
+3. <strong>예외 처리</strong> — void 반환 시 예외가 무시될 수 있음. `AsyncUncaughtExceptionHandler` 설정이 필수다.
+4. <strong>스레드풀 고갈</strong> — 큐 용량과 최대 스레드 수를 적절히 설정하고 모니터링이 필요하다.
 
 </details>
 
@@ -396,9 +413,11 @@ class FileService(
 }
 ```
 
+> <strong>참고</strong>: 확장자만 검증하면 악성 스크립트에 `.png`를 붙여 우회할 수 있다. 보안이 중요한 운영 환경에서는 Apache Tika 등으로 <strong>Magic Bytes(파일 헤더 시그니처)</strong>까지 확인한다.
+
 ### 3.2 파일 다운로드
 
-다운로드에서 가장 중요한 보안 포인트는 경로 traversal 방어다. `resolve().normalize()`로 경로를 정규화한 후, 결과 경로가 업로드 디렉토리 안에 있는지 검증해야 한다.
+다운로드에서 가장 중요한 보안 포인트는 경로 traversal 방어다. `resolve().normalize()`로 경로를 정규화한 뒤, 결과 경로가 반드시 업로드 디렉토리(`basePath`) 하위인지 `startsWith`로 검증해야 한다.
 
 ```kotlin
 @GetMapping("/{filename}")
@@ -419,7 +438,13 @@ fun downloadFile(@PathVariable filename: String): ResponseEntity<Resource> {
 
 ```kotlin
 fun loadAsResource(filename: String): Resource {
-    val filePath = Paths.get(uploadDir).resolve(filename).normalize()
+    val basePath = Paths.get(uploadDir).toAbsolutePath().normalize()
+    val filePath = basePath.resolve(filename).normalize()
+
+    if (!filePath.startsWith(basePath)) {
+        throw InvalidFileException("Invalid file path: $filename")
+    }
+
     val resource = UrlResource(filePath.toUri())
 
     return if (resource.exists() && resource.isReadable) {
@@ -435,20 +460,10 @@ fun loadAsResource(filename: String): Resource {
 로컬 파일 시스템은 서버가 여러 대가 되면 파일을 공유하기 어렵다. S3는 확장성과 내구성이 높고 CDN과도 쉽게 연동된다. 과제에서 S3 연동 또는 인터페이스 추상화를 보여주면 가점이다.
 
 ```kotlin
-// settings.gradle.kts
-dependencyResolutionManagement {
-    versionCatalogs {
-        create("libs") {
-            library("aws.sdk.s3", "software.amazon.awssdk:s3:2.21.0")
-        }
-    }
-}
-```
-
-```kotlin
-// build.gradle.kts
+// build.gradle.kts — AWS SDK v2 BOM으로 버전 일괄 관리
 dependencies {
-    implementation(libs.aws.sdk.s3)
+    implementation(platform("software.amazon.awssdk:bom:2.31.1"))
+    implementation("software.amazon.awssdk:s3")
 }
 ```
 
@@ -498,15 +513,19 @@ class S3FileService(
 }
 ```
 
+> <strong>실무 대용량 표준 — S3 Presigned URL</strong>:
+> 대용량 파일이 앱 서버를 통과하면 힙 메모리와 네트워크 대역폭을 크게 소모한다.
+> 실무에서는 서버가 `S3Presigner`로 짧은 유효 기간의 <strong>Presigned PUT URL</strong>만 발급하고, 클라이언트가 S3로 직접 업로드하는 패턴을 쓴다.
+
 <details>
 <summary><strong>로컬 파일 vs 클라우드 스토리지 비교</strong></summary>
 
 | 방식 | 장점 | 단점 | 사용 시점 |
 |------|------|------|----------|
-| **로컬 파일** | 간단, 네트워크 비용 없음 | 서버 확장 시 공유 어려움 | 단일 서버, 개발/테스트 |
-| **S3/GCS** | 확장성, 내구성, CDN 연계 | 비용, 네트워크 지연 | 프로덕션, 대용량 |
+| <strong>로컬 파일</strong> | 간단, 네트워크 비용 없음 | 서버 확장 시 공유 어려움 | 단일 서버, 개발/테스트 |
+| <strong>S3/GCS</strong> | 확장성, 내구성, CDN 연계 | 비용, 네트워크 지연 | 프로덕션, 대용량 |
 
-**과제에서 권장**: 기본은 로컬 파일 시스템으로 구현하고, 가산점 목표라면 S3 연동 또는 S3 인터페이스 추상화를 추가한다.
+<strong>과제에서 권장</strong>: 기본은 로컬 파일 시스템으로 구현하고, 가산점 목표라면 S3 연동 또는 S3 인터페이스 추상화를 추가한다.
 
 </details>
 
@@ -578,17 +597,44 @@ class ProductController {
 }
 ```
 
+### 4.4 Spring Boot 4 / Spring Framework 7 네이티브 API 버저닝
+
+Spring Framework 7(Spring Boot 4)부터는 컨트롤러 매핑 어노테이션에 `version` 속성을 직접 지정하는 <strong>네이티브 API 버저닝</strong>이 공식 추가됐다.
+Path·헤더·쿼리·미디어 타입 추출 방식을 `WebMvcConfigurer` 한 곳에서 선언하고, RFC 9745 `Deprecation`/`Sunset` 헤더도 일괄 관리할 수 있다.
+
+```kotlin
+@Configuration
+class WebApiVersionConfig : WebMvcConfigurer {
+    override fun configureApiVersioning(configurer: ApiVersionConfigurer) {
+        configurer
+            .usePathSegment(1)          // /api/{version}/products — 또는 useRequestHeader("API-Version")
+            .setDefaultVersion("1.0")
+    }
+}
+
+@RestController
+@RequestMapping("/api/{version}/products")
+class ProductVersionedController {
+
+    @GetMapping(value = ["/{id}"], version = "1.0")
+    fun getProductV1(@PathVariable id: Long): ProductResponseV1 = TODO()
+
+    @GetMapping(value = ["/{id}"], version = "2.0")
+    fun getProductV2(@PathVariable id: Long): ProductResponseV2 = TODO()
+}
+```
+
 <details>
 <summary><strong>버저닝 전략 비교</strong></summary>
 
 | 방식 | 장점 | 단점 |
 |------|------|------|
-| **URI** | 명확, 캐싱 용이, 테스트 쉬움 | URL 변경 필요 |
-| **Header** | URL 깔끔 | 테스트/문서화 어려움 |
-| **Accept** | RESTful | 복잡, 이해하기 어려움 |
-| **Parameter** | 간단 | 선택적 파라미터와 혼동 |
+| <strong>URI</strong> | 명확, 캐싱 용이, 테스트 쉬움 | URL 변경 필요 |
+| <strong>Header</strong> | URL 깔끔 | 테스트/문서화 어려움 |
+| <strong>Accept</strong> | RESTful | 복잡, 이해하기 어려움 |
+| <strong>Parameter</strong> | 간단 | 선택적 파라미터와 혼동 |
 
-**과제에서 권장**: URI 버저닝(`/api/v1/...`)이 가장 명확하고 일반적이다.
+<strong>과제에서 권장</strong>: URI 버저닝(`/api/v1/...`)이 가장 명확하고 일반적이다. Boot 4 프로젝트라면 네이티브 `version` 속성까지 알고 있다는 점을 README에 언급하면 가점이다.
 
 </details>
 
@@ -730,7 +776,7 @@ class OrderCommandService(
     }
 
     fun cancelOrder(orderId: Long) {
-        val order = orderRepository.findById(orderId)
+        val order = orderRepository.findByIdOrNull(orderId)
             ?: throw OrderNotFoundException(orderId)
         order.cancel()
     }
@@ -754,7 +800,7 @@ class OrderQueryService(
 <details>
 <summary><strong>아키텍처 오버엔지니어링 주의</strong></summary>
 
-**과제에서의 아키텍처 선택**:
+<strong>과제에서의 아키텍처 선택</strong>:
 
 | 과제 규모 | 권장 아키텍처 |
 |----------|-------------|
@@ -762,9 +808,9 @@ class OrderQueryService(
 | 복잡한 도메인 | 계층형 + DDD 요소 (도메인 서비스, 값 객체) |
 | 읽기/쓰기 분리 필요 | CQRS 부분 적용 |
 
-**주의**: 과제는 보통 1~2주 내 완성해야 한다. 과도한 추상화는 오히려 감점 요인이 될 수 있다. README에 아키텍처 선택 이유를 명시하면 좋다.
+<strong>주의</strong>: 과제는 보통 1~2주 내 완성해야 한다. 과도한 추상화는 오히려 감점 요인이 될 수 있다. README에 아키텍처 선택 이유를 명시하면 좋다.
 
-**Hexagonal을 적용하면 좋은 경우**: 외부 시스템 연동이 많거나, 테스트 용이성이 강조되거나, 명시적으로 클린 아키텍처를 요구하는 과제.
+<strong>Hexagonal을 적용하면 좋은 경우</strong>: 외부 시스템 연동이 많거나, 테스트 용이성이 강조되거나, 명시적으로 클린 아키텍처를 요구하는 과제.
 
 </details>
 
@@ -792,17 +838,17 @@ marketplace/
 
 | 옵션 | 특징 | Service 위치 | Repository 처리 |
 |------|------|-------------|----------------|
-| **Option A (정석)** | DIP 엄격 적용 | domain 모듈 | 인터페이스/구현 분리 |
-| **Option B (간소화)** | 실용적 접근 | api 모듈 | JpaRepository 직접 사용 |
+| <strong>Option A (정석)</strong> | DIP 엄격 적용 | domain 모듈 | 인터페이스/구현 분리 |
+| <strong>Option B (간소화)</strong> | 실용적 접근 | api 모듈 | JpaRepository 직접 사용 |
 
 <details>
 <summary><strong>어떤 옵션을 선택할까?</strong></summary>
 
-**Option A 선택 시점**: 클린 아키텍처 요구가 명시된 경우, 외부 연동(결제, 알림 등)이 많아 테스트 격리가 중요한 경우, 도메인 로직을 인프라 기술과 완전히 분리하고 싶은 경우.
+<strong>Option A 선택 시점</strong>: 클린 아키텍처 요구가 명시된 경우, 외부 연동(결제, 알림 등)이 많아 테스트 격리가 중요한 경우, 도메인 로직을 인프라 기술과 완전히 분리하고 싶은 경우.
 
-**Option B 선택 시점**: 실용적이고 간단한 구조를 원하는 경우, JPA/QueryDSL을 도메인 계층에서 직접 활용하고 싶은 경우, Repository 래핑 레이어가 단순 위임만 하는 경우.
+<strong>Option B 선택 시점</strong>: 실용적이고 간단한 구조를 원하는 경우, JPA/QueryDSL을 도메인 계층에서 직접 활용하고 싶은 경우, Repository 래핑 레이어가 단순 위임만 하는 경우.
 
-대부분의 과제에서는 **Option B**로도 충분하며 오버엔지니어링을 피할 수 있다.
+대부분의 과제에서는 <strong>Option B</strong>로도 충분하며 오버엔지니어링을 피할 수 있다.
 
 </details>
 
@@ -823,11 +869,12 @@ include("marketplace-common")
 ```kotlin
 // build.gradle.kts (root)
 plugins {
-    kotlin("jvm") version "2.3" apply false
-    kotlin("plugin.spring") version "2.3" apply false
-    kotlin("plugin.jpa") version "2.3" apply false
+    kotlin("jvm") version "2.3.0" apply false
+    kotlin("plugin.spring") version "2.3.0" apply false
+    kotlin("plugin.jpa") version "2.3.0" apply false
+    id("com.google.devtools.ksp") version "2.3.0-2.0.0" apply false
     id("org.springframework.boot") version "4.0.0" apply false
-    id("io.spring.dependency-management") version "1.1.4" apply false
+    id("io.spring.dependency-management") version "1.1.7" apply false
 }
 
 allprojects {
@@ -861,14 +908,6 @@ subprojects {
         useJUnitPlatform()
     }
 }
-
-tasks.named<org.springframework.boot.gradle.tasks.bundling.BootJar>("bootJar") {
-    enabled = false
-}
-
-tasks.named<Jar>("jar") {
-    enabled = false
-}
 ```
 
 #### marketplace-common (공통 모듈)
@@ -895,6 +934,11 @@ marketplace-common/
 
 ```kotlin
 // marketplace-domain/build.gradle.kts
+plugins {
+    kotlin("plugin.jpa")
+    kotlin("plugin.spring") // Option A에서 @Service/@Transactional 사용 시 필요
+}
+
 dependencies {
     implementation(project(":marketplace-common"))
 
@@ -957,12 +1001,13 @@ Service는 api 모듈에 위치하고, Repository는 infra 모듈의 JpaReposito
 
 #### marketplace-infra (인프라 모듈)
 
-QueryDSL은 4편 5.2절의 kapt 패턴을 따른다. `annotationProcessor` 대신 `kapt`를 사용해야 Kotlin 클래스에서 Q-class를 생성할 수 있다.
+QueryDSL은 2편·4편과 동일하게 <strong>OpenFeign QueryDSL 7.x + KSP</strong> 패턴을 따른다.
 
 ```kotlin
 // marketplace-infra/build.gradle.kts
 plugins {
-    kotlin("kapt") version "2.3"
+    kotlin("plugin.spring")
+    id("com.google.devtools.ksp")
 }
 
 dependencies {
@@ -974,11 +1019,9 @@ dependencies {
     runtimeOnly("com.h2database:h2")
     runtimeOnly("com.mysql:mysql-connector-j")
 
-    // QueryDSL (선택)
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
-    kapt("jakarta.annotation:jakarta.annotation-api")
-    kapt("jakarta.persistence:jakarta.persistence-api")
+    // OpenFeign QueryDSL 7 + KSP (선택)
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 
     // Redis (선택)
     implementation("org.springframework.boot:spring-boot-starter-data-redis")
@@ -1039,7 +1082,7 @@ QueryDSL Custom Repository 패턴을 사용하면 복잡한 동적 쿼리도 Jpa
 // marketplace-api/build.gradle.kts
 plugins {
     id("org.springframework.boot")
-    kotlin("plugin.spring") version "2.3"
+    kotlin("plugin.spring")
 }
 
 dependencies {
@@ -1047,20 +1090,24 @@ dependencies {
     implementation(project(":marketplace-domain"))
     implementation(project(":marketplace-infra"))
 
-    // Web
-    implementation("org.springframework.boot:spring-boot-starter-web")
+    // Web (Spring Boot 4 권장 스타터)
+    implementation("org.springframework.boot:spring-boot-starter-webmvc")
 
     // Security (5편 oauth2-resource-server 패턴)
     implementation("org.springframework.boot:spring-boot-starter-security")
     implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
 
-    // Swagger
-    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.3.0")
+    // Swagger (Spring Boot 4용 SpringDoc 3.x)
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.0.3")
 }
 
 tasks.named<org.springframework.boot.gradle.tasks.bundling.BootJar>("bootJar") {
     enabled = true
     archiveFileName.set("marketplace-api.jar")
+}
+
+tasks.named<Jar>("jar") {
+    enabled = false
 }
 ```
 
@@ -1144,7 +1191,7 @@ flowchart TB
     Infra --> Common
 ```
 
-**핵심**: domain → infra 의존 없음. 화살표는 항상 도메인을 향한다.
+<strong>핵심</strong>: domain → infra 의존 없음. 화살표는 항상 도메인을 향한다.
 
 #### Option B (간소화) — 실용적 접근
 
@@ -1162,7 +1209,7 @@ flowchart TB
     Infra --> Domain
 ```
 
-**핵심**: api가 domain과 infra를 모두 조합하여 사용. domain은 순수 Entity만 포함한다.
+<strong>핵심</strong>: api가 domain과 infra를 모두 조합하여 사용. domain은 순수 Entity만 포함한다.
 
 ### 6.5 Repository 구현 패턴
 
@@ -1320,13 +1367,13 @@ class ProductService(
 
 | 기준 | Option A (DIP) | Option B (QueryDSL Custom) |
 |------|---------------|---------------------------|
-| **추상화 수준** | 높음 (완전 분리) | 중간 (JPA 의존) |
-| **코드량** | 많음 (래퍼 필요) | 적음 |
-| **테스트 용이성** | Mock 교체 쉬움 | Spring Data 테스트 활용 |
-| **유연성** | DB 교체 용이 | JPA 생태계에 최적화 |
-| **러닝커브** | 높음 | 낮음 |
+| <strong>추상화 수준</strong> | 높음 (완전 분리) | 중간 (JPA 의존) |
+| <strong>코드량</strong> | 많음 (래퍼 필요) | 적음 |
+| <strong>테스트 용이성</strong> | Mock 교체 쉬움 | Spring Data 테스트 활용 |
+| <strong>유연성</strong> | DB 교체 용이 | JPA 생태계에 최적화 |
+| <strong>러닝커브</strong> | 높음 | 낮음 |
 
-**권장**: 대부분의 과제에서는 **Option B**가 적합하다. Option A는 외부 연동이 많거나 클린 아키텍처가 명시적으로 요구될 때 선택한다.
+<strong>권장</strong>: 대부분의 과제에서는 <strong>Option B</strong>가 적합하다. Option A는 외부 연동이 많거나 클린 아키텍처가 명시적으로 요구될 때 선택한다.
 
 </details>
 
@@ -1349,11 +1396,11 @@ class ProductService(
 
 ### 6.7 Docker 설정 (멀티 모듈)
 
-6편의 멀티 스테이지 패턴을 그대로 따른다. Builder는 `gradle:8.10-jdk21`을 사용하고, build file 복사 시 `.kts` 확장자를 포함한다.
+6편의 멀티 스테이지 패턴을 그대로 따른다. Builder는 Spring Boot 4 최소 요구치에 맞춰 `gradle:8.14-jdk21`(또는 Gradle 9)을 사용하고, build file 복사 시 `.kts` 확장자를 포함한다.
 
 ```dockerfile
 # Dockerfile
-FROM gradle:8.10-jdk21 AS builder
+FROM gradle:8.14-jdk21 AS builder
 
 WORKDIR /app
 
@@ -1381,7 +1428,7 @@ RUN addgroup -S spring && adduser -S spring -G spring
 USER spring:spring
 
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
 
 <details>
@@ -1389,14 +1436,14 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 
 | 구분 | 싱글 모듈 | 멀티 모듈 |
 |------|----------|----------|
-| **복잡도** | 단순 | 초기 설정 복잡 |
-| **빌드 시간** | 빠름 | 모듈별 캐싱으로 최적화 가능 |
-| **의존성 관리** | 암묵적 | 명시적, 강제 |
-| **테스트** | 전체 테스트 | 모듈별 독립 테스트 |
-| **확장성** | 제한적 | 모듈 추가 용이 |
-| **팀 협업** | 충돌 가능성 | 모듈별 분업 용이 |
+| <strong>복잡도</strong> | 단순 | 초기 설정 복잡 |
+| <strong>빌드 시간</strong> | 빠름 | 모듈별 캐싱으로 최적화 가능 |
+| <strong>의존성 관리</strong> | 암묵적 | 명시적, 강제 |
+| <strong>테스트</strong> | 전체 테스트 | 모듈별 독립 테스트 |
+| <strong>확장성</strong> | 제한적 | 모듈 추가 용이 |
+| <strong>팀 협업</strong> | 충돌 가능성 | 모듈별 분업 용이 |
 
-**과제에서의 선택 기준**:
+<strong>과제에서의 선택 기준</strong>:
 
 | 상황 | 권장 |
 |------|------|
@@ -1417,7 +1464,8 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 - <strong>API 버저닝</strong> — URI 방식이 명확하고 캐싱·테스트 친화적이다. 버저닝 전략은 첫 배포 전에 결정하고 README에 이유를 남긴다.
 - <strong>멀티 모듈</strong> — Option A(DIP)/Option B(간소화) 중 하나를 일관되게 적용한다. 두 옵션을 섞으면 의존성 방향이 무너진다.
 
-시리즈 7편을 마쳤다. 1편의 Core Application Layer부터 7편의 Advanced Patterns까지, 과제 평가자가 보는 주요 영역을 모두 다뤘다. 다음 단계는 **종합 과제**다. 1~7편에서 다룬 내용을 실제 프로젝트에 적용하면서, 어떤 패턴을 선택했고 왜 선택했는지 README에 명확하게 남기는 것이 최고의 마무리가 된다.
+시리즈 7편을 마쳤다. 1편의 Core Application Layer부터 7편의 Advanced Patterns까지, 과제 평가자가 보는 주요 영역을 모두 다뤘다.
+다음 단계는 [종합 과제 사양서](/blog/spring-boot-pre-interview-assignment)다. 1~7편에서 다룬 내용을 실제 프로젝트에 적용하면서, 어떤 패턴을 선택했고 왜 선택했는지 README에 명확하게 남기는 것이 최고의 마무리가 된다.
 
 ---
 
@@ -1428,11 +1476,11 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 <details>
 <summary><strong>차별화 포인트 5가지</strong></summary>
 
-1. **이벤트 활용** — 주문 완료 → 알림 발송을 이벤트로 분리. `@TransactionalEventListener(AFTER_COMMIT)` 사용.
-2. **비동기 처리** — 이메일/SMS 발송을 `@Async`로 처리. 스레드풀 설정 포함.
-3. **인터페이스 추상화** — 외부 연동(결제, 알림)을 인터페이스로 추상화. 테스트 시 Mock 구현체 사용.
-4. **멀티 모듈 적용** — api / domain / infra / common 분리. 의존성 역전으로 테스트 용이성 확보. README에 모듈 구조 다이어그램 포함.
-5. **README에 설계 의도 명시** — 왜 이 아키텍처를 선택했는지, 어떤 트레이드오프를 고려했는지.
+1. <strong>이벤트 활용</strong> — 주문 완료 → 알림 발송을 이벤트로 분리. `@TransactionalEventListener(AFTER_COMMIT)` 사용.
+2. <strong>비동기 처리</strong> — 이메일/SMS 발송을 `@Async`로 처리. 스레드풀 설정 포함.
+3. <strong>인터페이스 추상화</strong> — 외부 연동(결제, 알림)을 인터페이스로 추상화. 테스트 시 Mock 구현체 사용.
+4. <strong>멀티 모듈 적용</strong> — api / domain / infra / common 분리. 의존성 역전으로 테스트 용이성 확보. README에 모듈 구조 다이어그램 포함.
+5. <strong>README에 설계 의도 명시</strong> — 왜 이 아키텍처를 선택했는지, 어떤 트레이드오프를 고려했는지.
 
 </details>
 
@@ -1441,11 +1489,11 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 <details>
 <summary><strong>흔한 실수 5종과 대처법</strong></summary>
 
-1. **이벤트 남용** — 모든 로직을 이벤트로 처리하면 흐름 파악이 어려워진다. 핵심 로직은 직접 호출이 명확하다.
-2. **비동기 예외 무시** — void 반환 + 예외 미처리 시 에러 확인이 불가능하다. `AsyncUncaughtExceptionHandler` 필수.
-3. **파일 검증 누락** — 확장자·크기 검증 없이 저장하면 보안 취약점이 생긴다. 악성 파일 업로드 방지가 필요하다.
-4. **과도한 아키텍처** — 간단한 CRUD에 Hexagonal을 적용하면 복잡도만 증가한다. 과제 규모에 맞는 선택이 중요하다.
-5. **멀티 모듈 구조 일관성 부족** — Option A/B를 섞어 쓰면 혼란이 생긴다. Component 스캔 범위 설정도 빠뜨리기 쉽다.
+1. <strong>이벤트 남용</strong> — 모든 로직을 이벤트로 처리하면 흐름 파악이 어려워진다. 핵심 로직은 직접 호출이 명확하다.
+2. <strong>비동기 예외 무시</strong> — void 반환 + 예외 미처리 시 에러 확인이 불가능하다. `AsyncUncaughtExceptionHandler` 필수.
+3. <strong>파일 검증 누락</strong> — 확장자·크기 검증 없이 저장하면 보안 취약점이 생긴다. 악성 파일 업로드 방지가 필요하다.
+4. <strong>과도한 아키텍처</strong> — 간단한 CRUD에 Hexagonal을 적용하면 복잡도만 증가한다. 과제 규모에 맞는 선택이 중요하다.
+5. <strong>멀티 모듈 구조 일관성 부족</strong> — Option A/B를 섞어 쓰면 혼란이 생긴다. Component 스캔 범위 설정도 빠뜨리기 쉽다.
 
 </details>
 
@@ -1454,30 +1502,30 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 <details>
 <summary><strong>멀티 모듈 설계 팁과 실수 방지</strong></summary>
 
-**순환 의존성 방지**:
+<strong>순환 의존성 방지</strong>:
 ```
 // 잘못된 예: A → B → A
 marketplace-domain → marketplace-infra (X)
 marketplace-infra → marketplace-domain (O)
 ```
 
-**공통 모듈 비대화 방지**: common 모듈에 모든 것을 넣지 말 것. 정말 공통으로 쓰이는 것만 포함하고, 특정 도메인 로직은 해당 모듈에 배치한다.
+<strong>공통 모듈 비대화 방지</strong>: common 모듈에 모든 것을 넣지 말 것. 정말 공통으로 쓰이는 것만 포함하고, 특정 도메인 로직은 해당 모듈에 배치한다.
 
-**모듈 책임 명확화**:
+<strong>모듈 책임 명확화</strong>:
 - api: HTTP 요청 처리, DTO 변환, 보안
 - domain: 비즈니스 로직, 도메인 규칙
 - infra: 기술 구현 (DB, 캐시, 외부 API)
 - common: 유틸리티, 공통 예외
 
-**설정 파일 위치**: `application.yml`은 api 모듈에 위치. 모듈별 설정이 필요하면 `@ConfigurationProperties`로 분리.
+<strong>설정 파일 위치</strong>: `application.yml`은 api 모듈에 위치. 모듈별 설정이 필요하면 `@ConfigurationProperties`로 분리.
 
-**Component 스캔 설정**:
+<strong>Component 스캔 설정</strong>:
 ```kotlin
 @SpringBootApplication(scanBasePackages = ["com.example"])
 class MarketplaceApplication
 ```
 
-**테스트 설정**: 각 모듈의 테스트는 해당 모듈 내에서 실행. 통합 테스트는 api 모듈에서 실행.
+<strong>테스트 설정</strong>: 각 모듈의 테스트는 해당 모듈 내에서 실행. 통합 테스트는 api 모듈에서 실행.
 
 </details>
 
