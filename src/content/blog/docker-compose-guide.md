@@ -672,6 +672,10 @@ docker compose --profile prod up -d
 - 팀원 공유용으로는 `.env.example`만 커밋(값은 placeholder).
 - 이미 커밋해버렸다면 키 회전 + `git filter-repo` / BFG로 히스토리 정리.
 
+> <strong>참고 — `git filter-repo`와 BFG</strong>: 둘 다 Git 과거 커밋에서 실수로 올린 파일(`.env`)이나 비밀 문자열을 일괄 삭제하는 도구다.
+> 현재 Git 공식 권장 1순위는 `git filter-repo`이며, `BFG`(BFG Repo-Cleaner)는 간단한 명령(`bfg --delete-files .env`)으로 빠르게 지울 때 쓴다.
+> 단, 이미 푸시된 키는 히스토리를 지워도 노출된 상태이므로 <strong>키 폐기·재발급(회전)이 항상 먼저</strong>다.
+
 ### 8.2 macOS bind mount의 I/O 비용
 
 3.3절에서 봤듯이 macOS는 bind mount 비용이 비싸다. 증상은 <strong>로컬에서만 비정상적으로 느린 빌드/기동</strong>으로 나타난다. `node_modules`, `target/`, `.gradle/`처럼 호스트에서 안 봐도 되는 디렉토리는 named volume으로 빼는 게 정석.

@@ -668,6 +668,10 @@ These trip teams up more than any feature does.
 - Commit a `.env.example` with placeholders for the team.
 - If a real `.env` already shipped: rotate the keys, then scrub history with `git filter-repo` or BFG.
 
+> <strong>Note — `git filter-repo` and BFG</strong>: Both rewrite Git history to purge accidentally committed files (like `.env`) or secret strings across past commits.
+> `git filter-repo` is the current Git-recommended default, while `BFG` (BFG Repo-Cleaner) is a fast alternative for simple removals (`bfg --delete-files .env`).
+> Because pushed secrets are considered compromised immediately, <strong>always rotate (revoke and reissue) the keys first</strong>.
+
 ### 8.2 macOS bind-mount I/O cost
 
 As covered in §3.3, bind mounts are expensive on macOS. The symptom is <strong>builds and startups that are abnormally slow only on local machines</strong>. Move directories the host doesn't need to see — `node_modules`, `target/`, `.gradle/` — into named volumes.
