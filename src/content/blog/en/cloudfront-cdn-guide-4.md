@@ -11,12 +11,13 @@ heroImage: "../../../assets/CloudfrontCdnGuide.png"
 
 Through [Part 3](/en/blog/cloudfront-cdn-guide-3), we covered caching, protecting, and monitoring static and dynamic content with CloudFront. But real services have one more thing — <strong>media</strong>. User-uploaded images must be shrunk to fit the screen, and video must be converted to a quality that fits the device and network for smooth playback.
 
-This final Part 4 covers how to handle <strong>image resizing</strong> and <strong>video transcoding</strong> within a CloudFront architecture. The key insight: these are both "transforms" in name only — their weight is the opposite.
+This Part 4 covers how to handle <strong>image resizing</strong> and <strong>video transcoding</strong> within a CloudFront architecture. The key insight: these are both "transforms" in name only — their weight is the opposite.
 
 - Part 1 — [How a CDN and CloudFront work](/en/blog/cloudfront-cdn-guide-1)
 - Part 2 — [Putting a Spring Boot + Kotlin origin behind CloudFront](/en/blog/cloudfront-cdn-guide-2)
 - Part 3 — [Private content, edge logic, security, monitoring](/en/blog/cloudfront-cdn-guide-3)
 - <strong>Part 4 — Image resizing and video transcoding (this post)</strong>
+- Part 5 — [Migrating from S3 Presigned URLs to CloudFront Signed URLs](/en/blog/cloudfront-cdn-guide-5)
 
 ---
 
@@ -273,18 +274,11 @@ Building a video pipeline is a lot of work, so small teams often <strong>start w
 
 ---
 
-## Recap — Wrapping Up the Series
-
-Across four parts, we covered CloudFront from concepts to media serving.
-
-| Part | Topic | Core |
-|------|------|------|
-| <strong>Part 1</strong> | Concepts | Edge cache, cache key, Cache-Control/TTL, invalidation vs versioning |
-| <strong>Part 2</strong> | Hands-on | Spring Boot+Kotlin origin + behavior split + Terraform + X-Cache verification |
-| <strong>Part 3</strong> | Operations | Private content, edge logic, security (domain/OAC/WAF), monitoring |
-| <strong>Part 4</strong> | Media | Image resizing (on-demand + cache), video transcoding (MediaConvert), HLS/DASH serving |
+## Recap
 
 The conclusion for media serving is one sentence: <strong>"Transform light images on the fly and cache them; pre-convert heavy video with MediaConvert; but deliver both via CloudFront."</strong> Separating the transcoding services (MediaConvert/MediaLive) from the delivery layer (CloudFront) makes the media pipeline clear.
+
+The final [Part 5](/en/blog/cloudfront-cdn-guide-5) walks through <strong>migrating live private S3 Presigned URLs to CloudFront Signed URLs and OAC with zero downtime</strong> — excluding signatures from the cache key, decoupling TTL from expiration, phased feature-flag rollout, app abstraction, and realistic hit-rate expectations.
 
 ---
 

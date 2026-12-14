@@ -15,6 +15,7 @@ heroImage: "../../../assets/CloudfrontCdnGuide.png"
 - Part 2 — [Putting a Spring Boot + Kotlin origin behind CloudFront](/en/blog/cloudfront-cdn-guide-2)
 - <strong>Part 3 — Private content, edge logic, security, monitoring (this post)</strong>
 - Part 4 — [Image resizing and video transcoding](/en/blog/cloudfront-cdn-guide-4)
+- Part 5 — [Migrating from S3 Presigned URLs to CloudFront Signed URLs](/en/blog/cloudfront-cdn-guide-5)
 
 Topics: <strong>① private content (Signed URLs/cookies), ② edge logic (Functions vs Lambda@Edge), ③ security (custom domain, OAC, WAF), ④ monitoring & cost.</strong>
 
@@ -235,7 +236,7 @@ So far we've covered CloudFront from concepts to operations.
 
 The essence of CDN design is one sentence: <strong>split "what to cache, for whom, and for how long" by path, and stamp that intent consistently into the origin headers and CloudFront behaviors.</strong> Add signing, edge logic, security, and monitoring on top, and you have a production CDN.
 
-The final [Part 4](/en/blog/cloudfront-cdn-guide-4) covers <strong>media</strong>: resize user-uploaded images on demand and cache them (Lambda@Edge), and transcode video with MediaConvert to deliver HLS/DASH via CloudFront — media serving beyond static and dynamic.
+Next, [Part 4](/en/blog/cloudfront-cdn-guide-4) covers <strong>media</strong>: resize user-uploaded images on demand and cache them (Lambda@Edge), and transcode video with MediaConvert to deliver HLS/DASH via CloudFront — media serving beyond static and dynamic.
 
 ---
 

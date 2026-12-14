@@ -22,6 +22,7 @@ heroImage: "../../assets/CloudfrontCdnGuide.png"
 - 2편 — [Spring Boot + Kotlin 오리진을 CloudFront로](/blog/cloudfront-cdn-guide-2)
 - <strong>3편 — 사설 콘텐츠·엣지 로직·보안·모니터링 (이 글)</strong>
 - 4편 — [이미지 리사이징과 영상 트랜스코딩](/blog/cloudfront-cdn-guide-4)
+- 5편 — [S3 Presigned URL에서 CloudFront Signed URL로 전환하기](/blog/cloudfront-cdn-guide-5)
 
 다룰 주제: <strong>① 사설 콘텐츠(Signed URL/쿠키), ② 엣지 로직(Functions vs Lambda@Edge), ③ 보안(커스텀 도메인·OAC·WAF), ④ 모니터링·비용.</strong>
 
@@ -241,7 +242,7 @@ CloudFront 비용은 크게 <strong>전송량 + 요청 수 + (무효화·Lambda@
 
 CDN 설계의 본질은 한 문장이다 — <strong>"무엇을, 누구에게, 얼마나 오래 캐시할지"를 경로별로 분리하고, 그 의도를 오리진 헤더와 CloudFront Behavior에 일관되게 박는 것.</strong> 여기에 서명·엣지 로직·보안·모니터링을 얹으면 프로덕션 CDN이 완성된다.
 
-마지막 [4편](/blog/cloudfront-cdn-guide-4)에서는 <strong>미디어</strong>를 다룬다. 사용자가 올린 이미지를 온디맨드로 리사이징해 캐싱하고(Lambda@Edge), 영상은 MediaConvert로 트랜스코딩해 HLS/DASH로 CloudFront에서 전송하는 — 정적·동적을 넘어선 미디어 서빙을 정리한다.
+다음 [4편](/blog/cloudfront-cdn-guide-4)에서는 <strong>미디어</strong>를 다룬다. 사용자가 올린 이미지를 온디맨드로 리사이징해 캐싱하고(Lambda@Edge), 영상은 MediaConvert로 트랜스코딩해 HLS/DASH로 CloudFront에서 전송하는 — 정적·동적을 넘어선 미디어 서빙을 정리한다.
 
 ---
 

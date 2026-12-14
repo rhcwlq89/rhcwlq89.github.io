@@ -20,6 +20,7 @@ The goal is to <strong>put a Spring Boot + Kotlin app as the origin and CloudFro
 - <strong>Part 2 — Putting a Spring Boot + Kotlin origin behind CloudFront (this post)</strong>
 - Part 3 — [Private content, edge logic, security, monitoring](/en/blog/cloudfront-cdn-guide-3)
 - Part 4 — [Image resizing and video transcoding](/en/blog/cloudfront-cdn-guide-4)
+- Part 5 — [Migrating from S3 Presigned URLs to CloudFront Signed URLs](/en/blog/cloudfront-cdn-guide-5)
 
 ---
 

@@ -18,12 +18,13 @@ heroImage: "../../assets/CloudfrontCdnGuide.png"
 
 [3편](/blog/cloudfront-cdn-guide-3)까지 정적·동적 콘텐츠를 CloudFront로 캐싱·보호·모니터링하는 법을 다뤘다. 그런데 실서비스엔 한 가지가 더 있다 — <strong>미디어</strong>. 사용자가 올린 이미지를 화면 크기에 맞게 줄여 보내야 하고, 영상은 기기·네트워크에 맞는 화질로 변환해 끊김 없이 재생시켜야 한다.
 
-이번 마지막 4편은 <strong>이미지 리사이징</strong>과 <strong>영상 트랜스코딩</strong>을 CloudFront 아키텍처 안에서 어떻게 푸는지 다룬다. 핵심은 "둘은 이름만 변환이지 무게가 정반대"라는 점이다.
+이번 4편은 <strong>이미지 리사이징</strong>과 <strong>영상 트랜스코딩</strong>을 CloudFront 아키텍처 안에서 어떻게 푸는지 다룬다. 핵심은 "둘은 이름만 변환이지 무게가 정반대"라는 점이다.
 
 - 1편 — [CDN과 CloudFront 동작 원리](/blog/cloudfront-cdn-guide-1)
 - 2편 — [Spring Boot + Kotlin 오리진을 CloudFront로](/blog/cloudfront-cdn-guide-2)
 - 3편 — [사설 콘텐츠·엣지 로직·보안·모니터링](/blog/cloudfront-cdn-guide-3)
 - <strong>4편 — 이미지 리사이징과 영상 트랜스코딩 (이 글)</strong>
+- 5편 — [S3 Presigned URL에서 CloudFront Signed URL로 전환하기](/blog/cloudfront-cdn-guide-5)
 
 ---
 
@@ -280,18 +281,11 @@ ordered_cache_behavior {
 
 ---
 
-## 정리 — 시리즈를 마치며
-
-4편에 걸쳐 CloudFront를 개념부터 미디어 서빙까지 다뤘다.
-
-| Part | 주제 | 핵심 |
-|------|------|------|
-| <strong>1편</strong> | 개념 | 엣지 캐시·캐시 키·Cache-Control/TTL·무효화 vs 버저닝 |
-| <strong>2편</strong> | 실습 | Spring Boot+Kotlin 오리진 + Behavior 분리 + Terraform + X-Cache 검증 |
-| <strong>3편</strong> | 운영 | 사설 콘텐츠·엣지 로직·보안(도메인·OAC·WAF)·모니터링 |
-| <strong>4편</strong> | 미디어 | 이미지 리사이징(온디맨드+캐싱)·영상 트랜스코딩(MediaConvert)·HLS/DASH 서빙 |
+## 정리
 
 미디어 서빙의 결론은 한 문장이다 — <strong>"가벼운 이미지는 그때그때 변환해 캐싱하고, 무거운 영상은 MediaConvert로 미리 변환해두되, 둘 다 전송은 CloudFront로 한다."</strong> 트랜스코딩 서비스(MediaConvert/MediaLive)와 전송 계층(CloudFront)을 분리해 생각하면 미디어 파이프라인이 명확해진다.
+
+마지막 [5편](/blog/cloudfront-cdn-guide-5)에서는 이미 운영 중인 서비스의 <strong>비공개 S3 Presigned URL을 CloudFront Signed URL + OAC로 무중단 전환하는 과정</strong>을 다룬다. 캐시 키에서 서명 제외, TTL과 만료 분리, Feature Flag 점진 전환, 앱 추상화, 검증과 현실적인 기대치까지 정리한다.
 
 ---
 
