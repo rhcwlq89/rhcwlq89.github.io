@@ -2,6 +2,7 @@
 title: "Docker Compose 작성 가이드 — services/networks/volumes 멘탈 모델, depends_on의 진짜 의미, 그리고 실전 함정"
 description: "Compose를 처음 쓰면서 'docker run을 줄세우는 .sh와 뭐가 다른지', 'depends_on을 걸었는데 왜 앱이 DB보다 먼저 죽는지' 헷갈리는 주니어를 위한 가이드. services/networks/volumes의 멘탈 모델부터 healthcheck와 condition: service_healthy의 실제 동작, dev/prod 분리 전략, macOS bind mount 성능까지 한 번에 정리한다."
 pubDate: 2026-01-07T10:00:00+09:00
+updatedDate: 2026-12-14T20:38:00+09:00
 tags:
   - Docker
   - Docker Compose
@@ -46,7 +47,7 @@ docker volume create mysql-data
 
 docker run -d --name mysql --network app-net \
   -e MYSQL_ROOT_PASSWORD=rootpw -e MYSQL_DATABASE=mydb \
-  -v mysql-data:/var/lib/mysql mysql:8.0
+  -v mysql-data:/var/lib/mysql mysql:8.4
 
 docker run -d --name redis --network app-net redis:7-alpine
 
@@ -64,7 +65,7 @@ docker run -d --name app --network app-net -p 8080:8080 \
 ```yaml
 services:
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     environment:
       MYSQL_ROOT_PASSWORD: rootpw
       MYSQL_DATABASE: mydb
@@ -104,8 +105,9 @@ volumes:
 | 구현 | Python 별도 바이너리 | Docker CLI 플러그인 (Go) |
 | 상태 | 2023년 EOL | 현재 표준 |
 | `version:` 필드 | 의미 있음 | <strong>무시됨</strong> |
+| 권장 파일명 | `docker-compose.yml` | <strong>`compose.yaml`</strong> (`docker-compose.yml`은 하위 호환) |
 
-지금 새로 쓰는 글이라면 무조건 <strong>v2 기준</strong>이다. `version: "3.8"`은 v1 시절의 스키마 호환성 표식이고, v2는 무시한다. 인터넷 옛날 글을 따라치다가 `docker-compose: command not found`가 뜨면 그냥 공백 버전을 쓰면 된다.
+지금 새로 쓰는 글이라면 무조건 <strong>v2 기준</strong>이다. `version: "3.8"`은 v1 시절의 스키마 호환성 표식이라 v2는 무시한다. Compose Spec 공식 권장 파일명은 `compose.yaml`이며, 기존 `docker-compose.yml`도 하위 호환으로 읽는다. 인터넷 옛날 글을 따라치다가 `docker-compose: command not found`가 뜨면 그냥 공백 버전을 쓰면 된다.
 
 ---
 
@@ -117,7 +119,7 @@ volumes:
 
 | 방식 | 언제 쓰나 | 예 |
 | --- | --- | --- |
-| `image:` | 외부 이미지를 그대로 쓸 때 (DB, 캐시, 메시지 브로커 등) | `image: mysql:8.0` |
+| `image:` | 외부 이미지를 그대로 쓸 때 (DB, 캐시, 메시지 브로커 등) | `image: mysql:8.4` |
 | `build:` | 이 프로젝트의 코드로 이미지를 만들어야 할 때 | `build: .` |
 | 둘 다 | 빌드한 이미지를 특정 태그로 캐시하고 재사용 | `image: myapp:dev` + `build: .` |
 
@@ -218,7 +220,7 @@ environment:
 ```yaml
 services:
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     volumes:
       - mysql-data:/var/lib/mysql           # Named volume
 
@@ -257,13 +259,21 @@ macOS·Windows의 Docker Desktop은 컨테이너를 <strong>경량 VM 안</stron
 
 대응 카드 3장:
 
-- <strong>마운트 자체를 줄인다</strong> — 빌드 산출물이나 의존성 디렉토리는 named volume으로 빼고, 소스만 bind mount.
-- <strong>`:cached` / `:delegated`</strong> — macOS 한정으로 일관성 보장을 약화시켜 성능을 챙기는 옵션. `read_only`라면 `:cached`가 가장 안전.
-- <strong>VirtioFS / 가상화 백엔드 변경</strong> — Docker Desktop / Orbstack의 최신 백엔드는 그 자체로 큰 폭 개선이 있다.
+- <strong>마운트 자체를 줄인다</strong> — 빌드 산출물이나 의존성 디렉토리는 named volume으로 빼고, 소스만 bind mount한다.
+- <strong>VirtioFS 백엔드 유지</strong> — 최신 Docker Desktop·OrbStack은 VirtioFS가 기본이며 이전보다 성능이 크게 개선됐다. 옛 글에 자주 나오는 `:cached` / `:delegated` 옵션은 VirtioFS 전환 이후 deprecated되어 실제로 무시된다.
+- <strong>`develop.watch` 활용</strong> — bind mount 대신 파일 변경만 선택적으로 동기화·재빌드하는 Compose v2 내장 기능이다(`docker compose up --watch`).
 
 ```yaml
-volumes:
-  - ./src:/app/src:cached     # macOS에서 자주 쓰는 옵션
+services:
+  app:
+    build: .
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+        - action: rebuild
+          path: ./build.gradle
 ```
 
 ---
@@ -279,7 +289,7 @@ services:
   app:
     image: myapp
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
 # networks 키 없어도 두 서비스는 같은 네트워크에 붙음
 ```
 
@@ -316,7 +326,7 @@ services:
     networks: [frontend, backend]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     networks: [backend]
 
 networks:
@@ -369,7 +379,7 @@ services:
         condition: service_started
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
       interval: 10s
@@ -459,7 +469,7 @@ services:
     networks: [app-network]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpassword}
@@ -501,7 +511,7 @@ volumes:
 <summary><strong>Dockerfile — 멀티스테이지 빌드</strong></summary>
 
 ```dockerfile
-FROM eclipse-temurin:17-jdk AS builder
+FROM eclipse-temurin:21-jdk AS builder
 WORKDIR /app
 COPY gradlew .
 COPY gradle gradle
@@ -509,7 +519,7 @@ COPY build.gradle settings.gradle ./
 COPY src src
 RUN chmod +x ./gradlew && ./gradlew bootJar --no-daemon
 
-FROM eclipse-temurin:17-jre AS runtime
+FROM eclipse-temurin:21-jre AS runtime
 WORKDIR /app
 COPY --from=builder /app/build/libs/*.jar app.jar
 EXPOSE 8080
@@ -517,6 +527,16 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 </details>
+
+> <strong>핵심 — Spring Boot Graceful Shutdown과 `ENTRYPOINT`</strong>:
+> 위 Dockerfile이 `ENTRYPOINT java -jar app.jar`(shell form) 대신 <strong>`ENTRYPOINT ["java", "-jar", "app.jar"]`(exec form)</strong>을 쓴 데는 이유가 있다.
+>
+> - <strong>exec form (`["java", ...]`)</strong> — `java`가 직접 <strong>PID 1</strong>이 되어 `docker compose stop`/`down`이 보내는 `SIGTERM`을 Spring Boot가 바로 받는다. 진행 중인 HTTP 요청을 정리하고 안전하게 종료한다.
+> - <strong>shell form (`java ...` 또는 `sh -c "java ..."`)</strong> — `/bin/sh`가 PID 1이 되어 `SIGTERM`을 자식 `java`에 넘기지 않는다. 결국 Docker가 10초 뒤 `SIGKILL`로 강제 종료해 처리 중 요청이 끊긴다.
+> - <strong>셸이 꼭 필요하다면 `exec` 필수</strong> — 환경변수 치환이 필요하면 `ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]`처럼 `exec`을 붙여야 PID 1을 넘긴다(가능하면 exec form + `JAVA_TOOL_OPTIONS` 권장).
+> - <strong>종료 대기 시간 맞추기</strong> — Spring Boot 3.4+는 `server.shutdown=graceful`과 30초 유예가 기본이다. Compose 기본 `stop_grace_period`(10초)보다 길게 <strong>`stop_grace_period: 35s`</strong>로 맞춰 `SIGKILL`을 막는다.
+
+> <strong>참고 — MySQL 8.4 LTS</strong>: MySQL 8.0은 2026년 4월 공식 EOL이다. 현재 LTS인 `mysql:8.4`는 구형 `mysql_native_password`가 기본 비활성화되어 있으므로, 최신 JDBC 드라이버(`caching_sha2_password` 지원)를 사용하는 편이 안전하다.
 
 <details>
 <summary><strong>.env — 비밀값 분리</strong></summary>
@@ -571,7 +591,7 @@ services:
     build:
       target: builder           # 멀티스테이지의 빌더 stage 사용
     volumes:
-      - ./src:/app/src:cached   # 소스 핫 리로드
+      - ./src:/app/src          # 소스 핫 리로드 (또는 develop.watch 사용)
     environment:
       SPRING_PROFILES_ACTIVE: dev
       JAVA_TOOL_OPTIONS: "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
@@ -590,6 +610,7 @@ services:
     image: myregistry/myapp:${TAG:-latest}
     build: !reset null          # 운영에선 빌드하지 않고 레지스트리에서 pull
     restart: always
+    stop_grace_period: 35s      # Spring graceful shutdown(기본 30초)보다 여유 있게 설정
     deploy:
       resources:
         limits:
@@ -620,7 +641,7 @@ services:
     profiles: [prod]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     # profiles 없음 = 항상 뜸
 ```
 
@@ -633,6 +654,9 @@ docker compose --profile prod up -d
 | --- | --- |
 | `-f` 베이스 + override | 차이가 많을 때 (포트, 마운트, 빌드 타겟까지 다름) |
 | `profiles` | 차이가 "켤지 끌지" 수준일 때 (e.g. 옵션 도구만 토글) |
+| `include` | 서비스가 커져 DB·모니터링·앱을 독립 파일로 모듈화할 때 |
+
+> <strong>참고 — `include`로 파일 모듈화</strong>: Compose v2.20+에서는 최상위 `include:`로 다른 Compose 파일을 불러온다. `-f`를 매번 붙이지 않고 `compose.db.yaml`처럼 도메인별로 쪼개 관리할 수 있다.
 
 ---
 
@@ -694,6 +718,7 @@ services:
 ```bash
 # 라이프사이클
 docker compose up -d               # 백그라운드 기동
+docker compose up --watch          # 파일 변경 감지 자동 동기화·재빌드
 docker compose up                  # 포어그라운드(로그 같이 보기)
 docker compose down                # 컨테이너 + 네트워크 정리
 docker compose down -v             # 볼륨까지 같이 삭제 (주의!)
@@ -754,3 +779,7 @@ docker compose run --rm app gradle test   # 일회성 실행
 | `-f` 합치기 | 여러 Compose 파일을 deep merge. 베이스 + override 패턴 |
 | `profiles` | 한 파일 안에서 서비스를 토글. `--profile <name>`으로 선택 |
 | `deploy.resources` | CPU/메모리 제한·예약. v2에선 `up`에서도 적용 |
+| `compose.yaml` | Compose Spec 공식 권장 파일명 (`docker-compose.yml`은 하위 호환) |
+| `develop.watch` | 파일 변경을 감지해 `sync`·`rebuild`를 자동 수행 (`docker compose up --watch`) |
+| `include` | 다른 Compose 파일을 모듈처럼 포함해 큰 구성을 분리 |
+| `stop_grace_period` | `SIGTERM` 후 `SIGKILL`까지 대기 시간(기본 10초). Spring graceful shutdown 시간에 맞춰 상향 필요 |

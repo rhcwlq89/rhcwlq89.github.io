@@ -2,6 +2,7 @@
 title: "Docker Compose Guide — services/networks/volumes Mental Model, What depends_on Actually Means, and Real-World Pitfalls"
 description: "A guide for engineers who are new to Compose and unsure how it differs from a stack of docker run lines, or why their app crashes before the DB is ready even with depends_on. Covers the mental model behind services/networks/volumes, the real behavior of healthcheck and condition: service_healthy, dev/prod separation strategies, and macOS bind mount performance — all in one place."
 pubDate: "2026-01-07T10:00:00+09:00"
+updatedDate: "2026-12-14T20:38:00+09:00"
 lang: en
 tags: ["Docker", "Docker Compose", "DevOps", "Container", "Infrastructure"]
 heroImage: "../../../assets/DockerComposeGuide.png"
@@ -42,7 +43,7 @@ docker volume create mysql-data
 
 docker run -d --name mysql --network app-net \
   -e MYSQL_ROOT_PASSWORD=rootpw -e MYSQL_DATABASE=mydb \
-  -v mysql-data:/var/lib/mysql mysql:8.0
+  -v mysql-data:/var/lib/mysql mysql:8.4
 
 docker run -d --name redis --network app-net redis:7-alpine
 
@@ -60,7 +61,7 @@ Move that setup into Compose and it collapses to:
 ```yaml
 services:
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     environment:
       MYSQL_ROOT_PASSWORD: rootpw
       MYSQL_DATABASE: mydb
@@ -100,8 +101,9 @@ There's a reason you see the command written two different ways.
 | Implementation | Standalone Python binary | Docker CLI plugin (Go) |
 | Status | EOL since 2023 | Current standard |
 | `version:` field | Meaningful | <strong>Ignored</strong> |
+| Recommended filename | `docker-compose.yml` | <strong>`compose.yaml`</strong> (`docker-compose.yml` kept for compatibility) |
 
-For anything new, assume <strong>v2</strong>. `version: "3.8"` is a v1-era schema marker; v2 ignores it. If you copy an old guide and hit `docker-compose: command not found`, just use the space form.
+For anything new, assume <strong>v2</strong>. `version: "3.8"` is a v1-era schema marker; v2 ignores it. The Compose Spec recommends naming the file `compose.yaml` (while still supporting `docker-compose.yml`). If you copy an old guide and hit `docker-compose: command not found`, just use the space form.
 
 ---
 
@@ -113,7 +115,7 @@ Each entry under `services` is one container (or a group, if you scale).
 
 | Approach | When to use it | Example |
 | --- | --- | --- |
-| `image:` | When you reuse an external image as-is (DB, cache, broker, …) | `image: mysql:8.0` |
+| `image:` | When you reuse an external image as-is (DB, cache, broker, …) | `image: mysql:8.4` |
 | `build:` | When you need to build an image from this project's code | `build: .` |
 | Both | Tag and cache the build output for reuse | `image: myapp:dev` + `build: .` |
 
@@ -214,7 +216,7 @@ When a container exits, its disk is gone. Anything that must outlive that — DB
 ```yaml
 services:
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     volumes:
       - mysql-data:/var/lib/mysql           # Named volume
 
@@ -254,12 +256,20 @@ Docker Desktop on macOS and Windows runs containers inside a <strong>lightweight
 Three remedies:
 
 - <strong>Mount less</strong> — push build output and dependency directories into named volumes; bind-mount only source.
-- <strong>`:cached` / `:delegated`</strong> (macOS) — relax consistency for speed. For read-only mounts, `:cached` is the safest pick.
-- <strong>Switch the virtualization backend</strong> — VirtioFS in current Docker Desktop / Orbstack is dramatically faster.
+- <strong>Stay on VirtioFS</strong> — modern Docker Desktop and OrbStack default to VirtioFS, which dramatically reduces I/O overhead. Legacy `:cached` / `:delegated` flags from older guides are deprecated and ignored under VirtioFS.
+- <strong>Use `develop.watch`</strong> — Compose v2's built-in file watcher syncs or rebuilds selectively without heavy bind mounts (`docker compose up --watch`).
 
 ```yaml
-volumes:
-  - ./src:/app/src:cached     # Common option on macOS
+services:
+  app:
+    build: .
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+        - action: rebuild
+          path: ./build.gradle
 ```
 
 ---
@@ -275,7 +285,7 @@ services:
   app:
     image: myapp
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
 # Even without a `networks` key, both services share one network
 ```
 
@@ -312,7 +322,7 @@ services:
     networks: [frontend, backend]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     networks: [backend]
 
 networks:
@@ -365,7 +375,7 @@ services:
         condition: service_started
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
       interval: 10s
@@ -455,7 +465,7 @@ services:
     networks: [app-network]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpassword}
@@ -497,7 +507,7 @@ volumes:
 <summary><strong>Dockerfile — multi-stage build</strong></summary>
 
 ```dockerfile
-FROM eclipse-temurin:17-jdk AS builder
+FROM eclipse-temurin:21-jdk AS builder
 WORKDIR /app
 COPY gradlew .
 COPY gradle gradle
@@ -505,7 +515,7 @@ COPY build.gradle settings.gradle ./
 COPY src src
 RUN chmod +x ./gradlew && ./gradlew bootJar --no-daemon
 
-FROM eclipse-temurin:17-jre AS runtime
+FROM eclipse-temurin:21-jre AS runtime
 WORKDIR /app
 COPY --from=builder /app/build/libs/*.jar app.jar
 EXPOSE 8080
@@ -513,6 +523,16 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 </details>
+
+> <strong>Key — Spring Boot Graceful Shutdown and `ENTRYPOINT`</strong>:
+> The Dockerfile above deliberately uses <strong>exec form (`ENTRYPOINT ["java", "-jar", "app.jar"]`)</strong> rather than shell form (`ENTRYPOINT java -jar app.jar`).
+>
+> - <strong>Exec form (`["java", ...]`)</strong> — `java` runs directly as <strong>PID 1</strong> and immediately receives the `SIGTERM` sent by `docker compose stop`/`down`, allowing Spring Boot to drain in-flight requests cleanly.
+> - <strong>Shell form (`java ...` or `sh -c "java ..."`)</strong> — `/bin/sh` becomes PID 1 and does not forward `SIGTERM` to its child `java` process. Docker waits 10 seconds and kills the container with `SIGKILL`, dropping active requests.
+> - <strong>If you must use a shell, add `exec`</strong> — when shell variable expansion is unavoidable, write `ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]` so `java` replaces the shell and takes over PID 1 (prefer exec form + `JAVA_TOOL_OPTIONS` when possible).
+> - <strong>Match `stop_grace_period` to Spring's timeout</strong> — since Spring Boot 3.4+, `server.shutdown=graceful` is the default with a 30s `spring.lifecycle.timeout-per-shutdown-phase`. Because Compose defaults `stop_grace_period` to 10s, set <strong>`stop_grace_period: 35s`</strong> so Docker does not send `SIGKILL` before Spring finishes draining.
+
+> <strong>Note — MySQL 8.4 LTS</strong>: MySQL 8.0 reached official EOL in April 2026. The current LTS `mysql:8.4` disables legacy `mysql_native_password` by default, so make sure your JDBC driver supports `caching_sha2_password`.
 
 <details>
 <summary><strong>.env — secrets out of the YAML</strong></summary>
@@ -567,7 +587,7 @@ services:
     build:
       target: builder           # Use the builder stage of the multi-stage build
     volumes:
-      - ./src:/app/src:cached   # Source hot reload
+      - ./src:/app/src          # Source hot reload (or use develop.watch)
     environment:
       SPRING_PROFILES_ACTIVE: dev
       JAVA_TOOL_OPTIONS: "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
@@ -586,6 +606,7 @@ services:
     image: myregistry/myapp:${TAG:-latest}
     build: !reset null          # Don't build in prod; pull from the registry
     restart: always
+    stop_grace_period: 35s      # Exceeds Spring's 30s graceful shutdown timeout
     deploy:
       resources:
         limits:
@@ -616,7 +637,7 @@ services:
     profiles: [prod]
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4
     # No profiles = always running
 ```
 
@@ -629,6 +650,9 @@ docker compose --profile prod up -d
 | --- | --- |
 | `-f` base + override | Many differences (ports, mounts, build targets) |
 | `profiles` | Differences are "on/off" (toggling optional services) |
+| `include` | Modularizing large stacks into separate domain Compose files |
+
+> <strong>Note — Modularizing with `include`</strong>: Compose v2.20+ supports a top-level `include:` key so you can pull in separate files like `infra/compose.db.yaml` or `infra/compose.monitoring.yaml` without chaining `-f` flags on every command.
 
 ---
 
@@ -690,6 +714,7 @@ services:
 ```bash
 # Lifecycle
 docker compose up -d               # Start in background
+docker compose up --watch          # Watch files and auto-sync/rebuild
 docker compose up                  # Foreground (logs attached)
 docker compose down                # Tear down containers + network
 docker compose down -v             # Also delete volumes (careful!)
@@ -750,3 +775,7 @@ For quick re-reference while reading.
 | `-f` merging | Deep-merge multiple Compose files; the base + override pattern |
 | `profiles` | Toggle services within a single file via `--profile <name>` |
 | `deploy.resources` | CPU/memory limits and reservations. Honored by Compose v2 `up` |
+| `compose.yaml` | Official Compose Spec default filename (`docker-compose.yml` kept for compatibility) |
+| `develop.watch` | Watches file changes to auto-`sync` or `rebuild` (`docker compose up --watch`) |
+| `include` | Pulls external Compose files in as modular sub-stacks |
+| `stop_grace_period` | Wait time between `SIGTERM` and `SIGKILL` (default 10s); raise above Spring's graceful shutdown timeout |
