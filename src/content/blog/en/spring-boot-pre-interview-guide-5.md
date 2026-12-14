@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 5: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT (oauth2-resource-server), BCrypt vs Argon2, RBAC"
 description: "On Spring Boot 4 with Kotlin 2.3, how to implement standard JWT authentication using Spring Security 7 and spring-boot-starter-oauth2-resource-server — JwtDecoder/JwtEncoder bean pair for verify and issue, JwtAuthenticationConverter mapping the role claim to ROLE_ authorities, @AuthenticationPrincipal Jwt for extracting the current user in controllers, picking between BCrypt and Argon2, @PreAuthorize plus service-layer resource ownership checks, and the common CORS traps — written from an evaluator's perspective on the security pieces of pre-interview assignments."
 pubDate: "2026-01-17T10:00:00+09:00"
+updatedDate: "2026-12-15T00:00:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "JWT", "OAuth2", "Kotlin", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide5.png"
@@ -38,7 +39,7 @@ See the [previous post](/en/blog/spring-boot-pre-interview-guide-4) for Performa
 - <strong>oauth2-resource-server is the Spring Security 7 standard</strong> — `BearerTokenAuthenticationFilter` handles token extraction, verification, and `SecurityContext` population automatically. No custom `OncePerRequestFilter` needed.
 - <strong>Register JwtDecoder + JwtEncoder as beans</strong> — `NimbusJwtDecoder` (verify) and `NimbusJwtEncoder` (issue) are managed through the Spring Security abstraction. HMAC and RSA use the same API.
 - <strong>JwtAuthenticationConverter maps the role claim to ROLE_ authorities</strong> — Converts the JWT `role` claim to a Spring Security `GrantedAuthority`. `@PreAuthorize("hasRole('SELLER')")` depends on this mapping.
-- <strong>@AuthenticationPrincipal Jwt delivers the current user in Controllers</strong> — `jwt.getSubject()` for userId, `jwt.getClaim("email")` for any arbitrary claim. Clean, no casting.
+- <strong>@AuthenticationPrincipal Jwt delivers the current user in Controllers</strong> — `jwt.subject` for userId, `jwt.getClaim<String>("email")` for any arbitrary claim. Clean, no casting.
 - <strong>BCrypt by default, Argon2 as an option</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()` defaults to BCrypt. Switch to Argon2 for higher security requirements.
 
 ---
@@ -52,13 +53,13 @@ See the [previous post](/en/blog/spring-boot-pre-interview-guide-4) for Performa
 In Spring Security 7, adding `spring-boot-starter-oauth2-resource-server` alongside the main security starter is standard practice. This starter pulls in Nimbus JOSE+JWT as a transitive dependency, so no separate JJWT library is needed.
 
 ```kotlin
-// settings.gradle.kts
+// settings.gradle.kts — defer versions to the Spring Boot 4 BOM
 dependencyResolutionManagement {
     versionCatalogs {
         create("libs") {
-            library("spring-boot-starter-security", "org.springframework.boot:spring-boot-starter-security:3.4.0")
-            library("spring-boot-starter-oauth2-resource-server", "org.springframework.boot:spring-boot-starter-oauth2-resource-server:3.4.0")
-            library("spring-security-test", "org.springframework.security:spring-security-test:6.4.0")
+            library("spring-boot-starter-security", "org.springframework.boot", "spring-boot-starter-security").withoutVersion()
+            library("spring-boot-starter-oauth2-resource-server", "org.springframework.boot", "spring-boot-starter-oauth2-resource-server").withoutVersion()
+            library("spring-security-test", "org.springframework.security", "spring-security-test").withoutVersion()
         }
     }
 }
@@ -118,8 +119,12 @@ class SecurityConfig(
 ) {
 
     @Bean
-    fun filterChain(http: HttpSecurity): SecurityFilterChain =
+    fun filterChain(
+        http: HttpSecurity,
+        corsConfigurationSource: CorsConfigurationSource
+    ): SecurityFilterChain =
         http
+            .cors { it.configurationSource(corsConfigurationSource) }
             .csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests { auth ->
@@ -137,9 +142,14 @@ class SecurityConfig(
     @Bean
     fun jwtDecoder(): JwtDecoder {
         val key = SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256")
-        return NimbusJwtDecoder.withSecretKey(key)
+        val decoder = NimbusJwtDecoder.withSecretKey(key)
             .macAlgorithm(MacAlgorithm.HS256)
             .build()
+        val accessTokenValidator = JwtClaimValidator<String>("token_type") { it == "access" }
+        decoder.setJwtValidator(
+            DelegatingOAuth2TokenValidator(JwtValidators.createDefault(), accessTokenValidator)
+        )
+        return decoder
     }
 
     @Bean
@@ -165,12 +175,16 @@ class SecurityConfig(
 }
 ```
 
+> <strong>Two production points</strong>:
+> - <strong>Enforce `token_type == "access"`</strong>: Without `accessTokenValidator`, a 7-day Refresh Token sent in `Authorization: Bearer` passes regular API endpoints — a real token-confusion vulnerability.
+> - <strong>Consistent 401/403 format</strong>: To align with Part 1's `CommonResponse` or RFC 9457 `ProblemDetail`, register custom handlers on `.oauth2ResourceServer { it.authenticationEntryPoint(...) }` and `.exceptionHandling { it.accessDeniedHandler(...) }`.
+
 ### §1.3 @EnableWebSecurity vs @EnableMethodSecurity
 
 These two annotations are often confused.
 
-| Annotation | Role | In Spring Boot 3.x |
-|-----------|------|--------------------|
+| Annotation | Role | In Spring Boot 4 / Security 7 |
+|-----------|------|-------------------------------|
 | `@EnableWebSecurity` | Activates web security auto-configuration | Applied automatically — can be omitted |
 | `@EnableMethodSecurity` | Enables `@PreAuthorize` and `@PostAuthorize` | Must be declared explicitly |
 
@@ -273,7 +287,7 @@ sequenceDiagram
     Note over C,E: 3. Refresh flow
     C->>AC: POST /api/v1/auth/refresh
     AC->>AS: refresh(refreshToken)
-    AS->>TS: parseUserId(refreshToken)
+    AS->>TS: parseRefreshUserId(refreshToken)
     TS-->>AS: userId
     AS->>TS: createAccessToken(userId, email, role)
     TS-->>AS: newAccessToken
@@ -281,17 +295,31 @@ sequenceDiagram
     AC-->>C: { newAccessToken, refreshToken }
 ```
 
-**TokenService** — issues tokens with `JwtEncoder`, parses them with `JwtDecoder`. This replaces the role that `JwtTokenProvider` played in the JJWT-based approach.
+<strong>TokenService</strong> — issues tokens with `JwtEncoder` and parses Refresh Tokens with a dedicated `refreshJwtDecoder` (`token_type == "refresh"`).
 
 ```kotlin
 @Service
 class TokenService(
     private val jwtEncoder: JwtEncoder,
-    private val jwtDecoder: JwtDecoder
+    @Value("\${jwt.secret}") secret: String
 ) {
     companion object {
         private val ACCESS_TOKEN_TTL: Duration = Duration.ofHours(1)
         private val REFRESH_TOKEN_TTL: Duration = Duration.ofDays(7)
+        private val HS256_HEADER: JwsHeader = JwsHeader.with(MacAlgorithm.HS256).build()
+    }
+
+    private val refreshJwtDecoder: JwtDecoder = run {
+        val key = SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256")
+        NimbusJwtDecoder.withSecretKey(key)
+            .macAlgorithm(MacAlgorithm.HS256)
+            .build()
+            .apply {
+                val refreshValidator = JwtClaimValidator<String>("token_type") { it == "refresh" }
+                setJwtValidator(
+                    DelegatingOAuth2TokenValidator(JwtValidators.createDefault(), refreshValidator)
+                )
+            }
     }
 
     fun createAccessToken(userId: Long, email: String, role: String): String {
@@ -301,10 +329,11 @@ class TokenService(
             .issuedAt(now)
             .expiresAt(now.plus(ACCESS_TOKEN_TTL))
             .subject(userId.toString())
+            .claim("token_type", "access")
             .claim("email", email)
             .claim("role", role)
             .build()
-        return jwtEncoder.encode(JwtEncoderParameters.from(claims)).tokenValue
+        return jwtEncoder.encode(JwtEncoderParameters.from(HS256_HEADER, claims)).tokenValue
     }
 
     fun createRefreshToken(userId: Long): String {
@@ -316,17 +345,22 @@ class TokenService(
             .subject(userId.toString())
             .claim("token_type", "refresh")
             .build()
-        return jwtEncoder.encode(JwtEncoderParameters.from(claims)).tokenValue
+        return jwtEncoder.encode(JwtEncoderParameters.from(HS256_HEADER, claims)).tokenValue
     }
 
-    fun parseUserId(token: String): Long {
-        val jwt = jwtDecoder.decode(token)  // verify + parse in one call
+    fun parseRefreshUserId(refreshToken: String): Long {
+        val jwt = refreshJwtDecoder.decode(refreshToken)
         return jwt.subject.toLong()
     }
 }
 ```
 
-**AuthController + AuthService** — inject and use `TokenService`.
+> <strong>Three production pitfalls</strong>:
+> - <strong>Explicit HMAC `JwsHeader`</strong>: With `ImmutableSecret`, calling `JwtEncoderParameters.from(claims)` without a header makes Nimbus default to `RS256` and throw a key-selection exception at runtime. Always pass `JwsHeader.with(MacAlgorithm.HS256).build()`.
+> - <strong>Separate Access and Refresh token types</strong>: The API `jwtDecoder` accepts only `token_type == "access"`, while `parseRefreshUserId` accepts only `token_type == "refresh"`. In production, use a separate refresh secret or an opaque random token stored hashed in DB/Redis so logout immediately revokes sessions.
+> - <strong>Map `JwtException` to `401`</strong>: Decoding an expired or forged refresh token in `/auth/refresh` throws `JwtException`. Map it to `401 Unauthorized` in `GlobalExceptionHandler` (Part 1) so it does not fall through to `500`.
+
+<strong>AuthController + AuthService</strong> — inject and use `TokenService`.
 
 ```kotlin
 @RestController
@@ -344,12 +378,14 @@ class AuthController(private val authService: AuthService) {
         ResponseEntity.ok(authService.login(request.toCommand()))
 
     @PostMapping("/refresh")
-    fun refresh(@RequestBody request: RefreshTokenRequest): ResponseEntity<TokenResponse> =
+    fun refresh(@Valid @RequestBody request: RefreshTokenRequest): ResponseEntity<TokenResponse> =
         ResponseEntity.ok(authService.refresh(request.refreshToken))
 }
 ```
 
 ```kotlin
+import org.springframework.data.repository.findByIdOrNull
+
 @Service
 @Transactional(readOnly = true)
 class AuthService(
@@ -380,25 +416,28 @@ class AuthService(
             throw InvalidCredentialsException()
         }
 
+        val memberId = member.id!!
         val accessToken = tokenService.createAccessToken(
-            member.id, member.email, member.role.name
+            memberId, member.email, member.role.name
         )
-        val refreshToken = tokenService.createRefreshToken(member.id)
+        val refreshToken = tokenService.createRefreshToken(memberId)
         return TokenResponse(accessToken, refreshToken)
     }
 
     fun refresh(refreshToken: String): TokenResponse {
-        val userId = tokenService.parseUserId(refreshToken)  // throws JwtException if expired
-        val member = memberRepository.findById(userId)
-            .orElseThrow { MemberNotFoundException(userId) }
+        val userId = tokenService.parseRefreshUserId(refreshToken)
+        val member = memberRepository.findByIdOrNull(userId)
+            ?: throw MemberNotFoundException(userId)
 
         val newAccessToken = tokenService.createAccessToken(
-            member.id, member.email, member.role.name
+            member.id!!, member.email, member.role.name
         )
         return TokenResponse(newAccessToken, refreshToken)
     }
 }
 ```
+
+> <strong>Note</strong>: Returning the same `InvalidCredentialsException` for both unknown email and wrong password prevents <strong>User Enumeration</strong> attacks.
 
 ### §2.5 Getting the Current User in Controllers — @AuthenticationPrincipal Jwt
 
@@ -456,7 +495,7 @@ Two practical advantages of the oauth2-resource-server approach:
 | <strong>Logout</strong> | Immediately invalidated server-side | Requires blacklist management |
 | <strong>Assignment recommendation</strong> | Not expected | De facto standard for REST API assignments |
 
-**Token storage locations**:
+<strong>Token storage locations</strong>:
 
 | Location | Pros | Cons |
 |----------|------|------|
@@ -491,8 +530,8 @@ The correct pattern for a password change:
 ```kotlin
 @Transactional
 fun changePassword(memberId: Long, currentPassword: String, newPassword: String) {
-    val member = memberRepository.findById(memberId)
-        .orElseThrow { MemberNotFoundException(memberId) }
+    val member = memberRepository.findByIdOrNull(memberId)
+        ?: throw MemberNotFoundException(memberId)
 
     if (!passwordEncoder.matches(currentPassword, member.password)) {
         throw InvalidPasswordException()
@@ -527,6 +566,9 @@ data class SignupRequest(
 }
 ```
 
+> <strong>Note — NIST SP 800-63B & BCrypt 72-byte limit</strong>:
+> Follow the regex above if the assignment specifies character-class rules, but note that NIST SP 800-63B favors <strong>long passphrases (64+ chars)</strong> over forced special characters. Because BCrypt truncates inputs at <strong>72 bytes</strong>, either cap max length at 72 bytes or switch to Argon2 when allowing long passphrases.
+
 ### §3.3 Aside: BCrypt vs Argon2 and Spring Security 7 Recommendation
 
 | Algorithm | Features | Recommended For |
@@ -544,7 +586,7 @@ fun passwordEncoder(): PasswordEncoder =
     Argon2PasswordEncoder(16, 32, 1, 65536, 3)
 ```
 
-> <strong>Note</strong>: BCrypt is the de facto standard for assignments. Replacing the bean wholesale with a single `Argon2PasswordEncoder` — as in the snippet above — fails to verify any existing `{bcrypt}`-prefixed hashes. For a gradual migration, keep the `DelegatingPasswordEncoder` structure: add Argon2 to the encoder map and switch `idForEncode` to `"argon2"`. New hashes are stored as `{argon2}` while old `{bcrypt}` hashes continue to verify via prefix lookup.
+> <strong>Note</strong>: BCrypt is the de facto standard for assignments. Replacing the bean wholesale with a single `Argon2PasswordEncoder` fails to verify existing `{bcrypt}`-prefixed hashes — keep `DelegatingPasswordEncoder`, add Argon2 to the map, and switch `idForEncode` to `"argon2"`. Spring Security 7 also supports Password4j-backed encoders (such as `Argon2Password4jPasswordEncoder`) without pulling in BouncyCastle.
 
 ---
 
@@ -602,7 +644,7 @@ class ProductController(private val productService: ProductService) {
     fun updateProduct(
         @AuthenticationPrincipal jwt: Jwt,
         @PathVariable productId: Long,
-        @RequestBody request: UpdateProductRequest
+        @Valid @RequestBody request: UpdateProductRequest
     ): ProductResponse {
         val sellerId = jwt.subject.toLong()
         return productService.updateProduct(sellerId, productId, request)
@@ -620,7 +662,7 @@ class ProductController(private val productService: ProductService) {
 
 Role checks are handled by `@PreAuthorize`, but "does this resource belong to the caller?" requires a separate ownership check.
 
-**Approach 1: Direct check in the Service (recommended for assignments)**
+<strong>Approach 1: Direct check in the Service (recommended for assignments)</strong>
 
 ```kotlin
 @Service
@@ -633,8 +675,8 @@ class ProductService(private val productRepository: ProductRepository) {
         productId: Long,
         request: UpdateProductRequest
     ): ProductResponse {
-        val product = productRepository.findById(productId)
-            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        val product = productRepository.findByIdOrNull(productId)
+            ?: throw BusinessException(ErrorCode.PRODUCT_NOT_FOUND)
 
         if (product.sellerId != sellerId) {
             throw BusinessException(ErrorCode.PRODUCT_NOT_OWNED)
@@ -646,7 +688,7 @@ class ProductService(private val productRepository: ProductRepository) {
 }
 ```
 
-**Approach 2: @PreAuthorize + custom SpEL service**
+<strong>Approach 2: @PreAuthorize + custom SpEL service</strong>
 
 ```kotlin
 @GetMapping("/{orderId}")
@@ -662,9 +704,7 @@ class OrderAuthorizationService(private val orderRepository: OrderRepository) {
     // authentication.principal is a Jwt object
     fun isOwner(orderId: Long, jwt: Jwt): Boolean {
         val userId = jwt.subject.toLong()
-        return orderRepository.findById(orderId)
-            .map { it.buyerId == userId }
-            .orElse(false)
+        return orderRepository.findByIdOrNull(orderId)?.buyerId == userId
     }
 }
 ```
@@ -739,7 +779,7 @@ flowchart TD
 |----------|---------|---------|
 | <strong>SecurityFilterChain</strong> | URL group entry control | `/admin/**` → ADMIN only |
 | <strong>@PreAuthorize</strong> | Per-method role check | `hasRole('SELLER')` |
-| <strong>Service</strong> | Data-driven ownership check | `product.getSellerId().equals(sellerId)` |
+| <strong>Service</strong> | Data-driven ownership check | `product.sellerId == sellerId` |
 
 ---
 
@@ -747,7 +787,7 @@ flowchart TD
 
 ### §5.1 Global CORS — CorsConfigurationSource + SecurityConfig Integration
 
-When using Spring Security, the `CorsConfigurationSource` bean must be wired into SecurityConfig via `.cors(cors -> cors.configurationSource(...))`. Creating a `CorsConfig` class alone without connecting it to Security causes preflight (OPTIONS) requests to return 401.
+When using Spring Security, the `CorsConfigurationSource` bean must be wired into SecurityConfig via `.cors { it.configurationSource(...) }`. Creating a `CorsConfig` class alone without connecting it to Security causes preflight (OPTIONS) requests to return 401. (For browser SOP and preflight mechanics, see the [CORS Understanding Guide](/en/blog/cors-understanding-guide).)
 
 ```kotlin
 @Configuration
@@ -808,8 +848,8 @@ Using `allowedOrigins("*")` together with `allowCredentials(true)` causes browse
 
 | Scenario | Correct configuration |
 |----------|-----------------------|
-| Dev environment, authentication needed | `setAllowedOrigins(List.of("http://localhost:3000"))` + `setAllowCredentials(true)` |
-| Public API, no auth needed | `setAllowedOriginPatterns(List.of("*"))` + `setAllowCredentials(false)` |
+| Dev environment, authentication needed | `allowedOrigins = listOf("http://localhost:3000")` + `allowCredentials = true` |
+| Public API, no auth needed | `allowedOriginPatterns = listOf("*")` + `allowCredentials = false` |
 
 If you need wildcard origins while sending cookies or `Authorization` headers, use `allowedOriginPatterns("*")` instead of `allowedOrigins("*")`. Unlike the latter, the pattern form can coexist with `allowCredentials(true)`.
 
@@ -820,15 +860,15 @@ If you need wildcard origins while sending cookies or `Authorization` headers, u
 - <strong>oauth2-resource-server is the Spring Security 7 standard</strong> — A single `JwtDecoder` bean powers automatic verification in `BearerTokenAuthenticationFilter`. No custom filter needed.
 - <strong>Manage JwtDecoder + JwtEncoder as beans</strong> — Verification (`decode`) and issuance (`encode`) operate at the same API level. The configuration differs between HMAC and RSA, but the usage is identical.
 - <strong>JwtAuthenticationConverter maps the role claim to ROLE_</strong> — The single line `setAuthoritiesClaimName("role")` is the most commonly missed piece. Without it, every `@PreAuthorize` check fails.
-- <strong>@AuthenticationPrincipal Jwt is the standard pattern</strong> — `jwt.getSubject()` for userId, `jwt.getClaim()` for any claim. No casting, clean.
+- <strong>@AuthenticationPrincipal Jwt is the standard pattern</strong> — `jwt.subject` for userId, `jwt.getClaim<String>()` for any claim. No casting, clean.
 - <strong>BCrypt by default, wire CORS into Security</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()` keeps algorithm migrations backward-compatible. CORS not connected to Security returns 401 on preflight.
 
-**Checklist**:
+<strong>Checklist</strong>:
 
 | Item | Check |
 |------|-------|
 | `spring-boot-starter-oauth2-resource-server` dependency added | ⬜ |
-| `JwtDecoder` + `JwtEncoder` beans registered | ⬜ |
+| `JwtDecoder` + `JwtEncoder` beans registered (with HS256 `JwsHeader` & `token_type` validation) | ⬜ |
 | `JwtAuthenticationConverter` — `setAuthoritiesClaimName("role")` configured | ⬜ |
 | `oauth2ResourceServer` configured, activating `BearerTokenAuthenticationFilter` | ⬜ |
 | `@EnableMethodSecurity` declared | ⬜ |
@@ -851,7 +891,8 @@ Part 6 covers <strong>Docker, Docker Compose, and GitHub Actions CI/CD</strong>.
 | <strong>Hardcoding the JWT secret</strong> | Exposed on GitHub, security vulnerability | Use `${JWT_SECRET}` env var + `.gitignore` |
 | <strong>Missing token expiry handling</strong> | Expired tokens continue to authenticate | `JwtDecoder` throws `JwtException` on expiry → map to `401` response |
 | <strong>Exposing plaintext passwords</strong> | Password field in response DTO, logged to console | Remove password from DTOs, add log filter |
-| <strong>Missing authorization checks</strong> | Users can access other users' resources | Verify ownership in Service: `sellerId.equals(product.getSellerId())` |
+| <strong>Missing authorization checks</strong> | Users can access other users' resources | Verify ownership in Service: `product.sellerId == sellerId` |
+| <strong>Access/Refresh token confusion</strong> | Refresh Token accepted on API endpoints | Validate `token_type` separately via `JwtClaimValidator` |
 | <strong>allowedOrigins("*") + allowCredentials(true)</strong> | Browser CORS error | Use specific origins or `allowedOriginPatterns("*")` |
 
 ### Refresh Token Rotation
@@ -860,18 +901,18 @@ Part 6 covers <strong>Docker, Docker Compose, and GitHub Actions CI/CD</strong>.
 
 ```kotlin
 fun refresh(refreshToken: String): TokenResponse {
-    val userId = tokenService.parseUserId(refreshToken)  // throws JwtException if expired → 401
-    val member = memberRepository.findById(userId)
-        .orElseThrow { MemberNotFoundException(userId) }
+    val userId = tokenService.parseRefreshUserId(refreshToken)
+    val member = memberRepository.findByIdOrNull(userId)
+        ?: throw MemberNotFoundException(userId)
 
     // Issue both a new Access Token and a new Refresh Token
     val newAccessToken = tokenService.createAccessToken(
-        member.id, member.email, member.role.name
+        member.id!!, member.email, member.role.name
     )
-    val newRefreshToken = tokenService.createRefreshToken(member.id)
+    val newRefreshToken = tokenService.createRefreshToken(member.id!!)
 
-    // Invalidate the old Refresh Token (when stored in DB)
-    // refreshTokenRepository.delete(refreshToken)
+    // Invalidate the old Refresh Token (store SHA-256 hash in DB/Redis, never plaintext)
+    // If an already-rotated token is presented again, revoke the user's entire token family
 
     return TokenResponse(newAccessToken, newRefreshToken)
 }

@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 5편: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT(oauth2-resource-server), BCrypt·Argon2, RBAC"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 Spring Security 7과 spring-boot-starter-oauth2-resource-server로 JWT 인증을 표준대로 구현하는 법. JwtDecoder/JwtEncoder Bean 한 짝으로 검증·발급, JwtAuthenticationConverter로 role claim → ROLE_ 매핑, @AuthenticationPrincipal Jwt로 Controller에서 사용자 정보 추출, BCrypt/Argon2 선택 기준, @PreAuthorize와 Service에서의 리소스 소유자 검증, CORS 흔한 함정까지 — 사전과제 보안 영역에서 가점과 감점이 갈리는 포인트를 평가자 시점으로 정리."
 pubDate: 2026-01-17T10:00:00+09:00
+updatedDate: 2026-12-15T00:00:00+09:00
 tags:
   - Spring Boot
   - Spring Security
@@ -44,7 +45,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 - <strong>oauth2-resource-server가 Spring Security 7의 표준</strong> — `BearerTokenAuthenticationFilter`가 토큰 추출·검증·SecurityContext 설정을 자동으로 처리한다. 직접 `OncePerRequestFilter`를 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 등록</strong> — `NimbusJwtDecoder`(검증)와 `NimbusJwtEncoder`(발급)를 Spring Security 추상화로 다룬다. HMAC과 RSA 모두 같은 API를 쓴다.
 - <strong>JwtAuthenticationConverter로 role claim → ROLE_ 매핑</strong> — JWT의 `role` claim을 Spring Security `GrantedAuthority`로 변환한다. `@PreAuthorize("hasRole('SELLER')")` 가 이 매핑에 의존한다.
-- <strong>@AuthenticationPrincipal Jwt로 Controller에서 현재 사용자</strong> — `jwt.getSubject()`로 userId, `jwt.getClaim("email")`로 임의 claim을 꺼낸다. 타입 캐스팅 없이 깔끔하다.
+- <strong>@AuthenticationPrincipal Jwt로 Controller에서 현재 사용자</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>("email")`로 임의 claim을 꺼낸다. 타입 캐스팅 없이 깔끔하다.
 - <strong>BCrypt는 기본, Argon2는 옵션</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 기본값으로 BCrypt를 쓴다. 보안 요구사항이 높으면 Argon2로 교체한다.
 
 ---
@@ -58,13 +59,13 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 Spring Security 7에서는 `spring-boot-starter-oauth2-resource-server`를 함께 추가하는 것이 표준이다. 이 스타터는 Nimbus JOSE+JWT를 transitive 의존성으로 가져오기 때문에 JJWT 라이브러리를 별도로 추가할 필요가 없다.
 
 ```kotlin
-// settings.gradle.kts
+// settings.gradle.kts — 버전은 Spring Boot 4 BOM(dependency-management)에 위임
 dependencyResolutionManagement {
     versionCatalogs {
         create("libs") {
-            library("spring-boot-starter-security", "org.springframework.boot:spring-boot-starter-security:3.4.0")
-            library("spring-boot-starter-oauth2-resource-server", "org.springframework.boot:spring-boot-starter-oauth2-resource-server:3.4.0")
-            library("spring-security-test", "org.springframework.security:spring-security-test:6.4.0")
+            library("spring-boot-starter-security", "org.springframework.boot", "spring-boot-starter-security").withoutVersion()
+            library("spring-boot-starter-oauth2-resource-server", "org.springframework.boot", "spring-boot-starter-oauth2-resource-server").withoutVersion()
+            library("spring-security-test", "org.springframework.security", "spring-security-test").withoutVersion()
         }
     }
 }
@@ -124,8 +125,12 @@ class SecurityConfig(
 ) {
 
     @Bean
-    fun filterChain(http: HttpSecurity): SecurityFilterChain =
+    fun filterChain(
+        http: HttpSecurity,
+        corsConfigurationSource: CorsConfigurationSource
+    ): SecurityFilterChain =
         http
+            .cors { it.configurationSource(corsConfigurationSource) }
             .csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests { auth ->
@@ -143,9 +148,14 @@ class SecurityConfig(
     @Bean
     fun jwtDecoder(): JwtDecoder {
         val key = SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256")
-        return NimbusJwtDecoder.withSecretKey(key)
+        val decoder = NimbusJwtDecoder.withSecretKey(key)
             .macAlgorithm(MacAlgorithm.HS256)
             .build()
+        val accessTokenValidator = JwtClaimValidator<String>("token_type") { it == "access" }
+        decoder.setJwtValidator(
+            DelegatingOAuth2TokenValidator(JwtValidators.createDefault(), accessTokenValidator)
+        )
+        return decoder
     }
 
     @Bean
@@ -171,12 +181,17 @@ class SecurityConfig(
 }
 ```
 
+> <strong>실무 포인트 2가지</strong>:
+> - <strong>`token_type == "access"` 검증 필수</strong>: 위 `accessTokenValidator`가 없으면 7일짜리 Refresh Token을 `Authorization: Bearer` 헤더로 보내도 일반 API가 그대로 통과하는 보안 취약점이 생긴다.
+> - <strong>401/403 응답 포맷 통일</strong>: 1편의 `CommonResponse`나 RFC 9457 `ProblemDetail` 포맷을 유지하려면 커스텀 핸들러를 연결한다.
+>   `.oauth2ResourceServer { it.authenticationEntryPoint(...) }`와 `.exceptionHandling { it.accessDeniedHandler(...) }`로 분기한다.
+
 ### 1.3 @EnableWebSecurity vs @EnableMethodSecurity
 
 두 어노테이션을 혼동하는 경우가 많다.
 
-| 어노테이션 | 역할 | Spring Boot 3.x에서 |
-|-----------|------|---------------------|
+| 어노테이션 | 역할 | Spring Boot 4 / Security 7에서 |
+|-----------|------|--------------------------------|
 | `@EnableWebSecurity` | 웹 보안 자동 설정 활성화 | Spring Boot가 자동 적용 → 생략 가능 |
 | `@EnableMethodSecurity` | `@PreAuthorize`·`@PostAuthorize` 활성화 | 명시적으로 선언 필요 |
 
@@ -279,7 +294,7 @@ sequenceDiagram
     Note over C,E: 3. Refresh 흐름
     C->>AC: POST /api/v1/auth/refresh
     AC->>AS: refresh(refreshToken)
-    AS->>TS: parseUserId(refreshToken)
+    AS->>TS: parseRefreshUserId(refreshToken)
     TS-->>AS: userId
     AS->>TS: createAccessToken(userId, email, role)
     TS-->>AS: newAccessToken
@@ -287,17 +302,31 @@ sequenceDiagram
     AC-->>C: { newAccessToken, refreshToken }
 ```
 
-**TokenService** — `JwtEncoder`로 발급, `JwtDecoder`로 파싱한다. JJWT의 `JwtTokenProvider`가 하던 역할을 Spring Security 추상화로 대체한다.
+<strong>TokenService</strong> — `JwtEncoder`로 발급하고, Refresh Token은 전용 `refreshJwtDecoder`(`token_type == "refresh"` 검증)로 분리 파싱한다.
 
 ```kotlin
 @Service
 class TokenService(
     private val jwtEncoder: JwtEncoder,
-    private val jwtDecoder: JwtDecoder
+    @Value("\${jwt.secret}") secret: String
 ) {
     companion object {
         private val ACCESS_TOKEN_TTL: Duration = Duration.ofHours(1)
         private val REFRESH_TOKEN_TTL: Duration = Duration.ofDays(7)
+        private val HS256_HEADER: JwsHeader = JwsHeader.with(MacAlgorithm.HS256).build()
+    }
+
+    private val refreshJwtDecoder: JwtDecoder = run {
+        val key = SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256")
+        NimbusJwtDecoder.withSecretKey(key)
+            .macAlgorithm(MacAlgorithm.HS256)
+            .build()
+            .apply {
+                val refreshValidator = JwtClaimValidator<String>("token_type") { it == "refresh" }
+                setJwtValidator(
+                    DelegatingOAuth2TokenValidator(JwtValidators.createDefault(), refreshValidator)
+                )
+            }
     }
 
     fun createAccessToken(userId: Long, email: String, role: String): String {
@@ -307,10 +336,11 @@ class TokenService(
             .issuedAt(now)
             .expiresAt(now.plus(ACCESS_TOKEN_TTL))
             .subject(userId.toString())
+            .claim("token_type", "access")
             .claim("email", email)
             .claim("role", role)
             .build()
-        return jwtEncoder.encode(JwtEncoderParameters.from(claims)).tokenValue
+        return jwtEncoder.encode(JwtEncoderParameters.from(HS256_HEADER, claims)).tokenValue
     }
 
     fun createRefreshToken(userId: Long): String {
@@ -322,17 +352,25 @@ class TokenService(
             .subject(userId.toString())
             .claim("token_type", "refresh")
             .build()
-        return jwtEncoder.encode(JwtEncoderParameters.from(claims)).tokenValue
+        return jwtEncoder.encode(JwtEncoderParameters.from(HS256_HEADER, claims)).tokenValue
     }
 
-    fun parseUserId(token: String): Long {
-        val jwt = jwtDecoder.decode(token)  // 검증 + 파싱 한 번에
+    fun parseRefreshUserId(refreshToken: String): Long {
+        val jwt = refreshJwtDecoder.decode(refreshToken)
         return jwt.subject.toLong()
     }
 }
 ```
 
-**AuthController + AuthService** — `TokenService`를 주입해서 쓴다.
+> <strong>실전 함정 3가지</strong>:
+> - <strong>HMAC `JwsHeader` 필수 명시</strong>: `ImmutableSecret`에서 `JwtEncoderParameters.from(claims)`만 넘기면 기본 `RS256`으로 키 선택 실패 예외가 터진다.
+>   반드시 `JwsHeader.with(MacAlgorithm.HS256).build()`를 함께 넘긴다.
+> - <strong>Access/Refresh 토큰 혼용 차단</strong>: API 필터는 `token_type == "access"`만, `parseRefreshUserId`는 `"refresh"`만 통과시킨다.
+>   실무에서는 Refresh Token에 별도 시크릿을 쓰거나 DB/Redis 해시 저장 Opaque 토큰으로 즉시 폐기(로그아웃)까지 처리한다.
+> - <strong>`JwtException` 500 방지</strong>: `/auth/refresh`에서 만료·위조 토큰을 디코딩하면 `JwtException`이 던져진다.
+>   1편의 `GlobalExceptionHandler`에서 `401 Unauthorized`로 매핑해야 `500`으로 새지 않는다.
+
+<strong>AuthController + AuthService</strong> — `TokenService`를 주입해서 쓴다.
 
 ```kotlin
 @RestController
@@ -350,12 +388,14 @@ class AuthController(private val authService: AuthService) {
         ResponseEntity.ok(authService.login(request.toCommand()))
 
     @PostMapping("/refresh")
-    fun refresh(@RequestBody request: RefreshTokenRequest): ResponseEntity<TokenResponse> =
+    fun refresh(@Valid @RequestBody request: RefreshTokenRequest): ResponseEntity<TokenResponse> =
         ResponseEntity.ok(authService.refresh(request.refreshToken))
 }
 ```
 
 ```kotlin
+import org.springframework.data.repository.findByIdOrNull
+
 @Service
 @Transactional(readOnly = true)
 class AuthService(
@@ -386,25 +426,28 @@ class AuthService(
             throw InvalidCredentialsException()
         }
 
+        val memberId = member.id!!
         val accessToken = tokenService.createAccessToken(
-            member.id, member.email, member.role.name
+            memberId, member.email, member.role.name
         )
-        val refreshToken = tokenService.createRefreshToken(member.id)
+        val refreshToken = tokenService.createRefreshToken(memberId)
         return TokenResponse(accessToken, refreshToken)
     }
 
     fun refresh(refreshToken: String): TokenResponse {
-        val userId = tokenService.parseUserId(refreshToken)  // 만료 시 JwtException
-        val member = memberRepository.findById(userId)
-            .orElseThrow { MemberNotFoundException(userId) }
+        val userId = tokenService.parseRefreshUserId(refreshToken)
+        val member = memberRepository.findByIdOrNull(userId)
+            ?: throw MemberNotFoundException(userId)
 
         val newAccessToken = tokenService.createAccessToken(
-            member.id, member.email, member.role.name
+            member.id!!, member.email, member.role.name
         )
         return TokenResponse(newAccessToken, refreshToken)
     }
 }
 ```
+
+> <strong>참고</strong>: `login()`에서 "이메일 없음"과 "비밀번호 불일치" 모두 같은 `InvalidCredentialsException`을 던지는 이유는 공격자가 가입 여부를 유추하는 <strong>계정 열거 공격(User Enumeration)</strong>을 막기 위해서다.
 
 ### 2.5 Controller에서 현재 사용자 — @AuthenticationPrincipal Jwt
 
@@ -462,7 +505,7 @@ oauth2-resource-server 방식의 실질적 장점은 두 가지다.
 | <strong>로그아웃</strong> | 서버에서 즉시 무효화 | 블랙리스트 관리 필요 |
 | <strong>과제 권장</strong> | 불필요 | REST API 과제의 사실상 표준 |
 
-**토큰 저장 위치**:
+<strong>토큰 저장 위치</strong>:
 
 | 위치 | 장점 | 단점 |
 |------|------|------|
@@ -497,8 +540,8 @@ fun passwordEncoder(): PasswordEncoder =
 ```kotlin
 @Transactional
 fun changePassword(memberId: Long, currentPassword: String, newPassword: String) {
-    val member = memberRepository.findById(memberId)
-        .orElseThrow { MemberNotFoundException(memberId) }
+    val member = memberRepository.findByIdOrNull(memberId)
+        ?: throw MemberNotFoundException(memberId)
 
     if (!passwordEncoder.matches(currentPassword, member.password)) {
         throw InvalidPasswordException()
@@ -533,6 +576,10 @@ data class SignupRequest(
 }
 ```
 
+> <strong>참고 — NIST SP 800-63B & BCrypt 72바이트 주의</strong>:
+> 과제 명세에 복잡도 조건이 있으면 위 `@Pattern`을 따르되, 최신 NIST SP 800-63B 가이드라인은 특수문자 강제보다 <strong>긴 패스프레이즈(예: 64자 이상) 허용</strong>을 권장한다.
+> 단, BCrypt는 입력을 <strong>72바이트에서 잘라내므로</strong> 72바이트 초과 비밀번호는 앞부분만 같아도 통과할 수 있다. 긴 비밀번호를 허용한다면 최대 길이를 72바이트 이하로 제한하거나 Argon2를 선택한다.
+
 ### 3.3 참고: BCrypt vs Argon2 비교 표 + Spring Security 7에서의 권장도
 
 | 알고리즘 | 특징 | 권장 상황 |
@@ -550,7 +597,9 @@ fun passwordEncoder(): PasswordEncoder =
     Argon2PasswordEncoder(16, 32, 1, 65536, 3)
 ```
 
-> <strong>참고</strong>: 과제에서는 BCrypt가 사실상 표준이다. 위 예시처럼 단일 `Argon2PasswordEncoder` Bean으로 통째 교체하면 기존 `{bcrypt}` prefix 해시는 검증 실패한다. 점진 마이그레이션이 필요하면 `DelegatingPasswordEncoder` 구조를 유지하면서 인코더 맵에 Argon2를 추가하고 `idForEncode`만 `"argon2"`로 바꾸면 된다 — 새 해시는 `{argon2}`로 저장되고 기존 `{bcrypt}` 해시는 prefix 기반으로 BCrypt에서 계속 검증된다.
+> <strong>참고</strong>: 과제에서는 BCrypt가 사실상 표준이다. 위 예시처럼 단일 `Argon2PasswordEncoder` Bean으로 통째 교체하면 기존 `{bcrypt}` prefix 해시는 검증 실패한다.
+> 점진 마이그레이션은 `DelegatingPasswordEncoder` 인코더 맵에 Argon2를 추가하고 `idForEncode`만 `"argon2"`로 바꾸면 된다.
+> 참고로 Spring Security 7은 BouncyCastle 의존성 없이 쓸 수 있는 Password4j 기반 인코더(`Argon2Password4jPasswordEncoder` 등)도 공식 지원한다.
 
 ---
 
@@ -608,7 +657,7 @@ class ProductController(private val productService: ProductService) {
     fun updateProduct(
         @AuthenticationPrincipal jwt: Jwt,
         @PathVariable productId: Long,
-        @RequestBody request: UpdateProductRequest
+        @Valid @RequestBody request: UpdateProductRequest
     ): ProductResponse {
         val sellerId = jwt.subject.toLong()
         return productService.updateProduct(sellerId, productId, request)
@@ -626,7 +675,7 @@ class ProductController(private val productService: ProductService) {
 
 role 검증은 `@PreAuthorize`로 충분하지만, "본인 것인가"를 확인하는 소유자 검증은 별도로 필요하다.
 
-**방식 1: Service에서 직접 검증 (과제 권장)**
+<strong>방식 1: Service에서 직접 검증 (과제 권장)</strong>
 
 ```kotlin
 @Service
@@ -639,8 +688,8 @@ class ProductService(private val productRepository: ProductRepository) {
         productId: Long,
         request: UpdateProductRequest
     ): ProductResponse {
-        val product = productRepository.findById(productId)
-            .orElseThrow { BusinessException(ErrorCode.PRODUCT_NOT_FOUND) }
+        val product = productRepository.findByIdOrNull(productId)
+            ?: throw BusinessException(ErrorCode.PRODUCT_NOT_FOUND)
 
         if (product.sellerId != sellerId) {
             throw BusinessException(ErrorCode.PRODUCT_NOT_OWNED)
@@ -652,7 +701,7 @@ class ProductService(private val productRepository: ProductRepository) {
 }
 ```
 
-**방식 2: @PreAuthorize + SpEL 커스텀 서비스**
+<strong>방식 2: @PreAuthorize + SpEL 커스텀 서비스</strong>
 
 ```kotlin
 @GetMapping("/{orderId}")
@@ -668,9 +717,7 @@ class OrderAuthorizationService(private val orderRepository: OrderRepository) {
     // authentication.principal은 Jwt 객체
     fun isOwner(orderId: Long, jwt: Jwt): Boolean {
         val userId = jwt.subject.toLong()
-        return orderRepository.findById(orderId)
-            .map { it.buyerId == userId }
-            .orElse(false)
+        return orderRepository.findByIdOrNull(orderId)?.buyerId == userId
     }
 }
 ```
@@ -745,7 +792,7 @@ flowchart TD
 |------|------|------|
 | <strong>SecurityFilterChain</strong> | URL 그룹 단위 진입 제어 | `/admin/**` → ADMIN만 허용 |
 | <strong>@PreAuthorize</strong> | 메서드 단위 role 검사 | `hasRole('SELLER')` |
-| <strong>Service</strong> | 데이터 기반 소유자 검증 | `product.getSellerId().equals(sellerId)` |
+| <strong>Service</strong> | 데이터 기반 소유자 검증 | `product.sellerId == sellerId` |
 
 ---
 
@@ -753,7 +800,8 @@ flowchart TD
 
 ### 5.1 전역 CORS — CorsConfigurationSource + SecurityConfig 통합
 
-Spring Security를 쓸 때는 반드시 `SecurityConfig`에서 `.cors(cors -> cors.configurationSource(...))`로 CORS 설정을 연결해야 한다. `CorsConfig`만 만들고 Security에 연결하지 않으면 preflight(OPTIONS) 요청이 401을 반환한다.
+Spring Security를 쓸 때는 반드시 `SecurityConfig`에서 `.cors { it.configurationSource(...) }`로 CORS 설정을 연결해야 한다.
+`CorsConfig`만 만들고 Security에 연결하지 않으면 preflight(OPTIONS) 요청이 401을 반환한다. (브라우저 SOP·Preflight 원리는 [CORS 이해 가이드](/blog/cors-understanding-guide) 참고.)
 
 ```kotlin
 @Configuration
@@ -814,8 +862,8 @@ class PublicController {
 
 | 상황 | 올바른 설정 |
 |------|-----------|
-| 개발 환경, 인증 필요 | `setAllowedOrigins(List.of("http://localhost:3000"))` + `setAllowCredentials(true)` |
-| 공개 API, 인증 불필요 | `setAllowedOriginPatterns(List.of("*"))` + `setAllowCredentials(false)` |
+| 개발 환경, 인증 필요 | `allowedOrigins = listOf("http://localhost:3000")` + `allowCredentials = true` |
+| 공개 API, 인증 불필요 | `allowedOriginPatterns = listOf("*")` + `allowCredentials = false` |
 
 와일드카드를 쓰면서 쿠키·Authorization 헤더를 보내야 한다면 `allowedOriginPatterns("*")`를 사용한다. 이 설정은 `allowedOrigins("*")`와 달리 `allowCredentials(true)`와 공존할 수 있다.
 
@@ -826,15 +874,15 @@ class PublicController {
 - <strong>oauth2-resource-server가 Spring Security 7 표준</strong> — `JwtDecoder` Bean 하나로 BearerTokenAuthenticationFilter에서 자동 검증이 돌아간다. 필터를 직접 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 관리</strong> — 검증(`decode`)과 발급(`encode`)이 같은 API 레벨에서 움직인다. HMAC과 RSA 모두 설정 차이만 있을 뿐 사용 방법이 같다.
 - <strong>JwtAuthenticationConverter로 role claim → ROLE_ 변환</strong> — `setAuthoritiesClaimName("role")` 한 줄이 없으면 `@PreAuthorize`가 전부 실패한다. 빠뜨리기 쉬운 부분이다.
-- <strong>@AuthenticationPrincipal Jwt가 표준 패턴</strong> — `jwt.getSubject()`로 userId, `jwt.getClaim()`으로 임의 claim. 타입 캐스팅 없이 깔끔하다.
+- <strong>@AuthenticationPrincipal Jwt가 표준 패턴</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>()`으로 임의 claim. 타입 캐스팅 없이 깔끔하다.
 - <strong>BCrypt 기본, CORS는 Security와 반드시 연결</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 알고리즘 전환을 하위 호환으로 처리한다. CORS는 Security에 연결하지 않으면 preflight가 401이다.
 
-**체크리스트**:
+<strong>체크리스트</strong>:
 
 | 항목 | 확인 |
 |------|------|
 | `spring-boot-starter-oauth2-resource-server` 의존성 추가 | ⬜ |
-| `JwtDecoder` + `JwtEncoder` Bean 등록 | ⬜ |
+| `JwtDecoder` + `JwtEncoder` Bean 등록 (`JwsHeader` HS256 및 `token_type` 검증 포함) | ⬜ |
 | `JwtAuthenticationConverter` — `setAuthoritiesClaimName("role")` 설정 | ⬜ |
 | `oauth2ResourceServer` 설정으로 `BearerTokenAuthenticationFilter` 활성화 | ⬜ |
 | `@EnableMethodSecurity` 선언 | ⬜ |
@@ -857,7 +905,8 @@ class PublicController {
 | <strong>JWT secret 하드코딩</strong> | GitHub에 노출, 보안 취약점 | `${JWT_SECRET}` 환경변수 + `.gitignore` |
 | <strong>토큰 만료 처리 누락</strong> | 만료 토큰으로 계속 요청 성공 | `JwtDecoder`가 만료 시 `JwtException` 발생 → `401` 응답 처리 |
 | <strong>비밀번호 평문 노출</strong> | Response DTO에 password 필드 포함, 로그 출력 | DTO에서 password 제거, 로그 필터 적용 |
-| <strong>권한 검사 누락</strong> | 다른 사용자 리소스 접근 가능 | Service에서 `sellerId.equals(product.getSellerId())` 검증 |
+| <strong>권한 검사 누락</strong> | 다른 사용자 리소스 접근 가능 | Service에서 `product.sellerId == sellerId` 검증 |
+| <strong>Access/Refresh 토큰 혼용</strong> | Refresh Token으로 일반 API 통과 | `JwtClaimValidator`로 `token_type` 분리 검증 |
 | <strong>CORS allowedOrigins("*") + allowCredentials(true)</strong> | 브라우저 CORS 오류 | 특정 Origin 명시 또는 `allowedOriginPatterns("*")` 사용 |
 
 ### Refresh Token Rotation
@@ -866,18 +915,18 @@ class PublicController {
 
 ```kotlin
 fun refresh(refreshToken: String): TokenResponse {
-    val userId = tokenService.parseUserId(refreshToken)  // 만료 시 JwtException → 401
-    val member = memberRepository.findById(userId)
-        .orElseThrow { MemberNotFoundException(userId) }
+    val userId = tokenService.parseRefreshUserId(refreshToken)
+    val member = memberRepository.findByIdOrNull(userId)
+        ?: throw MemberNotFoundException(userId)
 
     // Access Token + 새 Refresh Token 둘 다 발급
     val newAccessToken = tokenService.createAccessToken(
-        member.id, member.email, member.role.name
+        member.id!!, member.email, member.role.name
     )
-    val newRefreshToken = tokenService.createRefreshToken(member.id)
+    val newRefreshToken = tokenService.createRefreshToken(member.id!!)
 
-    // 기존 Refresh Token 무효화 (DB 저장 시)
-    // refreshTokenRepository.delete(refreshToken)
+    // 기존 Refresh Token 무효화 (DB/Redis 저장 시 원문 대신 SHA-256 해시 저장)
+    // 이미 폐기된 토큰이 다시 들어오면 탈취로 간주해 해당 사용자의 전체 토큰 패밀리를 폐기한다
 
     return TokenResponse(newAccessToken, newRefreshToken)
 }
