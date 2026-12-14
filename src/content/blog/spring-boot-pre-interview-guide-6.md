@@ -1,7 +1,8 @@
 ---
 title: "스프링 사전과제 가이드 6편: DevOps & Deployment — Spring Boot 4 · Kotlin 2.3 · Docker · GitHub Actions"
-description: "Spring Boot 4 + Kotlin 2.3 환경에서 사전과제 평가자가 보는 배포 영역. Java 21 멀티 스테이지 Dockerfile, docker-compose의 healthcheck + depends_on 조합으로 DB 실제 준비 보장, GitHub Actions에서 Gradle 캐시 + JaCoCo 커버리지, 프로파일별 application.yml 분리, Actuator로 health·prometheus 노출 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 6편."
+description: "Spring Boot 4 + Kotlin 2.3 환경에서 사전과제 평가자가 보는 배포 영역. Java 21/25 멀티 스테이지 Dockerfile, Docker Compose V2의 healthcheck + depends_on 조합으로 DB 실제 준비 보장, GitHub Actions에서 setup-gradle + JaCoCo 커버리지, 프로파일별 application.yml 분리, Actuator로 health·prometheus 노출 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 6편."
 pubDate: 2026-01-19T10:00:00+09:00
+updatedDate: 2026-12-15T00:08:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -15,7 +16,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide6.png"
 
 ## 서론
 
-"Docker 올려봤는데 DB 연결이 안 돼요." 사전과제 제출 직전에 가장 많이 나오는 말이다. 평가자가 `docker-compose up -d` 한 번에 앱을 띄울 수 없으면, 그 뒤의 코드 품질은 보이지 않는다.
+"Docker 올려봤는데 DB 연결이 안 돼요." 사전과제 제출 직전에 가장 많이 나오는 말이다. 평가자가 `docker compose up -d` 한 번에 앱을 띄울 수 없으면, 그 뒤의 코드 품질은 보이지 않는다.
 
 5편에서 Security & Authentication을 다뤘다. 6편은 그 위에서 동작하는 배포 레이어를 다룬다.
 
@@ -37,9 +38,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide6.png"
 
 ## TL;DR
 
-- <strong>멀티 스테이지 Dockerfile이 기본</strong> — `gradle:8.10-jdk21` Builder + `eclipse-temurin:21-jre-alpine` Runtime으로 분리하면 이미지 크기가 절반 이하로 줄고, non-root 사용자 실행까지 챙기면 평가자가 보안 의식을 읽는다.
-- <strong>depends_on + healthcheck 조합이 핵심</strong> — `depends_on: condition: service_healthy`만이 DB가 실제로 쿼리를 받을 준비가 됐음을 보장한다. `depends_on`만 쓰면 MySQL 컨테이너가 시작됐어도 앱이 연결에 실패할 수 있다.
-- <strong>GitHub Actions Gradle 캐시 + JaCoCo</strong> — `actions/cache@v4`로 `~/.gradle/caches`를 캐싱하면 빌드 시간이 크게 줄고, Codecov 업로드까지 붙이면 커버리지 리포트가 자동으로 생긴다.
+- <strong>멀티 스테이지 Dockerfile이 기본</strong> — `gradle:8.14-jdk21` Builder + `eclipse-temurin:21-jre-alpine` Runtime으로 분리하면 이미지 크기가 절반 이하로 줄고, non-root 사용자 실행과 컨테이너 메모리 플래그까지 챙기면 평가자가 운영 의식을 읽는다.
+- <strong>depends_on + healthcheck 조합이 핵심</strong> — `depends_on: condition: service_healthy`만이 MySQL 8.4가 실제로 쿼리를 받을 준비가 됐음을 보장한다. `depends_on`만 쓰면 컨테이너가 시작됐어도 앱이 연결에 실패할 수 있다.
+- <strong>GitHub Actions `setup-gradle` + JaCoCo</strong> — 공식 `gradle/actions/setup-gradle@v4`로 Gradle 캐시를 자동 관리하고, JaCoCo 0.8.16 + Codecov v5까지 붙이면 PR마다 커버리지 리포트가 자동으로 생긴다.
 - <strong>프로파일별 application.yml 분리</strong> — `local`(H2)·`docker`(MySQL 환경변수)·`prod`(Hikari 풀 설정)로 나누면 평가자가 환경 전환 없이 바로 실행할 수 있다.
 - <strong>Actuator health + prometheus 노출</strong> — `/actuator/health`는 Docker Compose `healthcheck`와 연동할 수 있고, `/actuator/prometheus`는 Prometheus 스크랩 대상이 된다. 커스텀 HealthIndicator와 MeterRegistry까지 보여주면 가점이다.
 
@@ -71,7 +72,7 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 
 ```mermaid
 flowchart LR
-    subgraph Builder["Builder stage (gradle:8.10-jdk21)"]
+    subgraph Builder["Builder stage (gradle:8.14-jdk21)"]
         Src["build.gradle.kts<br/>gradle/<br/>src/"]
         Deps["gradle dependencies<br/>(layer cache)"]
         Jar["bootJar<br/>--no-daemon -x test"]
@@ -81,7 +82,7 @@ flowchart LR
     subgraph Runtime["Runtime stage (eclipse-temurin:21-jre-alpine)"]
         AppJar["/app/app.jar"]
         User["non-root user<br/>spring:spring"]
-        Entry["ENTRYPOINT<br/>java -jar app.jar"]
+        Entry["ENTRYPOINT<br/>MaxRAMPercentage=75"]
         AppJar --> User --> Entry
     end
 
@@ -89,8 +90,8 @@ flowchart LR
 ```
 
 ```dockerfile
-# Build stage
-FROM gradle:8.10-jdk21 AS builder
+# Build stage (Spring Boot 4 최소 요구: Gradle 8.14+ 또는 Gradle 9)
+FROM gradle:8.14-jdk21 AS builder
 
 WORKDIR /app
 
@@ -105,12 +106,12 @@ RUN gradle dependencies --no-daemon || true
 COPY src ./src
 RUN gradle bootJar --no-daemon -x test
 
-# Runtime stage
+# Runtime stage (Java 25 LTS 사용 시 eclipse-temurin:25-jre-alpine)
 FROM eclipse-temurin:21-jre-alpine
 
 WORKDIR /app
 
-# 빌드된 jar 파일만 복사
+# 빌드된 executable jar만 복사 (build.gradle.kts에서 plain jar 비활성화 전제)
 COPY --from=builder /app/build/libs/*.jar app.jar
 
 # 보안: non-root 사용자로 실행
@@ -119,8 +120,13 @@ USER spring:spring
 
 EXPOSE 8080
 
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
+
+> <strong>실전 Dockerfile 함정 3가지</strong>:
+> - <strong>`plain.jar` 충돌 방지</strong>: Gradle 기본 `bootJar`는 실행 JAR와 `*-plain.jar` 2개를 동시에 만든다. `build.gradle.kts`에 `tasks.named<Jar>("jar") { enabled = false }`를 넣어야 `COPY *.jar app.jar`가 안전하다.
+> - <strong>JVM 메모리 비율 & exec form</strong>: `-XX:MaxRAMPercentage=75.0`으로 컨테이너 메모리 제한을 인식시키고, 반드시 `ENTRYPOINT ["java", ...]`(exec form)을 써야 `SIGTERM`이 Java 프로세스에 전달되어 Graceful Shutdown이 동작한다.
+> - <strong>더 빠른 레이어 캐시 대안</strong>: Dockerfile 없이 `./gradlew bootBuildImage`(Cloud Native Buildpacks)나 Spring Boot Layered JAR(`-Djarmode=tools extract --layers`)로 의존성·앱 레이어를 분리하면 배포 속도가 더 빨라진다.
 
 <details>
 <summary><strong>참고 — 이미지 크기 비교</strong></summary>
@@ -183,7 +189,7 @@ docker logs -f my-app
 dependencyResolutionManagement {
     versionCatalogs {
         create("libs") {
-            plugin("jib", "com.google.cloud.tools.jib").version("3.4.0")
+            plugin("jib", "com.google.cloud.tools.jib").version("3.4.5")
         }
     }
 }
@@ -192,7 +198,7 @@ dependencyResolutionManagement {
 ```kotlin
 // build.gradle.kts
 plugins {
-    id("com.google.cloud.tools.jib") version "3.4.0"
+    id("com.google.cloud.tools.jib") version "3.4.5"
 }
 
 jib {
@@ -225,22 +231,23 @@ jib {
 
 ### 2.1 기본 구성 (App + MySQL)
 
-`depends_on`만 쓰면 MySQL 컨테이너 프로세스가 시작됐을 뿐, 실제로 쿼리를 받을 준비가 됐다는 보장이 없다. `healthcheck` + `condition: service_healthy`를 함께 써야 앱이 DB가 준비된 뒤에 시작된다.
+`depends_on`만 쓰면 MySQL 컨테이너 프로세스가 시작됐을 뿐, 실제로 쿼리를 받을 준비가 됐다는 보장이 없다.
+`healthcheck` + `condition: service_healthy`를 함께 써야 앱이 DB가 준비된 뒤에 시작된다. (네트워크·볼륨·`develop.watch` 심화는 [Docker Compose 완벽 가이드](/blog/docker-compose-guide) 참고.)
 
 ```mermaid
 flowchart TB
     App["app<br/>SPRING_PROFILES_ACTIVE=docker"]
-    DB[("db: mysql:8.0<br/>healthcheck: mysqladmin ping")]
-    Redis[("redis: redis:7-alpine")]
+    DB[("db: mysql:8.4<br/>healthcheck: mysqladmin ping")]
+    Redis[("redis: redis:7-alpine<br/>healthcheck: redis-cli ping")]
     Vol[("mysql_data<br/>volume")]
 
     App -->|depends_on:<br/>condition: service_healthy| DB
-    App -.->|depends_on:<br/>condition: service_started| Redis
+    App -.->|depends_on:<br/>condition: service_healthy| Redis
     DB --- Vol
 ```
 
 ```yaml
-# docker-compose.yml
+# compose.yaml (또는 docker-compose.yml)
 services:
   app:
     build:
@@ -256,12 +263,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    stop_grace_period: 35s
     restart: unless-stopped
 
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
@@ -269,10 +277,11 @@ services:
       - mysql_data:/var/lib/mysql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
 volumes:
   mysql_data:
@@ -280,10 +289,10 @@ volumes:
 
 ### 2.2 Redis 포함 구성
 
-Redis는 시작 즉시 요청을 받을 수 있어 `service_started`로 충분하다. MySQL과 달리 초기화 시간이 짧다.
+Redis도 `redis-cli ping` 헬스체크를 붙여 `service_healthy`로 기다리는 편이 깔끔하다.
 
 ```yaml
-# docker-compose.yml
+# compose.yaml
 services:
   app:
     build: .
@@ -300,25 +309,32 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    stop_grace_period: 35s
 
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
 volumes:
   mysql_data:
@@ -332,9 +348,9 @@ volumes:
 # docker-compose.dev.yml
 services:
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
@@ -345,26 +361,26 @@ volumes:
   mysql_data:
 ```
 
-### 2.4 자주 쓰는 명령어
+### 2.4 자주 쓰는 명령어 (Compose V2)
 
 ```bash
 # 전체 서비스 실행
-docker-compose up -d
+docker compose up -d
 
 # 빌드 후 실행
-docker-compose up -d --build
+docker compose up -d --build
 
 # 로그 확인
-docker-compose logs -f app
+docker compose logs -f app
 
 # 특정 서비스만 실행
-docker-compose up -d db
+docker compose up -d db
 
 # 서비스 중지 및 삭제
-docker-compose down
+docker compose down
 
 # 볼륨까지 삭제
-docker-compose down -v
+docker compose down -v
 ```
 
 <details>
@@ -389,7 +405,7 @@ DB_PASSWORD=secure_password
 ```
 
 <strong>네트워크</strong>:
-- 같은 docker-compose 내 서비스는 서비스명으로 통신 가능
+- 같은 Docker Compose 네트워크 내 서비스는 서비스명으로 통신 가능
 - 예: `jdbc:mysql://db:3306/myapp` (db는 서비스명)
 
 </details>
@@ -405,19 +421,17 @@ flowchart TB
     Push["push / pull_request<br/>main · develop"]
     Checkout["actions/checkout@v4"]
     Java["actions/setup-java@v4<br/>java-version: 21<br/>distribution: temurin"]
-    Cache["actions/cache@v4<br/>~/.gradle/caches<br/>~/.gradle/wrapper"]
-    Test["./gradlew test"]
-    Coverage["./gradlew jacocoTestReport"]
+    Gradle["gradle/actions/setup-gradle@v4<br/>(자동 캐시 관리)"]
+    Test["./gradlew build jacocoTestReport"]
     Upload["upload-artifact<br/>test-results"]
-    Codecov["codecov-action@v4"]
-    BuildJar["./gradlew bootJar -x test"]
+    Codecov["codecov-action@v5"]
     Buildx["docker/setup-buildx-action@v3"]
-    LoginPush["docker/login-action@v3<br/>build-push-action@v5"]
+    LoginPush["docker/login-action@v3<br/>build-push-action@v6"]
 
-    Push --> Checkout --> Java --> Cache --> Test --> Coverage
-    Coverage --> Upload
-    Coverage --> Codecov
-    Coverage --> BuildJar --> Buildx --> LoginPush
+    Push --> Checkout --> Java --> Gradle --> Test
+    Test --> Upload
+    Test --> Codecov
+    Test --> Buildx --> LoginPush
 ```
 
 ### 3.1 기본 CI 파이프라인
@@ -431,6 +445,9 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -446,24 +463,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
-      - name: Build with Gradle
+      - name: Build and Test with Gradle
         run: ./gradlew build
-
-      - name: Run tests
-        run: ./gradlew test
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
@@ -472,6 +476,9 @@ jobs:
           name: test-results
           path: build/reports/tests/
 ```
+
+> <strong>참고</strong>: `./gradlew build`가 이미 `test` 태스크를 포함하므로 뒤에 `./gradlew test`를 중복 실행할 필요가 없다.
+> 캐싱 역시 수동 `actions/cache` 대신 공식 `gradle/actions/setup-gradle@v4`를 쓰면 Gradle 캐시 잠금 파일 정리까지 자동으로 처리한다.
 
 ### 3.2 테스트 커버리지 — JaCoCo
 
@@ -484,7 +491,7 @@ plugins {
 }
 
 jacoco {
-    toolVersion = "0.8.11"
+    toolVersion = "0.8.16"
 }
 
 tasks.jacocoTestReport {
@@ -510,6 +517,9 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -524,18 +534,8 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Build and Test with Coverage
         run: ./gradlew test jacocoTestReport
@@ -548,15 +548,16 @@ jobs:
           path: build/reports/tests/
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v5
         with:
-          file: build/reports/jacoco/test/jacocoTestReport.xml
+          files: build/reports/jacoco/test/jacocoTestReport.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 ```
 
 ### 3.3 Docker 이미지 빌드 및 푸시
 
-main 브랜치 머지나 태그 푸시 시 자동으로 Docker Hub에 이미지를 올린다. `docker/metadata-action`이 브랜치명·태그·SHA를 자동으로 이미지 태그로 만들어준다.
+main 브랜치 머지나 태그 푸시 시 자동으로 Docker Hub에 이미지를 올린다. 멀티 스테이지 `Dockerfile`이 내부에서 Gradle 빌드를 수행하므로 호스트에서 `bootJar`를 중복 실행할 필요가 없다.
 
 ```yaml
 # .github/workflows/docker.yml
@@ -567,6 +568,9 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -574,15 +578,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - name: Build JAR
-        run: ./gradlew bootJar -x test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -604,7 +599,7 @@ jobs:
             type=sha,prefix=
 
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -635,7 +630,7 @@ jobs:
 
 <strong>캐시 활용</strong>:
 - Gradle 의존성 캐시로 빌드 시간 단축
-- `actions/cache@v4` 사용
+- 공식 `gradle/actions/setup-gradle@v4` 사용
 
 <strong>조건부 실행</strong>:
 ```yaml
@@ -710,7 +705,6 @@ spring:
   jpa:
     hibernate:
       ddl-auto: create-drop
-    show-sql: true
 
 logging:
   level:
@@ -760,6 +754,12 @@ logging:
 server:
   shutdown: graceful
 
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
 management:
   endpoints:
     web:
@@ -790,7 +790,7 @@ flowchart TD
     Start{"프로파일 지정 방식?"}
     Cli["명령줄<br/>--spring.profiles.active=prod"]
     Env["환경변수<br/>SPRING_PROFILES_ACTIVE=prod"]
-    Compose["docker-compose<br/>environment:"]
+    Compose["docker compose<br/>environment:"]
     K8s["Kubernetes<br/>env: from Secret/ConfigMap"]
 
     Start -->|"jar 직접 실행"| Cli
@@ -821,12 +821,12 @@ flowchart TD
 ### 5.1 Actuator 설정
 
 ```kotlin
-// settings.gradle.kts
+// settings.gradle.kts — 버전은 Spring Boot 4 BOM에 위임
 dependencyResolutionManagement {
     versionCatalogs {
         create("libs") {
-            library("spring-boot-starter-actuator", "org.springframework.boot:spring-boot-starter-actuator:3.4.0")
-            library("micrometer-registry-prometheus", "io.micrometer:micrometer-registry-prometheus:1.14.0")
+            library("spring-boot-starter-actuator", "org.springframework.boot", "spring-boot-starter-actuator").withoutVersion()
+            library("micrometer-registry-prometheus", "io.micrometer", "micrometer-registry-prometheus").withoutVersion()
         }
     }
 }
@@ -837,6 +837,8 @@ dependencyResolutionManagement {
 dependencies {
     implementation(libs.spring.boot.starter.actuator)
     implementation(libs.micrometer.registry.prometheus)
+    // 분산 추적·OTLP 통합이 필요하면 Spring Boot 4 공식 스타터 추가:
+    // implementation("org.springframework.boot:spring-boot-starter-opentelemetry")
 }
 ```
 
@@ -851,6 +853,8 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+      probes:
+        enabled: true   # /actuator/health/liveness, /actuator/health/readiness 분리 노출
   info:
     env:
       enabled: true
@@ -867,6 +871,9 @@ info:
 Spring Boot Actuator는 기본 DB 헬스 체크를 자동으로 제공하지만, 비즈니스 로직에 필요한 커스텀 헬스 체크를 추가할 수 있다.
 
 ```kotlin
+import org.springframework.boot.health.contributor.Health
+import org.springframework.boot.health.contributor.HealthIndicator
+
 @Component
 class CustomHealthIndicator(
     private val dataSource: DataSource
@@ -892,6 +899,10 @@ class CustomHealthIndicator(
     }
 }
 ```
+
+> <strong>참고 — Spring Boot 4 Health 패키지 이동</strong>:
+> Spring Boot 4 모듈화로 `Health`·`HealthIndicator` 패키지가 `org.springframework.boot.actuate.health`에서 <strong>`org.springframework.boot.health.contributor`</strong>로 이동했다.
+> 또한 Kubernetes 환경에서는 `probes.enabled: true`로 liveness(프로세스 생존)와 readiness(트래픽 수신 가능)를 분리해 DB 일시 장애로 파드가 무한 재시작되는 사고를 막는다.
 
 ### 5.3 Prometheus 메트릭
 
@@ -964,7 +975,11 @@ class GracefulShutdownHandler {
 }
 ```
 
-### 5.X 참고: Actuator 보안
+> <strong>주의</strong>: Docker 환경에서 Graceful Shutdown이 실제로 동작하려면 두 조건이 맞아야 한다.
+> (1) Dockerfile이 `ENTRYPOINT ["java", ...]`(exec form)여야 `SIGTERM`이 JVM에 전달된다.
+> (2) Compose `stop_grace_period: 35s`가 Spring `timeout-per-shutdown-phase: 30s`보다 넉넉해야 Docker가 10초 만에 `SIGKILL`로 강제 종료하지 않는다.
+
+### 5.6 참고: Actuator 보안
 
 <details>
 <summary><strong>참고 — Actuator 보안 설정</strong></summary>
@@ -981,12 +996,13 @@ management:
 <strong>인증 적용</strong>:
 ```kotlin
 @Bean
+@Order(1)   // 기본 SecurityFilterChain보다 먼저 매칭되도록 우선순위 지정
 fun actuatorSecurity(http: HttpSecurity): SecurityFilterChain {
     return http
         .securityMatcher("/actuator/**")
         .authorizeHttpRequests { auth ->
             auth
-                .requestMatchers("/actuator/health").permitAll()
+                .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
                 .requestMatchers("/actuator/**").hasRole("ADMIN")
         }
         .build()
@@ -1043,13 +1059,13 @@ management:
 
 ```bash
 # 전체 서비스 실행
-docker-compose up -d
+docker compose up -d
 
 # 로그 확인
-docker-compose logs -f app
+docker compose logs -f app
 
 # 종료
-docker-compose down
+docker compose down
 ```
 
 ### 접속 정보
@@ -1137,7 +1153,7 @@ services:
       - SPRING_PROFILES_ACTIVE=docker
 
   prometheus:
-    image: prom/prometheus:v2.45.0
+    image: prom/prometheus:v3.2.1
     ports:
       - "9090:9090"
     volumes:
@@ -1146,7 +1162,7 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
 
   grafana:
-    image: grafana/grafana:10.0.0
+    image: grafana/grafana:12.0.0
     ports:
       - "3000:3000"
     environment:

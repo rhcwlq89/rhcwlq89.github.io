@@ -1,7 +1,8 @@
 ---
 title: "Spring Boot Pre-Interview Guide Part 6: DevOps & Deployment — Spring Boot 4 · Kotlin 2.3 · Docker · GitHub Actions"
-description: "On Spring Boot 4 with Kotlin 2.3, this part covers what reviewers actually look at in the deployment layer: a Java 21 multi-stage Dockerfile, docker-compose with healthcheck + depends_on for real readiness, GitHub Actions with Gradle cache and JaCoCo coverage, profile-separated application.yml, and Actuator exposing health and prometheus — written without Lombok, using Kotlin primary constructors and val/var."
+description: "On Spring Boot 4 with Kotlin 2.3, this part covers what reviewers actually look at in the deployment layer: a Java 21/25 multi-stage Dockerfile, Docker Compose V2 with healthcheck + depends_on for real readiness, GitHub Actions with setup-gradle and JaCoCo coverage, profile-separated application.yml, and Actuator exposing health and prometheus — written without Lombok, using Kotlin primary constructors and val/var."
 pubDate: "2026-01-19T10:00:00+09:00"
+updatedDate: "2026-12-15T00:08:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Docker", "CI/CD", "GitHub Actions", "DevOps", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide6.png"
@@ -9,7 +10,7 @@ heroImage: "../../../assets/SpringBootPreInterviewGuide6.png"
 
 ## Introduction
 
-"I set up Docker but the DB connection keeps failing." That's the most common complaint right before submitting a pre-interview assignment. If a reviewer opens your repository and `docker-compose up -d` doesn't bring the app up cleanly, the quality of the code underneath never gets seen.
+"I set up Docker but the DB connection keeps failing." That's the most common complaint right before submitting a pre-interview assignment. If a reviewer opens your repository and `docker compose up -d` doesn't bring the app up cleanly, the quality of the code underneath never gets seen.
 
 Part 5 covered Security & Authentication. Part 6 focuses on the deployment layer running on top of that. When a reviewer opens a repository, the first three things they check are the `Dockerfile`, the `docker-compose.yml`, and the execution instructions in `README.md`. Clean versions of all three create a positive first impression before a single line of application code is read.
 
@@ -29,9 +30,9 @@ See the [previous post](/en/blog/spring-boot-pre-interview-guide-5) for Security
 
 ## TL;DR
 
-- <strong>Multi-stage Dockerfile is the baseline</strong> — Splitting into a `gradle:8.10-jdk21` Builder stage and an `eclipse-temurin:21-jre-alpine` Runtime stage cuts image size by more than half. Adding a non-root user tells the reviewer you are thinking about security.
-- <strong>depends_on + healthcheck is the key combination</strong> — Only `depends_on: condition: service_healthy` guarantees that the DB is actually ready to accept queries. Using `depends_on` alone means the app can start connecting before MySQL finishes initializing.
-- <strong>GitHub Actions Gradle cache + JaCoCo</strong> — Caching `~/.gradle/caches` with `actions/cache@v4` significantly reduces build time. Adding Codecov upload gives you an automatic coverage report on every PR.
+- <strong>Multi-stage Dockerfile is the baseline</strong> — Splitting into a `gradle:8.14-jdk21` Builder stage and an `eclipse-temurin:21-jre-alpine` Runtime stage cuts image size by more than half. Adding a non-root user and container-aware JVM memory flags signals production readiness.
+- <strong>depends_on + healthcheck is the key combination</strong> — Only `depends_on: condition: service_healthy` guarantees that MySQL 8.4 is actually ready to accept queries. Using `depends_on` alone means the app can start connecting before MySQL finishes initializing.
+- <strong>GitHub Actions `setup-gradle` + JaCoCo</strong> — Using the official `gradle/actions/setup-gradle@v4` handles caching cleanly. Pairing JaCoCo 0.8.16 with Codecov v5 gives you an automatic coverage report on every PR.
 - <strong>Profile-separated application.yml</strong> — Splitting into `local` (H2), `docker` (MySQL via env vars), and `prod` (Hikari pool settings) lets a reviewer run the project without any manual configuration.
 - <strong>Actuator health + prometheus endpoints</strong> — `/actuator/health` can hook directly into the Docker Compose `healthcheck`. `/actuator/prometheus` becomes a Prometheus scrape target. A custom `HealthIndicator` and `MeterRegistry` usage earns bonus credit.
 
@@ -63,7 +64,7 @@ Separate the build stage from the runtime stage. The Builder stage produces the 
 
 ```mermaid
 flowchart LR
-    subgraph Builder["Builder stage (gradle:8.10-jdk21)"]
+    subgraph Builder["Builder stage (gradle:8.14-jdk21)"]
         Src["build.gradle.kts<br/>gradle/<br/>src/"]
         Deps["gradle dependencies<br/>(layer cache)"]
         Jar["bootJar<br/>--no-daemon -x test"]
@@ -73,7 +74,7 @@ flowchart LR
     subgraph Runtime["Runtime stage (eclipse-temurin:21-jre-alpine)"]
         AppJar["/app/app.jar"]
         User["non-root user<br/>spring:spring"]
-        Entry["ENTRYPOINT<br/>java -jar app.jar"]
+        Entry["ENTRYPOINT<br/>MaxRAMPercentage=75"]
         AppJar --> User --> Entry
     end
 
@@ -81,8 +82,8 @@ flowchart LR
 ```
 
 ```dockerfile
-# Build stage
-FROM gradle:8.10-jdk21 AS builder
+# Build stage (Spring Boot 4 requires Gradle 8.14+ or Gradle 9)
+FROM gradle:8.14-jdk21 AS builder
 
 WORKDIR /app
 
@@ -97,12 +98,12 @@ RUN gradle dependencies --no-daemon || true
 COPY src ./src
 RUN gradle bootJar --no-daemon -x test
 
-# Runtime stage
+# Runtime stage (for Java 25 LTS, swap to eclipse-temurin:25-jre-alpine)
 FROM eclipse-temurin:21-jre-alpine
 
 WORKDIR /app
 
-# Copy only the built jar file
+# Copy only the executable jar (disable plain jar in build.gradle.kts)
 COPY --from=builder /app/build/libs/*.jar app.jar
 
 # Security: run as non-root user
@@ -111,8 +112,13 @@ USER spring:spring
 
 EXPOSE 8080
 
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
+
+> <strong>Three production Dockerfile caveats</strong>:
+> - <strong>Prevent `plain.jar` collisions</strong>: Gradle builds both the executable JAR and `*-plain.jar` by default. Add `tasks.named<Jar>("jar") { enabled = false }` in `build.gradle.kts` so `COPY *.jar app.jar` is unambiguous.
+> - <strong>Container memory & exec form</strong>: `-XX:MaxRAMPercentage=75.0` respects container cgroup memory limits, and exec-form `ENTRYPOINT ["java", ...]` ensures `SIGTERM` reaches the JVM directly for Graceful Shutdown.
+> - <strong>Faster layer caching alternatives</strong>: `./gradlew bootBuildImage` (Cloud Native Buildpacks) or Spring Boot Layered JAR (`-Djarmode=tools extract --layers`) separates dependencies from app classes for faster deploys.
 
 <details>
 <summary><strong>Aside — Image Size Comparison</strong></summary>
@@ -173,7 +179,7 @@ docker logs -f my-app
 ```kotlin
 // build.gradle.kts
 plugins {
-    id("com.google.cloud.tools.jib") version "3.4.0"
+    id("com.google.cloud.tools.jib") version "3.4.5"
 }
 
 jib {
@@ -206,22 +212,22 @@ jib {
 
 ### 2.1 Basic Configuration (App + MySQL)
 
-Using `depends_on` alone only guarantees that the MySQL container process has started — it gives no assurance that MySQL is actually ready to accept queries. Pairing it with `healthcheck` and `condition: service_healthy` ensures the app starts only after the DB is truly ready.
+Using `depends_on` alone only guarantees that the MySQL container process has started — it gives no assurance that MySQL is actually ready to accept queries. Pairing it with `healthcheck` and `condition: service_healthy` ensures the app starts only after the DB is truly ready. (For networking, volumes, and `develop.watch`, see the [Docker Compose Guide](/en/blog/docker-compose-guide).)
 
 ```mermaid
 flowchart TB
     App["app<br/>SPRING_PROFILES_ACTIVE=docker"]
-    DB[("db: mysql:8.0<br/>healthcheck: mysqladmin ping")]
-    Redis[("redis: redis:7-alpine")]
+    DB[("db: mysql:8.4<br/>healthcheck: mysqladmin ping")]
+    Redis[("redis: redis:7-alpine<br/>healthcheck: redis-cli ping")]
     Vol[("mysql_data<br/>volume")]
 
     App -->|depends_on:<br/>condition: service_healthy| DB
-    App -.->|depends_on:<br/>condition: service_started| Redis
+    App -.->|depends_on:<br/>condition: service_healthy| Redis
     DB --- Vol
 ```
 
 ```yaml
-# docker-compose.yml
+# compose.yaml (or docker-compose.yml)
 services:
   app:
     build:
@@ -237,12 +243,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    stop_grace_period: 35s
     restart: unless-stopped
 
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
@@ -250,10 +257,11 @@ services:
       - mysql_data:/var/lib/mysql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
 volumes:
   mysql_data:
@@ -261,10 +269,10 @@ volumes:
 
 ### 2.2 With Redis
 
-Redis is ready to accept connections immediately after starting, so `service_started` is sufficient. Unlike MySQL, it has no initialization phase.
+Adding a `redis-cli ping` healthcheck lets `app` wait cleanly on `service_healthy` for Redis as well.
 
 ```yaml
-# docker-compose.yml
+# compose.yaml
 services:
   app:
     build: .
@@ -281,25 +289,32 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    stop_grace_period: 35s
 
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
 volumes:
   mysql_data:
@@ -313,9 +328,9 @@ Use this when running the app from an IDE locally and only spinning up the DB in
 # docker-compose.dev.yml
 services:
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     environment:
       - MYSQL_ROOT_PASSWORD=password
       - MYSQL_DATABASE=myapp
@@ -326,26 +341,26 @@ volumes:
   mysql_data:
 ```
 
-### 2.4 Common Commands
+### 2.4 Common Commands (Compose V2)
 
 ```bash
 # Start all services
-docker-compose up -d
+docker compose up -d
 
 # Build and start
-docker-compose up -d --build
+docker compose up -d --build
 
 # Check logs
-docker-compose logs -f app
+docker compose logs -f app
 
 # Start a specific service only
-docker-compose up -d db
+docker compose up -d db
 
 # Stop and remove services
-docker-compose down
+docker compose down
 
 # Remove volumes as well
-docker-compose down -v
+docker compose down -v
 ```
 
 <details>
@@ -370,7 +385,7 @@ DB_PASSWORD=secure_password
 ```
 
 <strong>Networking</strong>:
-- Services within the same docker-compose can communicate using service names
+- Services within the same Docker Compose network can communicate using service names
 - Example: `jdbc:mysql://db:3306/myapp` (db is the service name)
 
 </details>
@@ -386,19 +401,17 @@ flowchart TB
     Push["push / pull_request<br/>main · develop"]
     Checkout["actions/checkout@v4"]
     Java["actions/setup-java@v4<br/>java-version: 21<br/>distribution: temurin"]
-    Cache["actions/cache@v4<br/>~/.gradle/caches<br/>~/.gradle/wrapper"]
-    Test["./gradlew test"]
-    Coverage["./gradlew jacocoTestReport"]
+    Gradle["gradle/actions/setup-gradle@v4<br/>(auto cache)"]
+    Test["./gradlew build jacocoTestReport"]
     Upload["upload-artifact<br/>test-results"]
-    Codecov["codecov-action@v4"]
-    BuildJar["./gradlew bootJar -x test"]
+    Codecov["codecov-action@v5"]
     Buildx["docker/setup-buildx-action@v3"]
-    LoginPush["docker/login-action@v3<br/>build-push-action@v5"]
+    LoginPush["docker/login-action@v3<br/>build-push-action@v6"]
 
-    Push --> Checkout --> Java --> Cache --> Test --> Coverage
-    Coverage --> Upload
-    Coverage --> Codecov
-    Coverage --> BuildJar --> Buildx --> LoginPush
+    Push --> Checkout --> Java --> Gradle --> Test
+    Test --> Upload
+    Test --> Codecov
+    Test --> Buildx --> LoginPush
 ```
 
 ### 3.1 Basic CI Pipeline
@@ -412,6 +425,9 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -427,24 +443,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
-      - name: Build with Gradle
+      - name: Build and Test with Gradle
         run: ./gradlew build
-
-      - name: Run tests
-        run: ./gradlew test
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
@@ -453,6 +456,8 @@ jobs:
           name: test-results
           path: build/reports/tests/
 ```
+
+> <strong>Note</strong>: `./gradlew build` already runs `test`, so appending a separate `./gradlew test` step runs the entire test suite twice. Using the official `gradle/actions/setup-gradle@v4` also replaces manual `actions/cache` wiring and cleans lock files automatically.
 
 ### 3.2 With Test Coverage — JaCoCo
 
@@ -465,7 +470,7 @@ plugins {
 }
 
 jacoco {
-    toolVersion = "0.8.11"
+    toolVersion = "0.8.16"
 }
 
 tasks.jacocoTestReport {
@@ -491,6 +496,9 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -505,18 +513,8 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Build and Test with Coverage
         run: ./gradlew test jacocoTestReport
@@ -529,15 +527,16 @@ jobs:
           path: build/reports/tests/
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v5
         with:
-          file: build/reports/jacoco/test/jacocoTestReport.xml
+          files: build/reports/jacoco/test/jacocoTestReport.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 ```
 
 ### 3.3 Docker Image Build and Push
 
-On a merge to main or a tag push, this workflow automatically builds and pushes to Docker Hub. `docker/metadata-action` automatically generates image tags from the branch name, version tag, or commit SHA.
+On a merge to main or a tag push, this workflow automatically builds and pushes to Docker Hub. Because the multi-stage `Dockerfile` builds the JAR inside the builder stage, there is no need to run a redundant host `bootJar` step.
 
 ```yaml
 # .github/workflows/docker.yml
@@ -548,6 +547,9 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -555,15 +557,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - name: Build JAR
-        run: ./gradlew bootJar -x test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -585,7 +578,7 @@ jobs:
             type=sha,prefix=
 
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -616,7 +609,7 @@ jobs:
 
 <strong>Leveraging Cache</strong>:
 - Reduce build time with Gradle dependency caching
-- Use `actions/cache@v4`
+- Use the official `gradle/actions/setup-gradle@v4` action
 
 <strong>Conditional Execution</strong>:
 ```yaml
@@ -691,7 +684,6 @@ spring:
   jpa:
     hibernate:
       ddl-auto: create-drop
-    show-sql: true
 
 logging:
   level:
@@ -741,6 +733,12 @@ logging:
 server:
   shutdown: graceful
 
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
 management:
   endpoints:
     web:
@@ -771,7 +769,7 @@ flowchart TD
     Start{"How to set the profile?"}
     Cli["Command line<br/>--spring.profiles.active=prod"]
     Env["Environment variable<br/>SPRING_PROFILES_ACTIVE=prod"]
-    Compose["docker-compose<br/>environment:"]
+    Compose["docker compose<br/>environment:"]
     K8s["Kubernetes<br/>env: from Secret/ConfigMap"]
 
     Start -->|"jar directly"| Cli
@@ -802,12 +800,12 @@ flowchart TD
 ### 5.1 Actuator Configuration
 
 ```kotlin
-// settings.gradle.kts
+// settings.gradle.kts — defer versions to the Spring Boot 4 BOM
 dependencyResolutionManagement {
     versionCatalogs {
         create("libs") {
-            library("spring-boot-starter-actuator", "org.springframework.boot:spring-boot-starter-actuator:3.4.0")
-            library("micrometer-registry-prometheus", "io.micrometer:micrometer-registry-prometheus:1.14.0")
+            library("spring-boot-starter-actuator", "org.springframework.boot", "spring-boot-starter-actuator").withoutVersion()
+            library("micrometer-registry-prometheus", "io.micrometer", "micrometer-registry-prometheus").withoutVersion()
         }
     }
 }
@@ -818,6 +816,8 @@ dependencyResolutionManagement {
 dependencies {
     implementation(libs.spring.boot.starter.actuator)
     implementation(libs.micrometer.registry.prometheus)
+    // For OTLP distributed tracing & logs in Spring Boot 4:
+    // implementation("org.springframework.boot:spring-boot-starter-opentelemetry")
 }
 ```
 
@@ -832,6 +832,8 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+      probes:
+        enabled: true   # exposes /actuator/health/liveness and /actuator/health/readiness
   info:
     env:
       enabled: true
@@ -848,6 +850,9 @@ info:
 Spring Boot Actuator automatically provides a basic DB health check, but you can add custom health checks for business-specific concerns.
 
 ```kotlin
+import org.springframework.boot.health.contributor.Health
+import org.springframework.boot.health.contributor.HealthIndicator
+
 @Component
 class CustomHealthIndicator(
     private val dataSource: DataSource
@@ -873,6 +878,9 @@ class CustomHealthIndicator(
     }
 }
 ```
+
+> <strong>Note — Spring Boot 4 Health package move</strong>:
+> With Spring Boot 4 modularization, `Health` and `HealthIndicator` moved from `org.springframework.boot.actuate.health` to <strong>`org.springframework.boot.health.contributor`</strong>. In Kubernetes, enabling `probes.enabled: true` separates liveness from readiness so transient DB hiccups do not trigger restart loops.
 
 ### 5.3 Prometheus Metrics
 
@@ -945,7 +953,9 @@ class GracefulShutdownHandler {
 }
 ```
 
-### §5.X Aside: Actuator Security
+> <strong>Caution</strong>: For Graceful Shutdown to actually run inside Docker, two conditions must hold: (1) use exec-form `ENTRYPOINT ["java", ...]` so `SIGTERM` reaches the JVM directly, and (2) set `stop_grace_period: 35s` in Compose above Spring's `timeout-per-shutdown-phase: 30s` so Docker does not send `SIGKILL` after its 10s default.
+
+### 5.6 Aside: Actuator Security
 
 <details>
 <summary><strong>Aside — Actuator Security Configuration</strong></summary>
@@ -962,12 +972,13 @@ management:
 <strong>Apply authentication</strong>:
 ```kotlin
 @Bean
+@Order(1)   // Ensure this chain matches before the default SecurityFilterChain
 fun actuatorSecurity(http: HttpSecurity): SecurityFilterChain {
     return http
         .securityMatcher("/actuator/**")
         .authorizeHttpRequests { auth ->
             auth
-                .requestMatchers("/actuator/health").permitAll()
+                .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
                 .requestMatchers("/actuator/**").hasRole("ADMIN")
         }
         .build()
@@ -1024,13 +1035,13 @@ Part 7 covers event-driven architecture, asynchronous processing, and multi-modu
 
 ```bash
 # Start all services
-docker-compose up -d
+docker compose up -d
 
 # Check logs
-docker-compose logs -f app
+docker compose logs -f app
 
 # Stop
-docker-compose down
+docker compose down
 ```
 
 ### Access Information
@@ -1118,7 +1129,7 @@ services:
       - SPRING_PROFILES_ACTIVE=docker
 
   prometheus:
-    image: prom/prometheus:v2.45.0
+    image: prom/prometheus:v3.2.1
     ports:
       - "9090:9090"
     volumes:
@@ -1127,7 +1138,7 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
 
   grafana:
-    image: grafana/grafana:10.0.0
+    image: grafana/grafana:12.0.0
     ports:
       - "3000:3000"
     environment:
