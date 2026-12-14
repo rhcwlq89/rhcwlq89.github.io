@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 3: Documentation & AOP — Spring Boot 4 · Kotlin 2.3 Swagger, MDC, Aspect Operations"
 description: "On a Spring Boot 4 + Kotlin 2.3 stack — SpringDoc/Swagger conventions, MDC-based request tracing with sensitive-data masking, and separating cross-cutting concerns with AOP. The Documentation, Logging, and AOP areas that decide pre-interview score swings, written from an evaluator's perspective. Series Part 3."
 pubDate: "2026-01-13T10:00:00+09:00"
+updatedDate: "2026-12-14T23:45:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Swagger", "Logging", "AOP", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide3.png"
@@ -61,13 +62,13 @@ flowchart LR
 
 SpringDoc ships separate lines per Spring Boot major. Check the Spring Boot version your task is built on first, then pick the matching SpringDoc line.
 
-| Spring Boot | SpringDoc line | Latest (May 2026) | Notes |
-|-------------|----------------|-------------------|-------|
-| 4.x | `3.x` | <strong>3.0.3</strong> | Java 17+, Jakarta EE 9, OpenAPI 3.1 support |
-| 3.x (LTS) | `2.x` | <strong>2.8.17</strong> | BOM available since 2.8.7, still actively maintained |
+| Spring Boot | SpringDoc line | Recommended (2026) | Notes |
+|-------------|----------------|--------------------|-------|
+| 4.x | `3.x` | <strong>3.0.x (3.0.3+)</strong> | Java 17+, Jakarta EE 11, OpenAPI 3.1 support |
+| 3.x (LTS) | `2.x` | <strong>2.8.x (2.8.17+)</strong> | BOM available since 2.8.7, still actively maintained |
 | 2.x | `1.x` | 1.8.0 | Legacy — unlikely on a new task |
 
-**Dependency (Kotlin DSL)**
+<strong>Dependency (Kotlin DSL)</strong>
 
 ```kotlin
 // build.gradle.kts
@@ -105,7 +106,7 @@ dependencies {
 
 > <strong>Note</strong>: For WebFlux, swap in `springdoc-openapi-starter-webflux-ui`. Only the artifact name changes — same line, same version.
 
-**Core application.yml options**
+<strong>Core application.yml options</strong>
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -126,7 +127,7 @@ springdoc:
   default-produces-media-type: application/json
 ```
 
-**OpenApiConfig (Kotlin)**
+<strong>OpenApiConfig (Kotlin)</strong>
 
 A single bean that collects the API metadata — title, version, contact, server URL — in one place. Once registered, SpringDoc picks it up automatically and embeds it in the generated OpenAPI spec. SpringDoc works without this bean, but a Swagger UI with an empty title and version reads as "left at defaults," so it's worth wiring up this one config.
 
@@ -160,7 +161,7 @@ class OpenApiConfig {
 | Parameters | `@Parameter` on path variables only | Full description on every query param |
 | DTO fields | Class-level `@Schema(description)` | Per-field `@Schema(example, minimum, maxLength)` |
 
-**Controller example (Kotlin)**
+<strong>Controller example (Kotlin)</strong>
 
 This is the "Minimum" column from the table above, applied directly. One `@Tag` on the class, one `@Operation(summary)` per method with two or three key `@ApiResponse` entries, and a single-line `@Parameter` on each path variable. That much already gives Swagger UI clean grouping, summaries, and response codes.
 
@@ -190,14 +191,14 @@ class ProductController(private val productService: ProductService) {
     )
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    fun registerProduct(@RequestBody request: RegisterProductRequest): CommonResponse<Long> {
-        return CommonResponse.success(productService.registerProduct(request))
+    fun registerProduct(@Valid @RequestBody request: RegisterProductRequest): CommonResponse<Long> {
+        return CommonResponse.success(productService.registerProduct(request.toCommand()))
     }
 }
 ```
 
 
-**Price field type tradeoffs**
+<strong>Price field type tradeoffs</strong>
 
 | Type | Pros | Cons | Use when |
 |------|------|------|----------|
@@ -283,6 +284,19 @@ class OpenApiConfig {
 
 </details>
 
+> <strong>Caution — Always disable Swagger in `prod`</strong>:
+> Leaving `/swagger-ui/**` and `/v3/api-docs/**` open via `permitAll()` in production exposes your entire internal API surface.
+> Disable both spec generation and the UI in `application-prod.yml` (and optionally annotate `OpenApiConfig` with `@Profile("!prod")`).
+
+```yaml
+# application-prod.yml
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+```
+
 ### 1.4 Aside: SpringDoc vs REST Docs — Decision Criteria
 
 <strong>For a pre-interview task, SpringDoc is the right call.</strong> Setup is minimal and the Try it out feature lets the evaluator test APIs immediately without curl.
@@ -301,7 +315,7 @@ REST Docs generates documentation only when tests pass, enforcing code-doc synch
 <details>
 <summary><strong>More detail — REST Docs dependencies, test code, and AsciiDoc template</strong></summary>
 
-**Dependencies (build.gradle.kts)**
+<strong>Dependencies (build.gradle.kts)</strong>
 
 ```kotlin
 plugins {
@@ -333,7 +347,7 @@ tasks.register<Copy>("copyDocument") {
 tasks.build { dependsOn("copyDocument") }
 ```
 
-**Test code (Kotlin)**
+<strong>Test code (Kotlin)</strong>
 
 ```kotlin
 @WebMvcTest(ProductController::class)
@@ -368,7 +382,7 @@ class ProductControllerDocsTest {
 }
 ```
 
-**AsciiDoc template (src/docs/asciidoc/index.adoc)**
+<strong>AsciiDoc template (src/docs/asciidoc/index.adoc)</strong>
 
 ```asciidoc
 = Product API Documentation
@@ -397,7 +411,7 @@ operation::product-detail[snippets='path-parameters,response-fields,curl-request
 
 For quick setup, configure levels and pattern in `application.yml`. Add `logback-spring.xml` when you need profile branching and rolling file policies.
 
-The design carries three intentions. <strong>(1)</strong> `<springProfile>` splits log levels per environment so prod isn't drowned in DEBUG noise. <strong>(2)</strong> The `CONSOLE` appender writes to stdout, letting the container log collector (Docker/Kubernetes) handle the rest. <strong>(3)</strong> The `FILE` appender rolls every 100 MB and keeps 30 days, capping disk usage. Together they pre-empt the two operational failures you actually run into: noisy production logs and a full disk.
+The design carries three intentions. <strong>(1)</strong> `<springProfile>` splits both root and package loggers per environment so prod isn't drowned in DEBUG noise. <strong>(2)</strong> The `CONSOLE` appender writes to stdout, letting the container log collector (Docker/Kubernetes) handle the rest. <strong>(3)</strong> The `FILE` appender rolls every 100 MB, keeps 30 days, and enforces a 3 GB `totalSizeCap` to prevent disk exhaustion.
 
 ```yaml
 # application.yml — basic logging
@@ -416,6 +430,8 @@ logging:
 <configuration>
     <springProfile name="local">
         <property name="LOG_LEVEL" value="DEBUG"/>
+        <logger name="com.example.app" level="DEBUG"/>
+        <logger name="org.hibernate.SQL" level="DEBUG"/>
     </springProfile>
     <springProfile name="prod">
         <property name="LOG_LEVEL" value="INFO"/>
@@ -429,12 +445,11 @@ logging:
 
     <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>logs/application.log</file>
-        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <fileNamePattern>logs/application.%d{yyyy-MM-dd}.%i.log</fileNamePattern>
-            <timeBasedFileNamingAndTriggeringPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP">
-                <maxFileSize>100MB</maxFileSize>
-            </timeBasedFileNamingAndTriggeringPolicy>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>logs/application.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>100MB</maxFileSize>
             <maxHistory>30</maxHistory>
+            <totalSizeCap>3GB</totalSizeCap>
         </rollingPolicy>
         <encoder>
             <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] [%X{requestId}] %-5level %logger{36} - %msg%n</pattern>
@@ -445,11 +460,10 @@ logging:
         <appender-ref ref="CONSOLE"/>
         <appender-ref ref="FILE"/>
     </root>
-
-    <logger name="com.example.app" level="DEBUG"/>
-    <logger name="org.hibernate.SQL" level="DEBUG"/>
 </configuration>
 ```
+
+> <strong>Production note</strong>: Setting only `maxFileSize` and `maxHistory` without `totalSizeCap` still lets a traffic spike fill the disk before day 30. In Docker/Kubernetes production environments, drop the `FILE` appender altogether and stream structured JSON logs to stdout only.
 
 <strong>Structured JSON logs — native support since Spring Boot 3.4</strong>
 
@@ -545,6 +559,7 @@ class MdcFilter : OncePerRequestFilter() {
 
     companion object {
         const val REQUEST_ID = "requestId"
+        private val SAFE_ID_PATTERN = Regex("^[a-zA-Z0-9._-]{1,64}$")
     }
 
     override fun doFilterInternal(
@@ -552,8 +567,12 @@ class MdcFilter : OncePerRequestFilter() {
         response: HttpServletResponse,
         filterChain: FilterChain
     ) {
-        val requestId = request.getHeader("X-Request-ID")
-            ?: UUID.randomUUID().toString().substring(0, 8)
+        val incoming = request.getHeader("X-Request-ID")
+        val requestId = if (incoming != null && SAFE_ID_PATTERN.matches(incoming)) {
+            incoming
+        } else {
+            UUID.randomUUID().toString().substring(0, 8)
+        }
 
         try {
             MDC.put(REQUEST_ID, requestId)
@@ -566,8 +585,10 @@ class MdcFilter : OncePerRequestFilter() {
 }
 ```
 
-
-> <strong>Note</strong>: MDC handles tracing within a single application. Cross-service distributed tracing (Zipkin, Jaeger, AWS X-Ray) requires infrastructure setup and is out of scope for pre-interview tasks.
+> <strong>Two production pitfalls — header sanitization and `@Async` propagation</strong>:
+> - <strong>Prevent Log Injection</strong>: Accepting an untrusted `X-Request-ID` header without validating characters and length lets callers inject `\r\n` and forge log lines.
+> - <strong>`@Async` and thread-pool propagation</strong>: Because MDC is `ThreadLocal`-backed, worker threads do not inherit it automatically. Copy `MDC.getCopyOfContextMap()` via a custom `TaskDecorator` (or use Micrometer Context Propagation).
+> - <strong>Distributed tracing (Spring Boot 4)</strong>: Once tracing must span services, add Spring Boot 4's official `spring-boot-starter-opentelemetry` (OTLP) for automatic `traceId`/`spanId` MDC correlation. For a pre-interview task, `MdcFilter` is the right scope.
 
 ### 2.4 Sensitive Data Masking
 
@@ -584,7 +605,7 @@ object MaskingUtils {
     }
 
     fun maskPhone(phone: String?): String {
-        if (phone.isNullOrBlank() || phone.length < 4) return "***"
+        if (phone.isNullOrBlank() || phone.length < 7) return "***"
         return phone.substring(0, 3) + "****" + phone.takeLast(4)
     }
 
@@ -600,8 +621,8 @@ At the call site, business logic still works against the raw `member` object —
 ```kotlin
 // Usage
 fun findMemberDetail(memberId: Long): MemberDetailResponse {
-    val member = memberRepository.findById(memberId)
-        .orElseThrow { NotFoundException("Member not found") }
+    val member = memberRepository.findByIdOrNull(memberId)
+        ?: throw NotFoundException("Member not found")
 
     log.info(
         "Member lookup complete: memberId={}, email={}, phone={}",
@@ -616,7 +637,7 @@ fun findMemberDetail(memberId: Long): MemberDetailResponse {
 
 ### 2.5 Aside: Logging Performance Myths
 
-**Myth 1 — String concatenation equals `{}` placeholders**
+<strong>Myth 1 — String concatenation equals `{}` placeholders</strong>
 
 ```kotlin
 // Anti-pattern — concatenation runs even when DEBUG is off
@@ -626,7 +647,7 @@ log.debug("User " + userId + " requested " + itemCount + " items")
 log.debug("User {} requested {} items", userId, itemCount)
 ```
 
-**Myth 2 — `isDebugEnabled()` guards are always needed**
+<strong>Myth 2 — `isDebugEnabled()` guards are always needed</strong>
 
 Guards are only necessary in two situations.
 
@@ -694,6 +715,9 @@ fun registerProduct(...): Long {
 
 <strong>Spring AOP is runtime-proxy based.</strong> When the context starts, Spring wraps each target bean in either a CGLIB subclass (for classes) or a JDK Dynamic Proxy (for interfaces), and hands those proxies — not the originals — to other beans during injection. Method calls that match a Pointcut are intercepted by the proxy, which runs the Advice and then delegates to the original method. This "must go through the proxy" rule is the root cause of the self-invocation trap in §3.4.
 
+> <strong>Note — Spring Boot 4 AOP starter rename</strong>:
+> With Spring Boot 4's modularization, `spring-boot-starter-aop` was renamed to <strong>`spring-boot-starter-aspectj`</strong>. Add `implementation("org.springframework.boot:spring-boot-starter-aspectj")` to use `@Aspect`.
+
 ### 3.1 Filter vs Interceptor vs AOP — Decision Criteria
 
 <strong>All three handle cross-cutting logic, but their application boundaries differ.</strong> Putting logic in the wrong layer creates dependency leaks or loses access to Spring context.
@@ -734,15 +758,15 @@ Decision rules in one line each:
 MDC already stamps the request ID, so `RequestLoggingAspect` only needs to capture method name, URI, and duration on a single line. `[REQUEST]`/`[RESPONSE]`/`[ERROR]` prefixes make grep straightforward.
 
 ```kotlin
+import tools.jackson.databind.json.JsonMapper
+
 @Aspect
 @Component
-class RequestLoggingAspect {
+class RequestLoggingAspect(
+    private val jsonMapper: JsonMapper
+) {
 
     private val log = LoggerFactory.getLogger(javaClass)
-    private val jsonWriter = ObjectMapper().apply {
-        registerModule(JavaTimeModule())
-        configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false)
-    }
 
     @Pointcut("within(@org.springframework.web.bind.annotation.RestController *)")
     fun restController() {}
@@ -757,32 +781,43 @@ class RequestLoggingAspect {
 
         if (log.isDebugEnabled) {
             val args = joinPoint.args.filterNotNull()
-                .filter { it !is HttpServletRequest && it !is HttpServletResponse }
+                .filter {
+                    it !is HttpServletRequest &&
+                        it !is HttpServletResponse &&
+                        it !is MultipartFile &&
+                        it !is InputStream &&
+                        it !is BindingResult
+                }
             if (args.isNotEmpty()) log.debug("[REQUEST BODY] {}", toJson(args))
         }
 
-        val startTime = System.currentTimeMillis()
+        val startNanos = System.nanoTime()
 
         return try {
             val result = joinPoint.proceed()
-            val duration = System.currentTimeMillis() - startTime
-            log.info("[RESPONSE] {} {} - {}ms", request?.method, request?.requestURI, duration)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.info("[RESPONSE] {} {} - {}ms", request?.method, request?.requestURI, durationMs)
             if (log.isDebugEnabled && result != null) log.debug("[RESPONSE BODY] {}", toJson(result))
             result
         } catch (e: Exception) {
-            val duration = System.currentTimeMillis() - startTime
-            log.error("[ERROR] {} {} - {}ms - {}", request?.method, request?.requestURI, duration, e.message)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.error("[ERROR] {} {} - {}ms - {}", request?.method, request?.requestURI, durationMs, e.message)
             throw e
         }
     }
 
     private fun toJson(obj: Any): String = try {
-        jsonWriter.writeValueAsString(obj)
+        jsonMapper.writeValueAsString(obj).take(500)
     } catch (e: Exception) {
-        obj.toString()
+        obj.toString().take(500)
     }
 }
 ```
+
+> <strong>Three production caveats</strong>:
+> - <strong>Inject Jackson 3 `JsonMapper`</strong>: Spring Boot 4 defaults to immutable Jackson 3 `JsonMapper` (with `JavaTimeModule` built in). Inject the Spring-managed bean instead of calling `ObjectMapper()`.
+> - <strong>PII leaks and huge payloads</strong>: Dumping raw `joinPoint.args` and `result` writes passwords, emails, and phone numbers straight to DEBUG logs. Exclude auth/payment endpoints from body logging and cap serialized output with `.take(500)`.
+> - <strong>Duplicate error logs with `GlobalExceptionHandler`</strong>: If `GlobalExceptionHandler` (Part 1) already logs exceptions, catching and logging `ERROR` here logs every failure twice. Keep error-logging ownership in one place.
 
 
 ### 3.3 Execution Time Aspect
@@ -806,20 +841,22 @@ class ExecutionTimeAspect {
     fun measureExecutionTime(joinPoint: ProceedingJoinPoint): Any? {
         val className = joinPoint.target.javaClass.simpleName
         val methodName = joinPoint.signature.name
-        val startTime = System.currentTimeMillis()
+        val startNanos = System.nanoTime()
 
         return try {
             joinPoint.proceed()
         } finally {
-            val duration = System.currentTimeMillis() - startTime
-            log.info("[EXECUTION TIME] {}.{} - {}ms", className, methodName, duration)
-            if (duration > 1000) {
-                log.warn("[SLOW EXECUTION] {}.{} took {}ms", className, methodName, duration)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.info("[EXECUTION TIME] {}.{} - {}ms", className, methodName, durationMs)
+            if (durationMs > 1000) {
+                log.warn("[SLOW EXECUTION] {}.{} took {}ms", className, methodName, durationMs)
             }
         }
     }
 }
 ```
+
+> <strong>Note</strong>: Measure elapsed time with a monotonic clock (`System.nanoTime()` or Kotlin `TimeSource.Monotonic`) rather than `System.currentTimeMillis()`. Wall-clock time can jump backward during NTP sync and report negative durations.
 
 ```kotlin
 // Usage
@@ -878,7 +915,7 @@ class RetryAspect {
 }
 ```
 
-**The self-invocation trap — this is a common interview question**
+<strong>The self-invocation trap — this is a common interview question</strong>
 
 <strong>Spring AOP is proxy-based.</strong> When a method calls another method on the same class, it bypasses the proxy, so the advice never fires.
 
@@ -905,7 +942,15 @@ Three workarounds:
 | `AopContext.currentProxy()` | `(AopContext.currentProxy() as ExternalApiService).callApi()` | No — pollutes code |
 | Self-injection | `@Autowired private lateinit var self: ExternalApiService` | Use with care (same pattern as `@Transactional`) |
 
-In production code, prefer Spring Retry (`@Retryable`) or Resilience4j over a hand-rolled `RetryAspect` — they provide exception-type filtering, backoff strategies, and Circuit Breaker integration out of the box.
+In production, prefer built-in framework support or battle-tested resilience libraries over a hand-rolled `RetryAspect`:
+
+- <strong>Spring Boot 4 (Spring Framework 7) native `@Retryable`</strong>: Core Spring now includes built-in resilience with no external `spring-retry` dependency. Enable `@EnableResilientMethods` and annotate methods with `org.springframework.resilience.annotation.Retryable(includes = [IOException::class], maxRetries = 3, delay = 1000)`.
+- <strong>Resilience4j</strong>: Choose Resilience4j when external calls also need Circuit Breaker, Rate Limiter, or Bulkhead composition.
+
+> <strong>Three production retry rules</strong>:
+> - <strong>Retry transient failures only</strong>: Catching blanket `Exception` retries non-recoverable `400 Bad Request` or domain validation errors. Restrict retries to timeouts and transient `5xx` failures.
+> - <strong>Verify idempotency</strong>: Only retry read calls or writes backed by an idempotency key — blindly retrying a payment creation call causes double charges.
+> - <strong>Watch Aspect `@Order` with `@Transactional`</strong>: When combining retry and transactions, place the retry Aspect *outside* the transaction boundary so each retry opens a fresh transaction after rollback.
 
 ### 3.5 Aside: Transaction Logging Aspect and `@Transactional` Limits
 
@@ -953,7 +998,7 @@ class TransactionLoggingAspect {
 - <strong>AOP for cross-cutting only</strong> — logging, execution timing, and retry are the right targets. Business branching in AOP produces code that cannot be traced or debugged.
 - <strong>Self-invocation is a proxy question</strong> — the answer is always "the call bypasses the proxy." The fix is to extract the behavior into a separate Spring bean.
 
-The next parts cover authentication/authorization, validation, and back-end performance topics. The observability layer established here — structured logging, request tracing, and aspect-based instrumentation — makes the performance and security arguments much more credible when they arrive.
+Part 4 moves into Performance & Optimization — N+1 queries, pagination, caching, and connection pools. The observability baseline built here lets you prove every optimization with numbers rather than guesses.
 
 ---
 
@@ -962,7 +1007,7 @@ The next parts cover authentication/authorization, validation, and back-end perf
 ### Pre-Submission Quick Checklist
 
 - [ ] Is Swagger UI reachable at `/swagger-ui.html`?
-- [ ] If using Spring Security, are `/swagger-ui/**` and `/v3/api-docs/**` permitted?
+- [ ] If using Spring Security, are `/swagger-ui/**` and `/v3/api-docs/**` permitted, and is Swagger disabled in `prod`?
 - [ ] Do logs include a request ID for tracing?
 - [ ] Are sensitive fields (passwords, card numbers, etc.) masked before logging?
 - [ ] Are log levels used correctly across ERROR / WARN / INFO / DEBUG?

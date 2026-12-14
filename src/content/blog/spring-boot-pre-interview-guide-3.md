@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 3편: Documentation & AOP — Spring Boot 4 · Kotlin 2.3 Swagger·MDC·Aspect 운용 기준"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 Swagger/SpringDoc 운용 기준, MDC 기반 요청 추적과 민감 정보 마스킹, AOP로 횡단 관심사를 분리하는 방법까지 — 사전과제에서 가점과 감점이 갈리는 문서화·로깅·AOP 영역을 평가자 시점으로 한 편에 정리한 시리즈 3편."
 pubDate: 2026-01-13T10:00:00+09:00
+updatedDate: 2026-12-14T23:45:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -73,13 +74,13 @@ flowchart LR
 
 SpringDoc은 Spring Boot 메이저 버전에 따라 별도 라인으로 배포된다. 과제 환경의 Spring Boot 버전을 먼저 확인하고 거기에 맞춰 잡는다.
 
-| Spring Boot | SpringDoc 라인 | 최신 버전 (2026-05) | 비고 |
-|-------------|---------------|--------------------|------|
-| 4.x | `3.x` | <strong>3.0.3</strong> | Java 17+, Jakarta EE 9, OpenAPI 3.1 지원 |
-| 3.x (LTS) | `2.x` | <strong>2.8.17</strong> | 2.8.7부터 BOM 제공, 여전히 활발히 유지보수 |
+| Spring Boot | SpringDoc 라인 | 권장 버전 (2026 기준) | 비고 |
+|-------------|---------------|----------------------|------|
+| 4.x | `3.x` | <strong>3.0.x (3.0.3+)</strong> | Java 17+, Jakarta EE 11, OpenAPI 3.1 지원 |
+| 3.x (LTS) | `2.x` | <strong>2.8.x (2.8.17+)</strong> | 2.8.7부터 BOM 제공, 여전히 활발히 유지보수 |
 | 2.x | `1.x` | 1.8.0 | 레거시 — 신규 과제에서 만날 일은 거의 없음 |
 
-**의존성 추가 (Kotlin DSL)**
+<strong>의존성 추가 (Kotlin DSL)</strong>
 
 ```kotlin
 // build.gradle.kts
@@ -117,7 +118,7 @@ dependencies {
 
 > <strong>참고</strong>: WebFlux 환경이라면 `springdoc-openapi-starter-webflux-ui`로 교체한다. artifact 이름만 바뀔 뿐 같은 라인의 같은 버전을 그대로 쓴다.
 
-**application.yml 주요 옵션**
+<strong>application.yml 주요 옵션</strong>
 
 | 설정 | 설명 | 기본값 |
 |------|------|--------|
@@ -138,7 +139,7 @@ springdoc:
   default-produces-media-type: application/json
 ```
 
-**OpenApiConfig (Kotlin)**
+<strong>OpenApiConfig (Kotlin)</strong>
 
 API의 메타데이터(제목·버전·연락처·서버 URL)를 한 곳에 모아 두는 빈이다. 시작 시 컨테이너에 등록되면 SpringDoc이 자동으로 픽업해 OpenAPI 스펙에 박는다. 별도 설정이 없어도 SpringDoc은 동작하지만, 평가자가 Swagger UI를 열었을 때 비어 있는 제목·버전을 보면 "기본만 켜뒀다"는 인상을 주므로 이 빈 한 짝은 박아 두는 게 좋다.
 
@@ -172,7 +173,7 @@ class OpenApiConfig {
 | 파라미터 | 경로 변수에만 `@Parameter` | 모든 쿼리 파라미터 상세 기술 |
 | DTO 필드 | 클래스 레벨 `@Schema(description)` | 모든 필드 `@Schema(example, minimum, maxLength)` |
 
-**Controller 예시 (Kotlin)**
+<strong>Controller 예시 (Kotlin)</strong>
 
 위 표의 "최소" 컬럼을 그대로 적용한 모습이다. 클래스에 `@Tag` 한 번, 메서드마다 `@Operation(summary)`와 핵심 `@ApiResponse` 두세 개, 경로 변수에는 `@Parameter`를 한 줄씩만 붙인다. 이만큼이면 Swagger UI에서 그룹·요약·응답 코드까지 깔끔하게 보인다.
 
@@ -202,14 +203,14 @@ class ProductController(private val productService: ProductService) {
     )
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    fun registerProduct(@RequestBody request: RegisterProductRequest): CommonResponse<Long> {
-        return CommonResponse.success(productService.registerProduct(request))
+    fun registerProduct(@Valid @RequestBody request: RegisterProductRequest): CommonResponse<Long> {
+        return CommonResponse.success(productService.registerProduct(request.toCommand()))
     }
 }
 ```
 
 
-**Request DTO — 가격 타입 트레이드오프**
+<strong>Request DTO — 가격 타입 트레이드오프</strong>
 
 가격 필드 타입은 과제 상황에 따라 선택하면 된다.
 
@@ -297,6 +298,19 @@ class OpenApiConfig {
 
 </details>
 
+> <strong>주의 — 운영(`prod`) 환경에서는 Swagger를 반드시 끈다</strong>:
+> `SecurityConfig`에 Swagger 경로를 `permitAll()`로 열어 둔 채 운영에 배포하면 내부 API 스펙 전체가 외부에 노출된다.
+> `application-prod.yml`에 아래 두 줄을 넣어 운영 프로파일에서 스펙과 UI를 함께 비활성화한다(필요 시 `OpenApiConfig`에도 `@Profile("!prod")`를 붙인다).
+
+```yaml
+# application-prod.yml
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+```
+
 ### 1.4 참고: SpringDoc vs REST Docs — 선택 기준
 
 <strong>과제는 SpringDoc이 정답이다.</strong> 설정이 간단하고 평가자가 Try it out으로 바로 API를 테스트할 수 있다.
@@ -315,7 +329,7 @@ REST Docs는 테스트를 통과해야만 문서가 생성되므로 코드-문�
 <details>
 <summary><strong>More detail — REST Docs 의존성·테스트 코드·AsciiDoc 템플릿</strong></summary>
 
-**의존성 추가 (build.gradle.kts)**
+<strong>의존성 추가 (build.gradle.kts)</strong>
 
 ```kotlin
 plugins {
@@ -347,7 +361,7 @@ tasks.register<Copy>("copyDocument") {
 tasks.build { dependsOn("copyDocument") }
 ```
 
-**테스트 코드 (Kotlin)**
+<strong>테스트 코드 (Kotlin)</strong>
 
 ```kotlin
 @WebMvcTest(ProductController::class)
@@ -382,7 +396,7 @@ class ProductControllerDocsTest {
 }
 ```
 
-**AsciiDoc 템플릿 (src/docs/asciidoc/index.adoc)**
+<strong>AsciiDoc 템플릿 (src/docs/asciidoc/index.adoc)</strong>
 
 ```asciidoc
 = Product API 문서
@@ -425,13 +439,18 @@ logging:
 
 `logback-spring.xml`은 프로파일 분기와 파일 롤링 정책이 필요할 때 사용한다.
 
-설계 의도는 세 가지다. <strong>(1)</strong> `<springProfile>`로 local/prod 환경별 로그 레벨을 분리해 운영 환경에서 DEBUG 노이즈를 차단한다. <strong>(2)</strong> `CONSOLE` appender는 stdout으로 흘려보내 컨테이너 로그 수집기(Docker/Kubernetes)가 받아 처리하게 한다. <strong>(3)</strong> `FILE` appender는 100MB 단위로 회전하고 30일치만 보관해 디스크 폭주를 막는다. 운영에서 흔히 마주치는 두 가지 사고(과다 로그·디스크 풀)를 설정 시점에 미리 차단하는 구조다.
+설계 의도는 세 가지다.
+<strong>(1)</strong> `<springProfile>`로 local/prod 환경별 로그 레벨과 패키지 로거를 분리해 운영에서 DEBUG 노이즈를 차단한다.
+<strong>(2)</strong> `CONSOLE` appender는 stdout으로 흘려보내 컨테이너 로그 수집기(Docker/Kubernetes)가 받아 처리하게 한다.
+<strong>(3)</strong> `FILE` appender는 100MB 단위로 회전하고 30일 보관 + 총 3GB 상한(`totalSizeCap`)을 걸어 디스크 폭주를 막는다.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration>
     <springProfile name="local">
         <property name="LOG_LEVEL" value="DEBUG"/>
+        <logger name="com.example.app" level="DEBUG"/>
+        <logger name="org.hibernate.SQL" level="DEBUG"/>
     </springProfile>
     <springProfile name="prod">
         <property name="LOG_LEVEL" value="INFO"/>
@@ -445,12 +464,11 @@ logging:
 
     <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>logs/application.log</file>
-        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <fileNamePattern>logs/application.%d{yyyy-MM-dd}.%i.log</fileNamePattern>
-            <timeBasedFileNamingAndTriggeringPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP">
-                <maxFileSize>100MB</maxFileSize>
-            </timeBasedFileNamingAndTriggeringPolicy>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>logs/application.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>100MB</maxFileSize>
             <maxHistory>30</maxHistory>
+            <totalSizeCap>3GB</totalSizeCap>
         </rollingPolicy>
         <encoder>
             <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] [%X{requestId}] %-5level %logger{36} - %msg%n</pattern>
@@ -461,11 +479,11 @@ logging:
         <appender-ref ref="CONSOLE"/>
         <appender-ref ref="FILE"/>
     </root>
-
-    <logger name="com.example.app" level="DEBUG"/>
-    <logger name="org.hibernate.SQL" level="DEBUG"/>
 </configuration>
 ```
+
+> <strong>실무 주의</strong>: `maxFileSize`와 `maxHistory`만 설정하고 `totalSizeCap`을 빼면 하루에 수십 GB가 쌓여도 30일 전에는 삭제되지 않는다.
+> 또한 실제 Docker/Kubernetes 운영 환경에서는 컨테이너 로컬 디스크에 파일을 남기지 않고 `FILE` appender를 빼고 stdout JSON 로그만 수집하는 구성이 표준이다.
 
 <strong>JSON 구조화 로그 — Spring Boot 3.4+ 네이티브 지원</strong>
 
@@ -561,6 +579,7 @@ class MdcFilter : OncePerRequestFilter() {
 
     companion object {
         const val REQUEST_ID = "requestId"
+        private val SAFE_ID_PATTERN = Regex("^[a-zA-Z0-9._-]{1,64}$")
     }
 
     override fun doFilterInternal(
@@ -568,8 +587,12 @@ class MdcFilter : OncePerRequestFilter() {
         response: HttpServletResponse,
         filterChain: FilterChain
     ) {
-        val requestId = request.getHeader("X-Request-ID")
-            ?: UUID.randomUUID().toString().substring(0, 8)
+        val incoming = request.getHeader("X-Request-ID")
+        val requestId = if (incoming != null && SAFE_ID_PATTERN.matches(incoming)) {
+            incoming
+        } else {
+            UUID.randomUUID().toString().substring(0, 8)
+        }
 
         try {
             MDC.put(REQUEST_ID, requestId)
@@ -582,8 +605,11 @@ class MdcFilter : OncePerRequestFilter() {
 }
 ```
 
-
-> <strong>참고</strong>: MDC는 단일 앱 요청 추적용이다. Zipkin·Jaeger 같은 분산 추적 시스템은 인프라 설정이 필요해 과제 범위를 벗어난다.
+> <strong>실무 함정 2가지 — 외부 헤더 검증과 `@Async` 스레드 전파</strong>:
+> - <strong>Log Injection 방지</strong>: 클라이언트가 보낸 `X-Request-ID`에 개행 문자(`\r\n`)가 섞여 있으면 로그 줄을 위조할 수 있으므로 허용 문자·길이 검증 후 MDC에 넣는다.
+> - <strong>`@Async`·별도 스레드 풀 전파</strong>: MDC는 `ThreadLocal` 기반이라 `@Async` 자식 스레드로 자동 복사되지 않는다. 비동기 작업에서도 `requestId`를 이어받으려면 `TaskDecorator`에서 `MDC.getCopyOfContextMap()`을 복사해 넘겨야 한다.
+> - <strong>분산 추적 확장 (Spring Boot 4)</strong>: 여러 서비스에 걸친 추적이 필요하면 `spring-boot-starter-opentelemetry`(OTLP)로 `traceId`/`spanId`를 MDC와 자동 상관시킨다.
+>   단, 인프라가 필요하므로 사전과제 범위에서는 `MdcFilter`로 충분하다.
 
 ### 2.4 민감 정보 마스킹
 
@@ -600,7 +626,7 @@ object MaskingUtils {
     }
 
     fun maskPhone(phone: String?): String {
-        if (phone.isNullOrBlank() || phone.length < 4) return "***"
+        if (phone.isNullOrBlank() || phone.length < 7) return "***"
         return phone.substring(0, 3) + "****" + phone.takeLast(4)
     }
 
@@ -616,8 +642,8 @@ object MaskingUtils {
 ```kotlin
 // 사용 예시
 fun findMemberDetail(memberId: Long): MemberDetailResponse {
-    val member = memberRepository.findById(memberId)
-        .orElseThrow { NotFoundException("회원을 찾을 수 없습니다") }
+    val member = memberRepository.findByIdOrNull(memberId)
+        ?: throw NotFoundException("회원을 찾을 수 없습니다")
 
     log.info(
         "회원 조회 완료: memberId={}, email={}, phone={}",
@@ -632,7 +658,7 @@ fun findMemberDetail(memberId: Long): MemberDetailResponse {
 
 ### 2.5 참고: 로깅 성능 미신과 진실
 
-**미신 1 — 문자열 연결은 `{}` 플레이스홀더와 같다**
+<strong>미신 1 — 문자열 연결은 `{}` 플레이스홀더와 같다</strong>
 
 ```kotlin
 // 안티패턴 — DEBUG가 꺼져 있어도 문자열 연결이 실행됨
@@ -642,7 +668,7 @@ log.debug("User " + userId + " requested " + itemCount + " items")
 log.debug("User {} requested {} items", userId, itemCount)
 ```
 
-**미신 2 — `isDebugEnabled()` 체크는 항상 필요하다**
+<strong>미신 2 — `isDebugEnabled()` 체크는 항상 필요하다</strong>
 
 `isDebugEnabled()` 체크가 필요한 경우는 두 가지뿐이다.
 
@@ -710,6 +736,9 @@ fun registerProduct(...): Long {
 
 <strong>스프링 AOP는 런타임 프록시 기반이다.</strong> 컨텍스트가 뜰 때 CGLIB(클래스) 또는 JDK Dynamic Proxy(인터페이스)로 대상 빈을 감싼 객체를 만들고, 다른 빈에 주입할 때 원본 대신 이 프록시를 넘긴다. Pointcut에 매칭되는 메서드 호출은 프록시가 가로채 Advice를 실행한 뒤 원본 메서드로 위임한다. 이 "프록시를 거쳐야만 동작한다"는 사실이 3.4절 self-invocation 함정의 근원이 된다.
 
+> <strong>참고 — Spring Boot 4 AOP 스타터 이름 변경</strong>:
+> Spring Boot 4의 모듈화로 기존 `spring-boot-starter-aop`가 <strong>`spring-boot-starter-aspectj`</strong>로 바뀌었다. `@Aspect`를 쓰려면 `implementation("org.springframework.boot:spring-boot-starter-aspectj")`를 추가한다.
+
 ### 3.1 Filter vs Interceptor vs AOP — 선택 기준
 
 <strong>셋 다 횡단 처리 도구지만 적용 경계가 다르다.</strong> 잘못된 계층에 로직을 두면 의존성이 섞이거나 스프링 컨텍스트에 접근하지 못한다.
@@ -740,7 +769,7 @@ flowchart TB
 | <strong>Interceptor</strong> | Spring MVC | Controller 전/후 | 권한 체크, 로깅, 공통 응답 헤더 |
 | <strong>AOP</strong> | Spring Bean | 메서드 실행 전/후 | 트랜잭션, 실행 시간 측정, 재시도 |
 
-**선택 기준 한 줄씩:**
+<strong>선택 기준 한 줄씩:</strong>
 - HTTP 요청/응답 자체를 다룬다면 → Filter
 - Controller 진입 전/후 처리라면 → Interceptor
 - Service/Repository 등 비즈니스 로직이라면 → AOP
@@ -750,15 +779,15 @@ flowchart TB
 MDC가 requestId를 이미 처리하므로 `RequestLoggingAspect`는 메서드명·URI·duration을 한 줄로 모으는 역할만 담당한다. `[REQUEST]`/`[RESPONSE]`/`[ERROR]` 접두사를 붙이면 grep으로 빠르게 묶어볼 수 있다.
 
 ```kotlin
+import tools.jackson.databind.json.JsonMapper
+
 @Aspect
 @Component
-class RequestLoggingAspect {
+class RequestLoggingAspect(
+    private val jsonMapper: JsonMapper
+) {
 
     private val log = LoggerFactory.getLogger(javaClass)
-    private val jsonWriter = ObjectMapper().apply {
-        registerModule(JavaTimeModule())
-        configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false)
-    }
 
     @Pointcut("within(@org.springframework.web.bind.annotation.RestController *)")
     fun restController() {}
@@ -773,32 +802,43 @@ class RequestLoggingAspect {
 
         if (log.isDebugEnabled) {
             val args = joinPoint.args.filterNotNull()
-                .filter { it !is HttpServletRequest && it !is HttpServletResponse }
+                .filter {
+                    it !is HttpServletRequest &&
+                        it !is HttpServletResponse &&
+                        it !is MultipartFile &&
+                        it !is InputStream &&
+                        it !is BindingResult
+                }
             if (args.isNotEmpty()) log.debug("[REQUEST BODY] {}", toJson(args))
         }
 
-        val startTime = System.currentTimeMillis()
+        val startNanos = System.nanoTime()
 
         return try {
             val result = joinPoint.proceed()
-            val duration = System.currentTimeMillis() - startTime
-            log.info("[RESPONSE] {} {} - {}ms", request?.method, request?.requestURI, duration)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.info("[RESPONSE] {} {} - {}ms", request?.method, request?.requestURI, durationMs)
             if (log.isDebugEnabled && result != null) log.debug("[RESPONSE BODY] {}", toJson(result))
             result
         } catch (e: Exception) {
-            val duration = System.currentTimeMillis() - startTime
-            log.error("[ERROR] {} {} - {}ms - {}", request?.method, request?.requestURI, duration, e.message)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.error("[ERROR] {} {} - {}ms - {}", request?.method, request?.requestURI, durationMs, e.message)
             throw e
         }
     }
 
     private fun toJson(obj: Any): String = try {
-        jsonWriter.writeValueAsString(obj)
+        jsonMapper.writeValueAsString(obj).take(500)
     } catch (e: Exception) {
-        obj.toString()
+        obj.toString().take(500)
     }
 }
 ```
+
+> <strong>실무 주의 3가지</strong>:
+> - <strong>Jackson 3 `JsonMapper` 주입</strong>: Spring Boot 4 기본 직렬화기는 불변 Jackson 3 `JsonMapper`(`JavaTimeModule` 기본 내장)다. `ObjectMapper()`를 직접 `new`하지 말고 Spring이 관리하는 빈을 주입받는다.
+> - <strong>민감 정보·대용량 바디 주의</strong>: `joinPoint.args`와 `result`를 통째로 직렬화하면 비밀번호·이메일·전화번호가 DEBUG 로그에 그대로 찍힌다. 인증·결제 엔드포인트는 별도 어노테이션으로 바디 로깅에서 제외하고, `.take(500)`으로 응답 크기를 제한한다.
+> - <strong>`GlobalExceptionHandler` 중복 로그 주의</strong>: 1편의 `GlobalExceptionHandler`에서도 예외를 로깅한다면 `RequestLoggingAspect`의 `catch`와 합쳐 같은 에러가 두 번 찍힐 수 있다. 에러 로깅 책임은 한 곳(보통 ExceptionHandler)으로 모은다.
 
 
 ### 3.3 실행 시간 측정 Aspect
@@ -822,20 +862,23 @@ class ExecutionTimeAspect {
     fun measureExecutionTime(joinPoint: ProceedingJoinPoint): Any? {
         val className = joinPoint.target.javaClass.simpleName
         val methodName = joinPoint.signature.name
-        val startTime = System.currentTimeMillis()
+        val startNanos = System.nanoTime()
 
         return try {
             joinPoint.proceed()
         } finally {
-            val duration = System.currentTimeMillis() - startTime
-            log.info("[EXECUTION TIME] {}.{} - {}ms", className, methodName, duration)
-            if (duration > 1000) {
-                log.warn("[SLOW EXECUTION] {}.{} took {}ms", className, methodName, duration)
+            val durationMs = (System.nanoTime() - startNanos) / 1_000_000
+            log.info("[EXECUTION TIME] {}.{} - {}ms", className, methodName, durationMs)
+            if (durationMs > 1000) {
+                log.warn("[SLOW EXECUTION] {}.{} took {}ms", className, methodName, durationMs)
             }
         }
     }
 }
 ```
+
+> <strong>참고</strong>: 경과 시간 측정에는 `System.currentTimeMillis()` 대신 단조 시계인 `System.nanoTime()`이나 Kotlin `TimeSource.Monotonic`을 쓴다.
+> 벽시계(`currentTimeMillis`)는 NTP 동기화 시 뒤로 점프해 음수 duration이 나올 수 있다.
 
 ```kotlin
 // 사용 예시
@@ -894,7 +937,7 @@ class RetryAspect {
 }
 ```
 
-**self-invocation 함정 — 반드시 알아야 한다**
+<strong>self-invocation 함정 — 반드시 알아야 한다</strong>
 
 <strong>AOP는 스프링 프록시 기반이다.</strong> 같은 클래스 안에서 메서드를 직접 호출하면 프록시를 거치지 않아 AOP가 붙지 않는다.
 
@@ -921,7 +964,16 @@ class ExternalApiService {
 | `AopContext.currentProxy()` 사용 | `(AopContext.currentProxy() as ExternalApiService).callApi()` | ❌ 코드 오염 |
 | Self-injection | `@Autowired private lateinit var self: ExternalApiService` | ⚠️ 트랜잭션 패턴과 동일 |
 
-실무에서는 Spring Retry(`@Retryable`)나 Resilience4j를 쓰는 편이 낫다. 커스텀 `RetryAspect`보다 예외 타입 필터링, 백오프 전략, Circuit Breaker 통합이 훨씬 견고하다.
+실무에서는 커스텀 `RetryAspect` 대신 프레임워크 내장 기능이나 검증된 라이브러리를 쓴다.
+
+- <strong>Spring Boot 4 (Spring Framework 7) 네이티브 `@Retryable`</strong>: 외부 `spring-retry` 없이 코어에 기본 내장됐다.
+  `@EnableResilientMethods`를 켜고 `org.springframework.resilience.annotation.Retryable(includes = [IOException::class], maxRetries = 3, delay = 1000)`을 붙인다.
+- <strong>Resilience4j</strong>: 재시도에 더해 Circuit Breaker, Rate Limiter, Bulkhead까지 조합해야 하는 외부 연동이라면 Resilience4j를 선택한다.
+
+> <strong>실전 재시도 3대 원칙</strong>:
+> - <strong>일시적 예외만 재시도</strong>: 위 예제처럼 `catch (e: Exception)`으로 모든 예외를 잡으면 `400 Bad Request`나 비즈니스 예외까지 3번 반복 호출한다. 타임아웃·일시적 `5xx`처럼 복구 가능한 예외만 대상으로 좁힌다.
+> - <strong>멱등성(Idempotency) 확인</strong>: 조회(`GET`)나 멱등 키가 있는 요청만 재시도한다. 멱등성이 없는 결제·주문 생성 API를 무작정 재시도하면 이중 결제 사고로 이어진다.
+> - <strong>`@Transactional`과 Aspect 순서(`@Order`)</strong>: 재시도와 트랜잭션을 함께 쓸 때는 재시도 Aspect가 트랜잭션 *바깥*에서 돌아야 롤백된 트랜잭션을 새로 열 수 있다.
 
 ### 3.5 참고: 트랜잭션 로깅 Aspect와 `@Transactional` 한계
 
@@ -969,7 +1021,7 @@ class TransactionLoggingAspect {
 - <strong>AOP는 로깅·시간 측정·재시도에만 쓴다</strong> — 비즈니스 로직 분기에 AOP를 쓰면 코드가 어디서 실행되는지 추적이 불가능해진다.
 - <strong>self-invocation은 면접 단골 질문이다</strong> — "AOP가 왜 안 붙나요?"의 답은 프록시 패턴 이해다. 해결책은 의존성을 다른 빈으로 분리하는 것이다.
 
-다음 편에서는 인증·인가, Validation, N+1·캐싱 같은 후반부 평가 포인트를 다룬다. 운용·관측 기반이 탄탄하면 그 위의 성능·보안 포인트가 더 설득력 있게 전달된다.
+다음 편(4편)에서는 N+1·페이징·캐싱·커넥션 풀 같은 성능 최적화 포인트를 다룬다. 운용·관측 기반이 탄탄하면 성능 병목을 수치로 검증하고 개선하는 과정이 훨씬 설득력 있게 전달된다.
 
 ---
 
@@ -978,7 +1030,7 @@ class TransactionLoggingAspect {
 ### 사전과제 제출 직전 Quick Checklist
 
 - [ ] Swagger UI가 접속 가능한가? (`/swagger-ui.html`)
-- [ ] Security 환경이면 `/swagger-ui/**`, `/v3/api-docs/**` 경로를 허용했는가?
+- [ ] Security 환경이면 `/swagger-ui/**`, `/v3/api-docs/**` 경로를 허용하고, `prod` 프로파일에서는 Swagger를 비활성화했는가?
 - [ ] 로그에 요청 ID가 포함되어 추적 가능한가?
 - [ ] 민감 정보(비밀번호, 카드번호 등)가 로그에 노출되지 않는가?
 - [ ] 적절한 로그 레벨을 사용하고 있는가? (ERROR/WARN/INFO/DEBUG 혼용)
