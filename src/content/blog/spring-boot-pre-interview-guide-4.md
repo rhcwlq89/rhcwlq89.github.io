@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 4편: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1·페이지네이션·캐싱·QueryDSL"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 N+1 문제를 잡는 세 가지 도구(Fetch Join·@EntityGraph·@BatchSize)의 트레이드오프, Page/Slice/Cursor 중 언제 무엇을 쓸지, Caffeine과 Redis 중 어떤 캐시를 고를지, QueryDSL 동적 쿼리와 Projection 적용 기준까지 — 성능 최적화 영역에서 가점과 감점이 갈리는 포인트만 평가자 시점으로 정리했다."
 pubDate: 2026-01-15T10:00:00+09:00
+updatedDate: 2026-12-14T23:55:00+09:00
 tags:
   - Spring Boot
   - JPA
@@ -96,7 +97,7 @@ kotlin-jpa 플러그인이 JPA Entity에 no-arg 생성자를 자동으로 합성
 
 그런데 LAZY로 설정해도 N+1이 터지는 시나리오가 두 가지 있다.
 
-**시나리오 1 — @ManyToOne·@OneToOne 기본값이 EAGER**
+<strong>시나리오 1 — @ManyToOne·@OneToOne 기본값이 EAGER</strong>
 
 JPA 스펙에서 `@ManyToOne`, `@OneToOne`의 기본 fetch 전략은 `EAGER`다. 명시적으로 LAZY를 선언하지 않으면 부모 로딩 시 연관 Entity가 항상 따라온다.
 
@@ -113,7 +114,7 @@ class Order(
 )
 ```
 
-**시나리오 2 — JPQL에서는 EAGER도 N+1**
+<strong>시나리오 2 — JPQL에서는 EAGER도 N+1</strong>
 
 연관관계가 EAGER라도 JPQL이 JOIN을 자동으로 넣지 않는다. JPQL은 쿼리를 그대로 실행한 뒤 EAGER 설정을 보고 추가 쿼리를 발사한다. 결국 1 + N이다.
 
@@ -124,6 +125,10 @@ fun findAll(): List<Order>
 // → SELECT * FROM orders
 // → SELECT * FROM member WHERE id = ? (EAGER라서 N번 추가)
 ```
+
+> <strong>실무 필수 설정 — OSIV(`spring.jpa.open-in-view: false`)</strong>:
+> Spring Boot 기본값은 `open-in-view: true`다. 이 상태에서는 컨트롤러·JSON 직렬화·외부 API 호출이 끝날 때까지 DB 커넥션을 쥐고 있어 트래픽이 몰리면 커넥션 풀(HikariCP)이 고갈된다.
+> `application.yml`에 `spring.jpa.open-in-view: false`를 명시하고, `@Transactional(readOnly = true)` 서비스 계층 안에서 DTO 변환까지 끝내야 LAZY 누락을 개발 중에 즉시 잡아낸다.
 
 ---
 
@@ -143,7 +148,10 @@ interface OrderRepository : JpaRepository<Order, Long> {
 }
 ```
 
-> <strong>주의</strong>: 컬렉션 Fetch Join + 페이징은 Hibernate가 경고를 남긴다. 전체 데이터를 메모리에 올린 뒤 페이징하므로 OOM 위험이 있다.
+> <strong>주의 — `ToOne` vs `ToMany` 구분</strong>:
+> 페이징이 깨지는 건 <strong>`@OneToMany` 컬렉션 Fetch Join</strong>이다. 전체 데이터를 메모리에 올린 뒤 페이징하므로 OOM 위험이 있다.
+> 반면 `@ManyToOne`·`@OneToOne`(`ToOne`) Fetch Join은 행 수가 늘어나지 않아 `Pageable`과 함께 써도 안전하다(3.4절 `JOIN FETCH p.category`가 그 예다).
+> 참고로 Hibernate 6/7부터는 JPQL에 `DISTINCT`를 빼도 엔티티 참조 중복 제거를 자동으로 처리한다.
 
 왜 뻥튀기가 되는가? Order 1개에 OrderItem 3개면 JOIN 결과는 3행이다. 여기서 페이징하면 "Order 기준 10개"가 아니라 "행 기준 10개"가 잘린다.
 
@@ -239,9 +247,13 @@ SELECT * FROM order_item WHERE order_id IN (1, 2, 3, ..., 10);
 
 | 방식 | 특징 | 과제 권장 여부 |
 |------|------|--------------|
-| `Page<T>` 직접 반환 | Spring 표준, sort·pageable 메타 포함 | 충분 |
-| `CommonResponse<Page<T>>` | 일관된 응답 형식 | 1편에서 CommonResponse를 쓴다면 적합 |
-| 커스텀 PageResponse | 필요한 필드만 선택 | 선택 사항 |
+| `Page<T>` 직접 반환 | Spring 표준, `PageImpl` 직접 직렬화 경고 주의 | `via-dto` 설정 시 충분 |
+| `CommonResponse<PageResponse<T>>` | 일관된 응답 형식 + 안정적인 JSON 스키마 | 1편 `CommonResponse` 사용 시 권장 |
+| 커스텀 `PageResponse` | 필요한 필드만 선택, 직렬화 스펙 고정 | 실무·과제 모두 권장 |
+
+> <strong>참고 — Spring Data 3.3+ / Boot 4 `Page<T>` 직렬화</strong>:
+> `Page<T>`(`PageImpl`)를 컨트롤러에서 그대로 반환하면 내부 구현에 묶여 직렬화 경고가 뜬다.
+> `application.yml`에 `spring.data.web.pageable.serialization-mode: via-dto`를 켜거나 아래 `PageResponse` DTO로 감싸 반환하는 편이 안전하다.
 
 Kotlin은 Lombok을 쓰지 않는다 — 주입은 primary constructor의 `val` 파라미터로 처리한다. 아래는 Service와 Controller에서의 기본 구조다.
 
@@ -340,6 +352,9 @@ Cursor 구현의 핵심은 "마지막 항목의 ID를 다음 요청의 기준으
 ```kotlin
 interface ProductRepository : JpaRepository<Product, Long> {
 
+    // 첫 페이지(cursor == null)용 — Page 대신 List 반환으로 COUNT(*) 제거
+    fun findByOrderByIdDesc(pageable: Pageable): List<Product>
+
     // ID 기반 커서 페이지네이션
     @Query("SELECT p FROM Product p WHERE p.id < :cursor ORDER BY p.id DESC")
     fun findByIdLessThan(@Param("cursor") cursor: Long, pageable: Pageable): List<Product>
@@ -351,20 +366,20 @@ interface ProductRepository : JpaRepository<Product, Long> {
 class ProductService(
     private val productRepository: ProductRepository
 ) {
+    @Transactional(readOnly = true)
     fun getProductsWithCursor(cursor: Long?, size: Int): CursorResponse<ProductResponse> {
-        val pageable = PageRequest.of(0, size + 1) // 다음 페이지 확인용 +1
+        val safeSize = size.coerceIn(1, 100)
+        val pageable = PageRequest.of(0, safeSize + 1)
 
         var products = if (cursor == null) {
-            productRepository.findAll(
-                PageRequest.of(0, size + 1, Sort.by(Sort.Direction.DESC, "id"))
-            ).content
+            productRepository.findByOrderByIdDesc(pageable)
         } else {
             productRepository.findByIdLessThan(cursor, pageable)
         }
 
-        val hasNext = products.size > size
+        val hasNext = products.size > safeSize
         if (hasNext) {
-            products = products.subList(0, size)
+            products = products.subList(0, safeSize)
         }
 
         val nextCursor = if (hasNext) products.last().id else null
@@ -377,6 +392,11 @@ class ProductService(
     }
 }
 ```
+
+> <strong>실무 주의 3가지</strong>:
+> - <strong>첫 페이지 `COUNT(*)` 차단</strong>: `cursor == null`일 때 `findAll(Pageable)`을 부르면 반환 타입이 `Page<T>`라 불필요한 `COUNT(*)`가 실행된다. `List<T>` 반환 메서드를 따로 둬야 Cursor의 이점이 산다.
+> - <strong>`size` 상한 강제</strong>: 클라이언트가 `size=100000`을 보내도 OOM이 나지 않도록 `size.coerceIn(1, 100)`으로 방어한다.
+> - <strong>복합 정렬 커서</strong>: 정렬 기준이 `createdAt`처럼 중복 가능한 컬럼이면 `(createdAt, id)` 복합 커서(tie-breaker)를 써야 경계 누락·중복을 막는다.
 
 <details>
 <summary>CursorResponse 클래스</summary>
@@ -424,36 +444,44 @@ fun findByStatus(@Param("status") status: ProductStatus, pageable: Pageable): Pa
 | `@CacheEvict` | 캐시에서 해당 키 제거 | 삭제 메서드 |
 
 ```kotlin
+import org.springframework.data.repository.findByIdOrNull
+
 @Service
 class ProductService(
     private val productRepository: ProductRepository
 ) {
-    @Cacheable(value = "product", key = "#productId")
+    @Transactional(readOnly = true)
+    @Cacheable(value = ["product"], key = "#productId", sync = true)
     fun getProductDetail(productId: Long): ProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw ProductNotFoundException(productId)
         return ProductDetailResponse.from(product)
     }
 
-    @CachePut(value = "product", key = "#productId")
+    @Transactional
+    @CachePut(value = ["product"], key = "#productId")
     fun updateProduct(productId: Long, command: ProductUpdateCommand): ProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw ProductNotFoundException(productId)
         product.update(command.name, command.price)
         return ProductDetailResponse.from(product)
     }
 
-    @CacheEvict(value = "product", key = "#productId")
+    @Transactional
+    @CacheEvict(value = ["product"], key = "#productId")
     fun deleteProduct(productId: Long) {
         productRepository.deleteById(productId)
     }
 
-    @CacheEvict(value = "product", allEntries = true)
+    @CacheEvict(value = ["product"], allEntries = true)
     fun clearProductCache() {
         // 캐시 전체 제거만 수행
     }
 }
 ```
+
+> <strong>주의 — 엔티티가 아닌 DTO만 캐싱한다</strong>:
+> `@Cacheable` 반환 타입을 JPA Entity로 두면 LAZY 프록시 직렬화 실패(`LazyInitializationException`)와 영속성 컨텍스트 분리 문제가 터진다. 반드시 불변 DTO(`ProductDetailResponse`)를 캐싱한다.
 
 ### 4.2 Caffeine — 단일 서버 표준
 
@@ -555,9 +583,10 @@ dependencies {
 
 ```yaml
 spring:
-  redis:
-    host: localhost
-    port: 6379
+  data:
+    redis:
+      host: localhost
+      port: 6379
   cache:
     type: redis
     redis:
@@ -566,18 +595,34 @@ spring:
 ```
 
 ```kotlin
+import org.springframework.data.redis.serializer.GenericJacksonJsonRedisSerializer
+import org.springframework.data.redis.serializer.RedisSerializationContext
+import org.springframework.data.redis.serializer.StringRedisSerializer
+import tools.jackson.databind.json.JsonMapper
+
 @Configuration
 @EnableCaching
 class RedisCacheConfig {
 
     @Bean
-    fun cacheManager(connectionFactory: RedisConnectionFactory): CacheManager {
+    fun cacheManager(
+        connectionFactory: RedisConnectionFactory,
+        jsonMapper: JsonMapper
+    ): CacheManager {
+        val valueSerializer = GenericJacksonJsonRedisSerializer.builder()
+            .jsonMapper(jsonMapper)
+            .enableUnsafeDefaultTyping()
+            .build()
+
         val defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
             .entryTtl(Duration.ofMinutes(10))
-            .serializeKeysWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(StringRedisSerializer()))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(GenericJackson2JsonRedisSerializer()))
+            .disableCachingNullValues()
+            .serializeKeysWith(
+                RedisSerializationContext.SerializationPair.fromSerializer(StringRedisSerializer())
+            )
+            .serializeValuesWith(
+                RedisSerializationContext.SerializationPair.fromSerializer(valueSerializer)
+            )
 
         val cacheConfigurations = mapOf(
             "product" to defaultConfig.entryTtl(Duration.ofMinutes(30)),
@@ -587,10 +632,17 @@ class RedisCacheConfig {
         return RedisCacheManager.builder(connectionFactory)
             .cacheDefaults(defaultConfig)
             .withInitialCacheConfigurations(cacheConfigurations)
+            .transactionAware()
             .build()
     }
 }
 ```
+
+> <strong>Spring Boot 4 · Redis 4 변경점</strong>:
+> - <strong>프로퍼티 경로</strong>: Boot 3에서 deprecated되고 Boot 4에서 무시되는 `spring.redis.*` 대신 반드시 `spring.data.redis.*`를 쓴다.
+> - <strong>Jackson 3 직렬화기</strong>: 구 `GenericJackson2JsonRedisSerializer`가 deprecated됐다. Boot 4는 Jackson 3 기반 `GenericJacksonJsonRedisSerializer.builder()`를 쓴다.
+>   보안상 기본 비활성화된 default typing을 켤 때는 신뢰할 수 있는 내부 Redis만 허용하거나, 캐시별 전용 `JacksonJsonRedisSerializer(ProductDetailResponse::class.java)`를 쓴다.
+> - <strong>`transactionAware()`</strong>: DB 트랜잭션이 커밋된 뒤에만 캐시 쓰기·무효화가 반영되어 롤백 시 캐시 오염을 막는다.
 
 ### 4.4 로컬 vs 분산 결정
 
@@ -620,18 +672,22 @@ flowchart TD
 
 캐시를 잘 쓰려면 무효화 전략도 함께 설계해야 한다. 자주 쓰는 두 패턴은 다음과 같다.
 
-**Cache-Aside (Lazy Loading)** — Spring Cache 기본 동작 방식
+<strong>Cache-Aside (Lazy Loading)</strong> — Spring Cache 기본 동작 방식
 
 1. 조회 시 캐시에서 먼저 확인
 2. 캐시 미스 → DB 조회 후 캐시에 저장
 3. 수정/삭제 시 `@CacheEvict`로 해당 키 제거
 
-**Write-Through** — 쓰기 시 캐시와 DB 동시 갱신
+<strong>Write-Through</strong> — 쓰기 시 캐시와 DB 동시 갱신
 
 1. `@CachePut`으로 항상 실행 후 캐시 갱신
 2. 조회는 캐시에서 바로 반환
 
-주의사항이 두 가지 있다. 첫째, 목록 조회 캐시는 항목 하나가 변경될 때 전체 무효화(`allEntries = true`)가 필요하다. 둘째, 캐시 키에 prefix를 붙여 키 충돌을 막는다.
+> <strong>실전 캐싱 함정 3가지</strong>:
+> - <strong>Cache Stampede (Thundering Herd)</strong>: 인기 상품 캐시가 만료되는 순간 수백 요청이 동시에 DB로 쏟아진다. 로컬 캐시는 `@Cacheable(sync = true)`로 스레드 1개만 DB를 조회하게 막고, 분산 환경은 분산 락이나 조기 갱신(PER)을 검토한다.
+> - <strong>트랜잭션 롤백 시 캐시 오염</strong>: `@CachePut`/`@CacheEvict`는 기본 설정에서 트랜잭션 커밋 전에 실행될 수 있다.
+>   `RedisCacheManager.builder(...).transactionAware()`나 `@TransactionalEventListener(AFTER_COMMIT)`으로 커밋 시점에 맞춘다.
+> - <strong>목록 캐시 무효화 & 키 충돌</strong>: 목록 캐시는 항목 하나가 바뀌어도 `allEntries = true`가 필요하고, 캐시 키에 prefix를 붙여 충돌을 막는다. 캐시 스탬피드·Redis 장애 대응 심화는 [실전 캐싱·Redis 전략 가이드](/blog/springboot-practical-guide-2)에서 다룬다.
 
 ---
 
@@ -698,19 +754,17 @@ val dtos: List<ProductSummaryDto> = productRepository.findAllSummary()
 
 JPQL은 문자열이라 컴파일 타임에 오류를 잡지 못하고, 동적 조건을 붙이려면 문자열 조작이 필요하다. QueryDSL은 이 두 문제를 해결한다.
 
-Kotlin에서는 `annotationProcessor` 대신 `kapt`(Kotlin Annotation Processing Tool)로 Q 클래스를 생성한다.
+Kotlin 2.x + Spring Boot 4(Hibernate 7) 환경에서는 유지보수가 중단된 원본 `com.querydsl:5.0.0`과 느린 `kapt` 대신, <strong>OpenFeign QueryDSL 7.x + KSP</strong>로 Q 클래스를 생성한다(2편 2.2절 참고).
 
 ```kotlin
-// build.gradle.kts — QueryDSL + kapt 설정
+// build.gradle.kts — OpenFeign QueryDSL 7 + KSP 설정
 plugins {
-    kotlin("kapt") version "2.3"
+    id("com.google.devtools.ksp") version "2.3.0-2.0.0"
 }
 
 dependencies {
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
-    kapt("jakarta.annotation:jakarta.annotation-api")
-    kapt("jakarta.persistence:jakarta.persistence-api")
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 }
 ```
 
@@ -781,18 +835,23 @@ class Product {
 <details>
 <summary>인덱스 설계 기준</summary>
 
-**인덱스가 필요한 경우**:
+<strong>인덱스가 필요한 경우</strong>:
 - WHERE 절에 자주 사용되는 컬럼
 - JOIN 조건에 사용되는 컬럼 (FK)
 - ORDER BY에 사용되는 컬럼
 - 카디널리티가 높은 컬럼 (고유값이 많은)
 
-**인덱스 주의사항**:
+<strong>인덱스 주의사항</strong>:
 - INSERT/UPDATE/DELETE 성능을 저하시킨다 (인덱스 갱신 비용)
 - 복합 인덱스는 컬럼 순서가 중요하다 (왼쪽부터 사용)
 - 과도한 인덱스는 오히려 성능 저하 원인이 된다
 
 </details>
+
+> <strong>주의 — `name.contains()`와 B-Tree 인덱스 모순</strong>:
+> 5.2절의 `product.name.contains(keyword)`는 SQL에서 `LIKE '%keyword%'`로 번역된다. 앞쪽 와일드카드(`%`)가 붙으면 위 `idx_product_name` B-Tree 인덱스를 <strong>전혀 타지 않고 Full Table Scan</strong>이 발생한다.
+> 접두사 검색(`startsWith` → `LIKE 'keyword%'`)만 B-Tree 인덱스를 탄다. 중간 일치 검색이 필수라면 MySQL `FULLTEXT`(ngram) 인덱스나 검색엔진을 검토한다.
+> 복합 인덱스 컬럼 순서와 실행 계획 분석은 [RDB 인덱스·조인 전략 가이드](/blog/rdb-index-join-strategy-guide)에서 자세히 다룬다.
 
 ---
 
@@ -810,7 +869,7 @@ class Product {
 |------|------|
 | 모든 연관관계가 `FetchType.LAZY`로 설정되어 있는가? | ⬜ |
 | `@ManyToOne`·`@OneToOne`에 명시적 `LAZY` 선언이 있는가? | ⬜ |
-| `default_batch_fetch_size` 전역 설정이 적용되어 있는가? | ⬜ |
+| `default_batch_fetch_size` 전역 설정과 `open-in-view: false`가 적용되어 있는가? | ⬜ |
 | 페이지네이션이 필요한 API에 `Pageable`이 적용되어 있는가? | ⬜ |
 | 자주 조회되는 데이터에 캐싱이 적용되어 있는가? | ⬜ |
 | 목록 조회 시 필요한 필드만 Projection으로 가져오는가? | ⬜ |
@@ -827,22 +886,22 @@ class Product {
 <details>
 <summary>과제에서 자주 보이는 성능 실수 목록</summary>
 
-1. **EAGER 로딩 그대로 사용** — `@ManyToOne`, `@OneToOne` 기본값이 EAGER다. 명시적으로 LAZY를 선언하지 않으면 모든 조회에서 연관 데이터가 따라온다.
+1. <strong>EAGER 로딩 그대로 사용</strong> — `@ManyToOne`, `@OneToOne` 기본값이 EAGER다. 명시적으로 LAZY를 선언하지 않으면 모든 조회에서 연관 데이터가 따라온다.
 
-2. **무분별한 컬렉션 Fetch Join** — 컬렉션을 Fetch Join한 상태에서 페이징하면 메모리 페이징이 발생한다. 컬렉션이 2개 이상이면 `MultipleBagFetchException`이 터진다.
+2. <strong>무분별한 컬렉션 Fetch Join</strong> — 컬렉션을 Fetch Join한 상태에서 페이징하면 메모리 페이징이 발생한다. 컬렉션이 2개 이상이면 `MultipleBagFetchException`이 터진다.
 
-3. **COUNT 쿼리 무시** — Page를 쓰면 COUNT 쿼리도 실행된다. JOIN이 복잡한 조회라면 COUNT 쿼리도 같이 느려진다. countQuery 분리 또는 Slice 전환을 고려한다.
+3. <strong>COUNT 쿼리 무시</strong> — Page를 쓰면 COUNT 쿼리도 실행된다. JOIN이 복잡한 조회라면 COUNT 쿼리도 같이 느려진다. countQuery 분리 또는 Slice 전환을 고려한다.
 
-4. **캐시 키 충돌** — 서로 다른 메서드에서 같은 캐시명 + 같은 키를 쓰면 의도하지 않은 데이터가 반환된다. 메서드별로 고유한 캐시명이나 키 prefix를 설계한다.
+4. <strong>캐시 키 충돌</strong> — 서로 다른 메서드에서 같은 캐시명 + 같은 키를 쓰면 의도하지 않은 데이터가 반환된다. 메서드별로 고유한 캐시명이나 키 prefix를 설계한다.
 
-5. **목록 조회에서 Entity 반환** — 전체 Entity 대신 DTO Projection으로 바꾸면 SELECT 컬럼 수와 DB 전송량이 줄어든다. 수정이 필요 없는 조회에서는 Projection이 기본 옵션이다.
+5. <strong>목록 조회에서 Entity 반환</strong> — 전체 Entity 대신 DTO Projection으로 바꾸면 SELECT 컬럼 수와 DB 전송량이 줄어든다. 수정이 필요 없는 조회에서는 Projection이 기본 옵션이다.
 
 </details>
 
 ### 외부 참조
 
 - [Spring Data JPA 공식 문서](https://docs.spring.io/spring-data/jpa/docs/current/reference/html/)
-- [Hibernate ORM 공식 문서 — Fetching](https://docs.jboss.org/hibernate/orm/6.4/userguide/html_single/Hibernate_User_Guide.html#fetching)
+- [Hibernate ORM 7 공식 문서 — Fetching](https://docs.jboss.org/hibernate/orm/7.0/userguide/html_single/Hibernate_User_Guide.html#fetching)
 - [Caffeine 공식 GitHub](https://github.com/ben-manes/caffeine)
 - [Spring Cache 추상화 공식 문서](https://docs.spring.io/spring-framework/docs/current/reference/html/integration.html#cache)
-- [QueryDSL 공식 문서](http://querydsl.com/static/querydsl/5.0.0/reference/html_single/)
+- [OpenFeign QueryDSL 공식 GitHub](https://github.com/OpenFeign/querydsl)

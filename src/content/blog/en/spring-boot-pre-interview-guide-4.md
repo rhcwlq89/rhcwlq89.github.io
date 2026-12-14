@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 4: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1, Pagination, Caching, QueryDSL"
 description: "On Spring Boot 4 with Kotlin 2.3, learn the trade-offs between the three N+1 solutions (Fetch Join, @EntityGraph, @BatchSize), when to choose Page vs Slice vs Cursor, how to decide between Caffeine and Redis, and when QueryDSL and Projection actually earn their keep — the performance optimization checkpoints that separate passing assignments from standout ones, from an evaluator's perspective."
 pubDate: "2026-01-15T10:00:00+09:00"
+updatedDate: "2026-12-14T23:55:00+09:00"
 lang: en
 tags: ["Spring Boot", "Performance", "JPA", "Cache", "Interview", "Practical Guide", "Kotlin"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide4.png"
@@ -90,7 +91,7 @@ The kotlin-jpa plugin synthesizes a no-arg constructor on JPA entities automatic
 
 Even with LAZY in place, N+1 can still appear in two scenarios.
 
-**Scenario 1 — @ManyToOne and @OneToOne default to EAGER**
+<strong>Scenario 1 — @ManyToOne and @OneToOne default to EAGER</strong>
 
 The JPA spec sets the default fetch strategy for `@ManyToOne` and `@OneToOne` to `EAGER`. Without an explicit LAZY declaration, associated entities are pulled in every time the parent loads.
 
@@ -107,7 +108,7 @@ class Order(
 )
 ```
 
-**Scenario 2 — EAGER associations still cause N+1 with JPQL**
+<strong>Scenario 2 — EAGER associations still cause N+1 with JPQL</strong>
 
 EAGER doesn't make JPQL automatically add a JOIN. JPQL executes the query as written, then fires additional queries for EAGER associations afterward. The result is still 1 + N.
 
@@ -118,6 +119,10 @@ fun findAll(): List<Order>
 // → SELECT * FROM orders
 // → SELECT * FROM member WHERE id = ? (EAGER fires N times)
 ```
+
+> <strong>Production must-have — Disable OSIV (`spring.jpa.open-in-view: false`)</strong>:
+> Spring Boot defaults to `open-in-view: true`, holding a DB connection open through controller execution, JSON serialization, and external calls — exhausting HikariCP under load.
+> Set `spring.jpa.open-in-view: false` and convert entities to DTOs inside `@Transactional(readOnly = true)` service methods so missing LAZY fetches fail fast during development.
 
 ---
 
@@ -137,7 +142,10 @@ interface OrderRepository : JpaRepository<Order, Long> {
 }
 ```
 
-> <strong>Caution</strong>: Combining a collection Fetch Join with `Pageable` causes Hibernate to load all rows into memory and page there. With large datasets, this is an OOM risk.
+> <strong>Caution — `ToOne` vs `ToMany` Fetch Join</strong>:
+> Pagination breaks specifically with <strong>`@OneToMany` collection Fetch Joins</strong>, forcing Hibernate to load all rows into memory and page there (OOM risk).
+> By contrast, `@ManyToOne` / `@OneToOne` (`ToOne`) Fetch Joins do not multiply rows and work safely with `Pageable` (see `JOIN FETCH p.category` in §3.4).
+> Note that Hibernate 6/7 automatically deduplicates entity references even without `DISTINCT` in JPQL.
 
 Why does the data multiply? If one Order has three OrderItems, the JOIN produces three rows. Paging those rows cuts "10 rows" — not "10 Orders." The result is not what you intended.
 
@@ -233,9 +241,12 @@ There are three options for what to return from a paginated endpoint.
 
 | Approach | Characteristics | Recommended? |
 |----------|----------------|--------------|
-| Return `Page<T>` directly | Spring standard, includes sort and pageable metadata | Sufficient |
-| `CommonResponse<Page<T>>` | Consistent envelope if you're using it in §2 of Part 1 | Good fit |
-| Custom `PageResponse` | Only the fields you choose | Optional |
+| Return `Page<T>` directly | Spring standard, triggers `PageImpl` direct serialization warning | Sufficient with `via-dto` |
+| `CommonResponse<PageResponse<T>>` | Consistent envelope + stable JSON contract | Recommended with Part 1 `CommonResponse` |
+| Custom `PageResponse` | Explicit fields, fixed JSON schema | Recommended for production & tasks |
+
+> <strong>Note — Spring Data 3.3+ / Boot 4 `Page<T>` serialization</strong>:
+> Returning `Page<T>` (`PageImpl`) directly from a controller logs a serialization stability warning. Enable `spring.data.web.pageable.serialization-mode: via-dto` or wrap it in a custom `PageResponse` DTO.
 
 Kotlin doesn't use Lombok — constructor injection is handled by primary constructor `val` parameters. Here's the baseline Service and Controller structure.
 
@@ -334,6 +345,9 @@ The core of a cursor implementation is using the last item's ID as the anchor fo
 ```kotlin
 interface ProductRepository : JpaRepository<Product, Long> {
 
+    // First page (cursor == null) — returns List instead of Page to avoid COUNT(*)
+    fun findByOrderByIdDesc(pageable: Pageable): List<Product>
+
     @Query("SELECT p FROM Product p WHERE p.id < :cursor ORDER BY p.id DESC")
     fun findByIdLessThan(@Param("cursor") cursor: Long, pageable: Pageable): List<Product>
 }
@@ -344,20 +358,20 @@ interface ProductRepository : JpaRepository<Product, Long> {
 class ProductService(
     private val productRepository: ProductRepository
 ) {
+    @Transactional(readOnly = true)
     fun getProductsWithCursor(cursor: Long?, size: Int): CursorResponse<ProductResponse> {
-        val pageable = PageRequest.of(0, size + 1) // +1 to detect hasNext
+        val safeSize = size.coerceIn(1, 100)
+        val pageable = PageRequest.of(0, safeSize + 1)
 
         var products = if (cursor == null) {
-            productRepository.findAll(
-                PageRequest.of(0, size + 1, Sort.by(Sort.Direction.DESC, "id"))
-            ).content
+            productRepository.findByOrderByIdDesc(pageable)
         } else {
             productRepository.findByIdLessThan(cursor, pageable)
         }
 
-        val hasNext = products.size > size
+        val hasNext = products.size > safeSize
         if (hasNext) {
-            products = products.subList(0, size)
+            products = products.subList(0, safeSize)
         }
 
         val nextCursor = if (hasNext) products.last().id else null
@@ -370,6 +384,11 @@ class ProductService(
     }
 }
 ```
+
+> <strong>Three production caveats</strong>:
+> - <strong>Avoid hidden `COUNT(*)` on page 1</strong>: Calling `findAll(Pageable)` when `cursor == null` returns `Page<T>` and fires an unnecessary `COUNT(*)`. Use a `List<T>`-returning method instead.
+> - <strong>Cap `size`</strong>: Clamp caller-supplied page sizes with `size.coerceIn(1, 100)` so `size=100000` cannot trigger OOM.
+> - <strong>Composite tie-breaker</strong>: When sorting by a non-unique column like `createdAt`, use a composite cursor `(createdAt, id)` so ties at page boundaries are never skipped or duplicated.
 
 <details>
 <summary>CursorResponse class</summary>
@@ -417,36 +436,44 @@ Whether you swap in Caffeine or Redis later, the service code annotations don't 
 | `@CacheEvict` | Removes the entry from cache | Delete methods |
 
 ```kotlin
+import org.springframework.data.repository.findByIdOrNull
+
 @Service
 class ProductService(
     private val productRepository: ProductRepository
 ) {
-    @Cacheable(value = "product", key = "#productId")
+    @Transactional(readOnly = true)
+    @Cacheable(value = ["product"], key = "#productId", sync = true)
     fun getProductDetail(productId: Long): ProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw ProductNotFoundException(productId)
         return ProductDetailResponse.from(product)
     }
 
-    @CachePut(value = "product", key = "#productId")
+    @Transactional
+    @CachePut(value = ["product"], key = "#productId")
     fun updateProduct(productId: Long, command: ProductUpdateCommand): ProductDetailResponse {
-        val product = productRepository.findById(productId)
+        val product = productRepository.findByIdOrNull(productId)
             ?: throw ProductNotFoundException(productId)
         product.update(command.name, command.price)
         return ProductDetailResponse.from(product)
     }
 
-    @CacheEvict(value = "product", key = "#productId")
+    @Transactional
+    @CacheEvict(value = ["product"], key = "#productId")
     fun deleteProduct(productId: Long) {
         productRepository.deleteById(productId)
     }
 
-    @CacheEvict(value = "product", allEntries = true)
+    @CacheEvict(value = ["product"], allEntries = true)
     fun clearProductCache() {
         // Evicts all entries for the "product" cache
     }
 }
 ```
+
+> <strong>Caution — Cache DTOs, never JPA entities</strong>:
+> Returning a JPA entity from `@Cacheable` causes LAZY proxy serialization failures (`LazyInitializationException`) and detached-entity bugs. Always cache immutable DTOs like `ProductDetailResponse`.
 
 ### 4.2 Caffeine — The Single-Server Standard
 
@@ -548,9 +575,10 @@ dependencies {
 
 ```yaml
 spring:
-  redis:
-    host: localhost
-    port: 6379
+  data:
+    redis:
+      host: localhost
+      port: 6379
   cache:
     type: redis
     redis:
@@ -559,18 +587,34 @@ spring:
 ```
 
 ```kotlin
+import org.springframework.data.redis.serializer.GenericJacksonJsonRedisSerializer
+import org.springframework.data.redis.serializer.RedisSerializationContext
+import org.springframework.data.redis.serializer.StringRedisSerializer
+import tools.jackson.databind.json.JsonMapper
+
 @Configuration
 @EnableCaching
 class RedisCacheConfig {
 
     @Bean
-    fun cacheManager(connectionFactory: RedisConnectionFactory): CacheManager {
+    fun cacheManager(
+        connectionFactory: RedisConnectionFactory,
+        jsonMapper: JsonMapper
+    ): CacheManager {
+        val valueSerializer = GenericJacksonJsonRedisSerializer.builder()
+            .jsonMapper(jsonMapper)
+            .enableUnsafeDefaultTyping()
+            .build()
+
         val defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
             .entryTtl(Duration.ofMinutes(10))
-            .serializeKeysWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(StringRedisSerializer()))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(GenericJackson2JsonRedisSerializer()))
+            .disableCachingNullValues()
+            .serializeKeysWith(
+                RedisSerializationContext.SerializationPair.fromSerializer(StringRedisSerializer())
+            )
+            .serializeValuesWith(
+                RedisSerializationContext.SerializationPair.fromSerializer(valueSerializer)
+            )
 
         val cacheConfigurations = mapOf(
             "product" to defaultConfig.entryTtl(Duration.ofMinutes(30)),
@@ -580,10 +624,16 @@ class RedisCacheConfig {
         return RedisCacheManager.builder(connectionFactory)
             .cacheDefaults(defaultConfig)
             .withInitialCacheConfigurations(cacheConfigurations)
+            .transactionAware()
             .build()
     }
 }
 ```
+
+> <strong>Spring Boot 4 & Spring Data Redis 4 changes</strong>:
+> - <strong>Property path</strong>: `spring.redis.*` was deprecated in Boot 3 and is ignored in Boot 4 — always use `spring.data.redis.*`.
+> - <strong>Jackson 3 serializer</strong>: `GenericJackson2JsonRedisSerializer` is deprecated in Spring Data Redis 4.0. Use Jackson 3's `GenericJacksonJsonRedisSerializer.builder()` (restricting Redis to trusted internal networks when default typing is enabled, or use typed `JacksonJsonRedisSerializer(ProductDetailResponse::class.java)` per cache).
+> - <strong>`transactionAware()`</strong>: Defers cache writes and evictions until DB transaction commit, preventing stale cache pollution on rollback.
 
 ### 4.4 Local vs Distributed — The Decision
 
@@ -613,18 +663,21 @@ flowchart TD
 
 Getting caching right means designing invalidation alongside the caching policy. Two common patterns:
 
-**Cache-Aside (Lazy Loading)** — how Spring Cache works by default
+<strong>Cache-Aside (Lazy Loading)</strong> — how Spring Cache works by default
 
 1. On read: check cache first.
 2. Cache miss → query DB, store result in cache.
 3. On write/delete: `@CacheEvict` removes the relevant entry.
 
-**Write-Through** — keeps cache and DB in sync on every write
+<strong>Write-Through</strong> — keeps cache and DB in sync on every write
 
 1. `@CachePut` always executes the method and updates the cache.
 2. Reads always hit the cache.
 
-Two things to watch for. First, list caches need full eviction on any item change (`allEntries = true`). Second, prefix cache keys so methods sharing the same cache name don't collide.
+> <strong>Three real-world caching pitfalls</strong>:
+> - <strong>Cache Stampede (Thundering Herd)</strong>: When a hot key expires, hundreds of concurrent requests hit the DB at once. Use `@Cacheable(sync = true)` on local caches and distributed locks or probabilistic early recomputation (PER) for Redis.
+> - <strong>Cache pollution on rollback</strong>: By default `@CachePut`/`@CacheEvict` can run before DB commit. Use `RedisCacheManager.builder(...).transactionAware()` or `@TransactionalEventListener(AFTER_COMMIT)`.
+> - <strong>List invalidation & key prefixes</strong>: List caches require `allEntries = true` on item edits, and key prefixes prevent collisions. For deep dives on stampedes and Redis failover, see [Practical Caching & Redis Guide](/en/blog/springboot-practical-guide-2).
 
 ---
 
@@ -691,19 +744,17 @@ val dtos: List<ProductSummaryDto> = productRepository.findAllSummary()
 
 JPQL is a string — compile-time errors aren't caught, and adding optional conditions requires string concatenation. QueryDSL solves both problems.
 
-In Kotlin, Q-class generation uses `kapt` (Kotlin Annotation Processing Tool) instead of `annotationProcessor`.
+On Kotlin 2.x + Spring Boot 4 (Hibernate 7), replace the unmaintained `com.querydsl:5.0.0` + slow `kapt` stack with <strong>OpenFeign QueryDSL 7.x + KSP</strong> (see Part 2 §2.2).
 
 ```kotlin
-// build.gradle.kts — QueryDSL + kapt setup
+// build.gradle.kts — OpenFeign QueryDSL 7 + KSP setup
 plugins {
-    kotlin("kapt") version "2.3"
+    id("com.google.devtools.ksp") version "2.3.0-2.0.0"
 }
 
 dependencies {
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
-    kapt("jakarta.annotation:jakarta.annotation-api")
-    kapt("jakarta.persistence:jakarta.persistence-api")
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 }
 ```
 
@@ -774,18 +825,22 @@ class Product {
 <details>
 <summary>Index design guidelines</summary>
 
-**When to add an index**:
+<strong>When to add an index</strong>:
 - Columns frequently used in WHERE clauses
 - Columns used in JOIN conditions (foreign keys)
 - Columns used in ORDER BY
 - High-cardinality columns (many distinct values)
 
-**Things to watch for**:
+<strong>Things to watch for</strong>:
 - Indexes slow down INSERT/UPDATE/DELETE (index maintenance overhead)
 - Column order matters in composite indexes (leftmost prefix rule)
 - Too many indexes can hurt overall performance
 
 </details>
+
+> <strong>Caution — `name.contains()` bypasses B-Tree indexes</strong>:
+> `product.name.contains(keyword)` in §5.2 compiles to `LIKE '%keyword%'`. A leading wildcard (`%`) <strong>completely bypasses `idx_product_name` and triggers a Full Table Scan</strong>.
+> Only prefix searches (`startsWith` → `LIKE 'keyword%'`) use B-Tree indexes. For substring search, evaluate MySQL `FULLTEXT` (ngram) indexes or a search engine. For composite index ordering and execution plans, see [RDB Index & Join Strategy Guide](/en/blog/rdb-index-join-strategy-guide).
 
 ---
 
@@ -803,7 +858,7 @@ class Product {
 |------|-------|
 | Are all associations declared `FetchType.LAZY`? | ⬜ |
 | Do `@ManyToOne` and `@OneToOne` fields have an explicit LAZY override? | ⬜ |
-| Is `default_batch_fetch_size` set globally? | ⬜ |
+| Are `default_batch_fetch_size` and `open-in-view: false` set globally? | ⬜ |
 | Is `Pageable` applied to APIs that need pagination? | ⬜ |
 | Is caching applied to frequently read, rarely changed data? | ⬜ |
 | Are list queries using Projection to avoid full entity loads? | ⬜ |
@@ -820,22 +875,22 @@ Part 5 covers Security & Authentication: Spring Security filter chain, JWT issua
 <details>
 <summary>Performance mistakes that appear most often in assignments</summary>
 
-1. **Leaving EAGER loading in place** — `@ManyToOne` and `@OneToOne` default to EAGER. Without an explicit LAZY override, associated entities are fetched on every parent query.
+1. <strong>Leaving EAGER loading in place</strong> — `@ManyToOne` and `@OneToOne` default to EAGER. Without an explicit LAZY override, associated entities are fetched on every parent query.
 
-2. **Indiscriminate collection Fetch Joins** — Joining a collection with Fetch Join and then paging causes in-memory pagination. Two or more collection Fetch Joins on the same query throw `MultipleBagFetchException`.
+2. <strong>Indiscriminate collection Fetch Joins</strong> — Joining a collection with Fetch Join and then paging causes in-memory pagination. Two or more collection Fetch Joins on the same query throw `MultipleBagFetchException`.
 
-3. **Ignoring the COUNT query** — Page always fires a COUNT alongside the main query. For complex JOINs, the COUNT can be just as slow. Split the COUNT query or switch to Slice.
+3. <strong>Ignoring the COUNT query</strong> — Page always fires a COUNT alongside the main query. For complex JOINs, the COUNT can be just as slow. Split the COUNT query or switch to Slice.
 
-4. **Cache key collisions** — Different methods using the same cache name with the same key will return unexpected data. Design unique cache names or key prefixes per method.
+4. <strong>Cache key collisions</strong> — Different methods using the same cache name with the same key will return unexpected data. Design unique cache names or key prefixes per method.
 
-5. **Returning full entities from list endpoints** — On any list endpoint that doesn't modify data, a DTO Projection is a low-effort swap that directly reduces selected columns and DB transfer volume.
+5. <strong>Returning full entities from list endpoints</strong> — On any list endpoint that doesn't modify data, a DTO Projection is a low-effort swap that directly reduces selected columns and DB transfer volume.
 
 </details>
 
 ### External References
 
 - [Spring Data JPA Reference Documentation](https://docs.spring.io/spring-data/jpa/docs/current/reference/html/)
-- [Hibernate ORM User Guide — Fetching](https://docs.jboss.org/hibernate/orm/6.4/userguide/html_single/Hibernate_User_Guide.html#fetching)
+- [Hibernate ORM 7 User Guide — Fetching](https://docs.jboss.org/hibernate/orm/7.0/userguide/html_single/Hibernate_User_Guide.html#fetching)
 - [Caffeine — GitHub](https://github.com/ben-manes/caffeine)
 - [Spring Cache Abstraction Reference](https://docs.spring.io/spring-framework/docs/current/reference/html/integration.html#cache)
-- [QueryDSL Reference Documentation](http://querydsl.com/static/querydsl/5.0.0/reference/html_single/)
+- [OpenFeign QueryDSL — GitHub](https://github.com/OpenFeign/querydsl)
