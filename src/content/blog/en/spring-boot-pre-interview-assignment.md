@@ -1,7 +1,8 @@
 ---
 title: "Spring Boot Pre-Interview Guide Comprehensive Assignment: Marketplace REST API — Spring Boot 4 · Kotlin 2.3"
-description: "On Spring Boot 4 with Kotlin 2.3, a hands-on assignment that lands every pattern from Parts 1–7 in a single project. Build a marketplace REST API in seven days covering member/product/order domains, JWT auth, file uploads, search and pagination, caching, async notifications, and Docker deployment. Pick a single-module or multi-module structure (Option A strict DIP or Option B simplified), targeting 70 base points + 35 bonus — written in Kotlin with primary constructors and val/var, no Lombok."
+description: "On Spring Boot 4 with Kotlin 2.3, a hands-on assignment that lands every pattern from Parts 1–7 in a single project. Build a marketplace REST API in seven days covering member/product/order domains, JWT auth, file uploads, search and pagination, caching, async notifications, and Docker deployment. Pick a single-module (Option A) or multi-module structure (Option B-1 strict DIP or Option B-2 simplified), targeting 70 base points + 35 bonus — written in Kotlin with primary constructors and val/var, no Lombok."
 pubDate: "2026-01-23T10:00:00+09:00"
+updatedDate: "2026-12-15T00:26:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "REST API", "Backend", "Interview", "Assignment"]
 heroImage: "../../../assets/SpringBootPreInterviewAssignment.png"
@@ -33,10 +34,10 @@ The target reader is a junior backend engineer who has skimmed Parts 1–7 once.
 ## TL;DR
 
 - <strong>A seven-day marketplace REST API</strong> — members (BUYER/SELLER/ADMIN), product CRUD, order create/cancel, image upload, search with pagination, caching, and async notifications. Every area Parts 1–7 covered lands in one project.
-- <strong>Stack is Spring Boot 4 + Kotlin 2.3</strong> — Java 21 recommended, JPA/Hibernate, Gradle, H2 (local) + MySQL 8 (Docker), QueryDSL and Redis optional. No Lombok.
-- <strong>Structure choice is the first scoring signal</strong> — pick single-module (recommended) or multi-module (Option A strict Dependency Inversion Principle / Option B simplified) and apply it consistently. Not stating *why* in the README is itself a deduction.
+- <strong>Stack is Spring Boot 4 + Kotlin 2.3</strong> — Java 21/25 LTS, JPA/Hibernate 7, Gradle 8.14+, H2 (local) + MySQL 8.4 LTS (Docker), QueryDSL 7 and Redis optional. No Lombok.
+- <strong>Structure choice is the first scoring signal</strong> — pick single-module (Option A, recommended) or multi-module (Option B-1 strict DIP / Option B-2 simplified) and apply it consistently. Not stating *why* in the README is itself a deduction.
 - <strong>70 base + 35 bonus points</strong> — base covers features, code quality, design, tests. Bonus covers Docker, Swagger, CI, caching, events, QueryDSL, multi-module. Deductions hit harder: build failure -20, missing README -10, plain-text passwords -10.
-- <strong>Five checks before you submit</strong> — `./gradlew build` passes, `docker-compose up` works, Swagger reachable, no secrets or `.idea` committed, README complete. Reviewers only start reading your real code once these five hold.
+- <strong>Five checks before you submit</strong> — `./gradlew build` passes, `docker compose up` works, Swagger reachable, no secrets or `.idea` committed, README complete. Reviewers only start reading your real code once these five hold.
 
 ---
 
@@ -87,10 +88,10 @@ The diagram shows where each part's patterns land. If you get stuck in one area 
 | Item | Detail |
 |------|--------|
 | <strong>Deadline</strong> | 7 days from the date the assignment is received |
-| <strong>Language / framework</strong> | Kotlin 2.3, Spring Boot 4 (Java 21 recommended) |
-| <strong>Persistence</strong> | JPA/Hibernate, Gradle |
-| <strong>Database</strong> | H2 (local), MySQL 8.0 (Docker) |
-| <strong>Optional</strong> | QueryDSL, Redis |
+| <strong>Language / framework</strong> | Kotlin 2.3, Spring Boot 4 (Java 21 / 25 LTS) |
+| <strong>Persistence</strong> | JPA/Hibernate 7, Gradle 8.14+ |
+| <strong>Database</strong> | H2 (local), MySQL 8.4 LTS (Docker) |
+| <strong>Optional</strong> | OpenFeign QueryDSL 7 (KSP), Redis |
 
 ---
 
@@ -310,7 +311,7 @@ Module dependency directions:
 
 ```mermaid
 flowchart TB
-    subgraph OptionA["Option A strict (DIP)"]
+    subgraph OptionB1["Option B-1 strict (DIP)"]
         A_API["marketplace-api"]
         A_Domain["marketplace-domain<br/>Repository interfaces"]
         A_Infra["marketplace-infra<br/>Repository impls"]
@@ -323,7 +324,7 @@ flowchart TB
         A_Infra --> A_Common
     end
 
-    subgraph OptionB["Option B simplified"]
+    subgraph OptionB2["Option B-2 simplified"]
         B_API["marketplace-api<br/>Service included"]
         B_Domain["marketplace-domain<br/>Entities only"]
         B_Infra["marketplace-infra<br/>JpaRepository"]
@@ -337,11 +338,9 @@ flowchart TB
     end
 ```
 
-> <strong>Multi-module requirements</strong>:
-> - Apply the chosen structure (B-1 or B-2) consistently
-> - B-1: no `domain → infra` dependency; separate Repository interface and implementation
-> - B-2: Services live in `api`; use JpaRepository directly
-> - State the chosen structure and rationale in the README
+> <strong>Practical structure guidance</strong>:
+> - For a single-app pre-interview API, starting with <strong>Option A (single module + clean domain package boundaries)</strong> is the pragmatic industry default.
+> - If you pick multi-module (B-1 or B-2), stay consistent and forbid `domain → infra` dependencies. Explaining your trade-off in the README ("single module for one deployable API; ready to extract modules once Batch/Admin apps appear") scores well.
 
 ### 5.2 Required implementation
 
@@ -497,7 +496,7 @@ The bonus tops out at +35, but a single deduction line can take -20 in one shot.
 ./gradlew bootRun --args='--spring.profiles.active=local'
 
 # Docker Compose
-docker-compose up -d
+docker compose up -d
 ```
 
 <strong>Multi-module</strong>
@@ -510,7 +509,7 @@ docker-compose up -d
 ./gradlew :marketplace-api:bootJar
 
 # Docker Compose
-docker-compose up -d
+docker compose up -d
 ```
 
 ### 8.3 Seed test accounts
@@ -526,7 +525,7 @@ docker-compose up -d
 Confirm each before submission:
 
 - [ ] `./gradlew build` succeeds
-- [ ] `docker-compose up` runs successfully
+- [ ] `docker compose up` runs successfully
 - [ ] Swagger UI or REST Docs is reachable
 - [ ] All tests pass
 - [ ] README.md is complete
@@ -545,7 +544,7 @@ Confirm each before submission:
 - <strong>Spring Boot 4 + Kotlin 2.3 is the default</strong> — no Lombok needed; primary constructors with `val`/`var`, data classes, scope functions, and `when` expressions cut the code naturally.
 - <strong>Seven days is short</strong> — use the appendix's implementation-order hints to fix a daily checkpoint. Leave the final day entirely for README polish and build verification — that is what separates rushed submissions from clean ones.
 
-This post closes the Spring Boot pre-interview guide series. From the first Controller line in Part 1 to the entire marketplace in this assignment, you have now seen every area reviewers check. If you followed the series end to end, you know where the next pre-interview brief will not stall you. Good luck!
+This post closes the Spring Boot pre-interview guide series. From the first Controller line in Part 1 to the entire marketplace in this assignment, you have now seen every area reviewers check. Ready to process this marketplace's orders and settlements in batch jobs? Continue with [Spring Batch 6 Guide Part 1](/en/blog/spring-batch-6-guide-1). Good luck!
 
 👉 [Implementation code](https://github.com/rhcwlq89/marketplace)
 
@@ -574,7 +573,7 @@ This post closes the Spring Boot pre-interview guide series. From the first Cont
 
 1. <strong>Project structure</strong>: `settings.gradle.kts`, per-module `build.gradle.kts`
 2. <strong>common module</strong>: shared exceptions, ErrorCode, utilities
-3. <strong>domain module</strong>: Entity, Repository interfaces, Services (Option A) / entities only (Option B)
+3. <strong>domain module</strong>: Entity, Repository interfaces, Services (Option B-1) / entities only (Option B-2)
 4. <strong>infra module</strong>: Repository implementations, JPA configuration
 5. <strong>api module</strong>: Controller, Security, Swagger
 6. <strong>Integration tests</strong>: end-to-end flow exercised from `api`
@@ -589,6 +588,7 @@ This post closes the Spring Boot pre-interview guide series. From the first Cont
 <summary><strong>Concurrency hint — inventory deduction</strong></summary>
 
 Two ways to handle concurrent stock deduction. Pessimistic locks are simple and safe but reduce throughput; optimistic locks scale better but require retry on conflict.
+When an order contains <strong>multiple products</strong> (§4.3), sort `productId` in ascending order before acquiring pessimistic locks to avoid deadlocks across concurrent requests. (For deeper lock and distributed concurrency patterns, see [DB Deadlock & Lock Strategy Guide](/en/blog/db-deadlock-and-lock-strategy-guide) and [Practical Concurrency & Stock Control Guide](/en/blog/springboot-practical-guide-1).)
 
 ```kotlin
 // 1. Pessimistic lock
@@ -639,14 +639,14 @@ class OrderEventListener(
 </details>
 
 <details>
-<summary><strong>Multi-module hint — Gradle setup with Option A/B code</strong></summary>
+<summary><strong>Multi-module hint — Gradle setup with Option B-1/B-2 code</strong></summary>
 
 Two approaches for multi-module:
 
 | Option | Service location | Repository handling | Trait |
 |--------|------------------|---------------------|-------|
-| <strong>Option A (strict)</strong> | domain | Interface/impl split | Strict DIP |
-| <strong>Option B (simplified)</strong> | api | JpaRepository direct | Pragmatic, less code |
+| <strong>Option B-1 (strict)</strong> | domain | Interface/impl split | Strict DIP |
+| <strong>Option B-2 (simplified)</strong> | api | JpaRepository direct | Pragmatic, less code |
 
 <strong>settings.gradle.kts</strong>
 
@@ -672,20 +672,20 @@ dependencyResolutionManagement {
 ```kotlin
 // marketplace-common: no dependencies (utilities + shared exceptions)
 
-// marketplace-domain
+// marketplace-domain (apply kotlin("plugin.jpa") in plugins)
 dependencies {
     implementation(project(":marketplace-common"))
     implementation(libs.spring.boot.starter.data.jpa)
 }
 
-// marketplace-infra
+// marketplace-infra (apply id("com.google.devtools.ksp") in plugins)
 dependencies {
     implementation(project(":marketplace-common"))
     implementation(project(":marketplace-domain"))
     implementation(libs.spring.boot.starter.data.jpa)
-    // QueryDSL (optional)
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
+    // OpenFeign QueryDSL 7 + KSP (optional)
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
     runtimeOnly(libs.h2)
     runtimeOnly(libs.mysql.connector.j)
 }
@@ -695,12 +695,12 @@ dependencies {
     implementation(project(":marketplace-common"))
     implementation(project(":marketplace-domain"))
     implementation(project(":marketplace-infra"))
-    implementation(libs.spring.boot.starter.web)
+    implementation(libs.spring.boot.starter.webmvc)
     implementation(libs.spring.boot.starter.security)
 }
 ```
 
-<strong>Option A: Repository interface / impl split (DIP)</strong>
+<strong>Option B-1: Repository interface / impl split (DIP)</strong>
 
 ```kotlin
 // marketplace-domain/.../ProductRepository.kt (interface)
@@ -717,11 +717,11 @@ class ProductRepositoryImpl(
 
     override fun save(product: Product): Product = jpaRepository.save(product)
 
-    override fun findById(id: Long): Product? = jpaRepository.findById(id).orElse(null)
+    override fun findById(id: Long): Product? = jpaRepository.findByIdOrNull(id)
 }
 ```
 
-<strong>Option B: QueryDSL Custom Repository pattern (simplified)</strong>
+<strong>Option B-2: QueryDSL Custom Repository pattern (simplified)</strong>
 
 ```kotlin
 // marketplace-infra/.../ProductJpaRepository.kt
@@ -770,10 +770,10 @@ fun main(args: Array<String>) {
 <details>
 <summary><strong>Multi-module Docker build hint</strong></summary>
 
-Java 21 + Gradle 8.10 multi-stage build, identical to the pattern in Part 6 §1.2.
+Java 21 + Gradle 8.14+ (Spring Boot 4 minimum) multi-stage build, identical to the pattern in Part 6 §1.2.
 
 ```dockerfile
-FROM gradle:8.10-jdk21 AS builder
+FROM gradle:8.14-jdk21 AS builder
 WORKDIR /app
 
 # Copy Gradle files first (caching)
@@ -793,9 +793,11 @@ RUN gradle :marketplace-api:bootJar --no-daemon -x test
 # Runtime
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-COPY --from=builder /app/marketplace-api/build/libs/*.jar app.jar
+COPY --from=builder /app/marketplace-api/build/libs/marketplace-api.jar app.jar
+RUN addgroup -S spring && adduser -S spring -G spring
+USER spring:spring
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
 
 </details>
@@ -806,4 +808,4 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 - [Kotlin + Spring guide](https://kotlinlang.org/docs/jvm-spring-boot-restful.html)
 - [JPA Buddy — Kotlin entities](https://www.jpa-buddy.com/blog/best-practices-and-common-pitfalls/)
 - [Spring Security 7 reference](https://docs.spring.io/spring-security/reference/)
-- [QueryDSL documentation](https://querydsl.com/)
+- [OpenFeign QueryDSL — GitHub](https://github.com/OpenFeign/querydsl)

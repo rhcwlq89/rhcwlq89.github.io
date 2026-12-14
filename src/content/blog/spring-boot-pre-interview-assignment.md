@@ -1,7 +1,8 @@
 ---
 title: "스프링 사전과제 가이드 종합 과제: 마켓플레이스 REST API — Spring Boot 4 · Kotlin 2.3"
-description: "Spring Boot 4 + Kotlin 2.3 환경에서 1~7편의 모든 패턴을 종합 적용하는 실전 과제. 회원·상품·주문 3대 도메인의 REST API를 7일간 구현하면서 4계층 책임 분리·JPA·테스트·N+1 최적화·JWT 인증·Docker 배포·이벤트 기반 알림까지 한 번에 검증한다. 싱글 모듈과 멀티 모듈(Option A 정석 DIP·Option B 간소화) 중 선택, 기본 70점 + 가산 35점 평가 기준 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 capstone."
+description: "Spring Boot 4 + Kotlin 2.3 환경에서 1~7편의 모든 패턴을 종합 적용하는 실전 과제. 회원·상품·주문 3대 도메인의 REST API를 7일간 구현하면서 4계층 책임 분리·JPA·테스트·N+1 최적화·JWT 인증·Docker 배포·이벤트 기반 알림까지 한 번에 검증한다. 싱글 모듈(Option A)과 멀티 모듈(Option B-1 정석 DIP·Option B-2 간소화) 중 선택, 기본 70점 + 가산 35점 평가 기준 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 capstone."
 pubDate: 2026-01-23T10:00:00+09:00
+updatedDate: 2026-12-15T00:26:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -38,10 +39,10 @@ heroImage: "../../assets/SpringBootPreInterviewAssignment.png"
 ## TL;DR
 
 - <strong>7일 안의 마켓플레이스 REST API</strong> — 회원(BUYER·SELLER·ADMIN), 상품 CRUD, 주문 생성/취소, 이미지 업로드, 검색·페이징·캐싱·이벤트 알림까지 한 번에. 1~7편의 모든 영역이 한 프로젝트에 들어간다.
-- <strong>기술 스택은 Spring Boot 4 + Kotlin 2.3 기준</strong> — Java 21 권장, JPA/Hibernate, Gradle, H2(로컬) + MySQL 8(Docker), QueryDSL·Redis는 선택. Lombok은 쓰지 않는다.
-- <strong>구조 선택이 1차 평가 포인트</strong> — 싱글 모듈(권장)과 멀티 모듈(Option A 정석 의존 역전 원칙 / Option B 간소화) 중 하나를 골라 일관되게 적용. README에 선택 이유를 명시하지 않으면 그 자체로 감점.
+- <strong>기술 스택은 Spring Boot 4 + Kotlin 2.3 기준</strong> — Java 21/25 LTS, JPA/Hibernate 7, Gradle 8.14+, H2(로컬) + MySQL 8.4 LTS(Docker), QueryDSL 7·Redis는 선택. Lombok은 쓰지 않는다.
+- <strong>구조 선택이 1차 평가 포인트</strong> — 싱글 모듈(Option A, 권장)과 멀티 모듈(Option B-1 정석 DIP / Option B-2 간소화) 중 하나를 골라 일관되게 적용. README에 선택 이유를 명시하지 않으면 그 자체로 감점.
 - <strong>기본 70점 + 가산 35점</strong> — 기본은 기능·코드 품질·설계·테스트. 가산은 Docker·Swagger·CI·캐싱·이벤트·QueryDSL·멀티 모듈. 빌드 실패 -20, README 부실 -10, 비밀번호 평문 저장 -10 같은 감점이 더 무겁다.
-- <strong>제출 전 5가지 체크</strong> — `./gradlew build` 통과, `docker-compose up` 작동, Swagger 접근 가능, 시크릿/`.idea` 미포함, README 완성. 이 다섯이 못 박혀 있어야 평가자가 본 코드를 보기 시작한다.
+- <strong>제출 전 5가지 체크</strong> — `./gradlew build` 통과, `docker compose up` 작동, Swagger 접근 가능, 시크릿/`.idea` 미포함, README 완성. 이 다섯이 못 박혀 있어야 평가자가 본 코드를 보기 시작한다.
 
 ---
 
@@ -92,10 +93,10 @@ flowchart TB
 | 항목 | 내용 |
 |------|------|
 | <strong>기한</strong> | 과제 수령일로부터 7일 |
-| <strong>언어/프레임워크</strong> | Kotlin 2.3, Spring Boot 4 (Java 21 권장) |
-| <strong>영속성</strong> | JPA/Hibernate, Gradle |
-| <strong>데이터베이스</strong> | H2(로컬), MySQL 8.0(Docker) |
-| <strong>선택</strong> | QueryDSL, Redis |
+| <strong>언어/프레임워크</strong> | Kotlin 2.3, Spring Boot 4 (Java 21 / 25 LTS) |
+| <strong>영속성</strong> | JPA/Hibernate 7, Gradle 8.14+ |
+| <strong>데이터베이스</strong> | H2(로컬), MySQL 8.4 LTS(Docker) |
+| <strong>선택</strong> | OpenFeign QueryDSL 7(KSP), Redis |
 
 ---
 
@@ -315,7 +316,7 @@ marketplace/
 
 ```mermaid
 flowchart TB
-    subgraph OptionA["Option A 정석 (DIP)"]
+    subgraph OptionB1["Option B-1 정석 (DIP)"]
         A_API["marketplace-api"]
         A_Domain["marketplace-domain<br/>Repository 인터페이스"]
         A_Infra["marketplace-infra<br/>Repository 구현"]
@@ -328,7 +329,7 @@ flowchart TB
         A_Infra --> A_Common
     end
 
-    subgraph OptionB["Option B 간소화"]
+    subgraph OptionB2["Option B-2 간소화"]
         B_API["marketplace-api<br/>Service 포함"]
         B_Domain["marketplace-domain<br/>Entity만"]
         B_Infra["marketplace-infra<br/>JpaRepository"]
@@ -342,11 +343,9 @@ flowchart TB
     end
 ```
 
-> <strong>멀티 모듈 선택 시 요구사항</strong>:
-> - 선택한 구조(B-1 또는 B-2)를 일관되게 적용
-> - B-1 선택 시: `domain → infra` 의존 금지, Repository 인터페이스/구현 분리
-> - B-2 선택 시: Service는 `api` 모듈에 위치, JpaRepository 직접 사용
-> - README에 선택한 구조와 이유 명시
+> <strong>구조 선택 기준 (실무 관점)</strong>:
+> - 실행 앱이 API 1개뿐인 사전과제 규모에서는 <strong>Option A(싱글 모듈 + 도메인별 패키지 경계)</strong>로 시작하는 편이 실용적이다.
+> - 멀티 모듈(B-1 또는 B-2)을 선택했다면 선택한 변형을 일관되게 유지하고 `domain → infra` 의존을 금지한다. README에 "API 1개 규모라 싱글 모듈로 시작했고, 추후 Batch/Admin이 분리되면 멀티 모듈로 확장한다"처럼 판단 근거를 적으면 가점이다.
 
 ### 5.2 필수 구현
 
@@ -502,7 +501,7 @@ erDiagram
 ./gradlew bootRun --args='--spring.profiles.active=local'
 
 # Docker Compose 실행
-docker-compose up -d
+docker compose up -d
 ```
 
 <strong>멀티 모듈</strong>
@@ -515,7 +514,7 @@ docker-compose up -d
 ./gradlew :marketplace-api:bootJar
 
 # Docker Compose 실행
-docker-compose up -d
+docker compose up -d
 ```
 
 ### 8.3 테스트 계정 (시드 데이터)
@@ -531,7 +530,7 @@ docker-compose up -d
 제출 전 다음을 확인한다.
 
 - [ ] `./gradlew build` 성공
-- [ ] `docker-compose up` 실행 가능
+- [ ] `docker compose up` 실행 가능
 - [ ] Swagger UI 또는 REST Docs 접근 가능
 - [ ] 테스트 전체 통과
 - [ ] README.md 작성 완료
@@ -550,7 +549,8 @@ docker-compose up -d
 - <strong>Spring Boot 4 + Kotlin 2.3 default</strong> — Lombok 없이 Kotlin primary constructor·`val`/`var`만으로 풀이된다. data class·scope function·`when` 표현식이 코드량을 자연스럽게 줄여 준다.
 - <strong>7일은 짧다</strong> — 부록의 구현 순서 추천을 참고해 매일 끝낼 단위를 정하면 막판에 몰리지 않는다. 마지막 하루는 README와 빌드 검증에 통째로 쓰는 것이 안전하다.
 
-이 글로 스프링 사전과제 가이드 시리즈가 마무리된다. 1편의 Controller 한 줄부터 종합 과제의 마켓플레이스 전체까지, 평가자가 보는 영역을 모두 한 번씩 거쳤다. 시리즈를 다 따라온 독자라면 다음 사전과제에서 망설일 영역이 어디인지 이제 알 것이다. Good Luck!
+이 글로 스프링 사전과제 가이드 시리즈가 마무리된다. 1편의 Controller 한 줄부터 종합 과제의 마켓플레이스 전체까지, 평가자가 보는 영역을 모두 한 번씩 거쳤다.
+이 마켓플레이스의 주문·정산 데이터를 배치로 처리하는 다음 단계가 궁금하다면 [Spring Batch 6 가이드 1편](/blog/spring-batch-6-guide-1)으로 이어서 볼 수 있다. Good Luck!
 
 👉 [구현 코드 보러가기](https://github.com/rhcwlq89/marketplace)
 
@@ -579,7 +579,7 @@ docker-compose up -d
 
 1. <strong>프로젝트 구조 설정</strong>: `settings.gradle.kts`, 각 모듈 `build.gradle.kts`
 2. <strong>common 모듈</strong>: 공통 예외, ErrorCode, 유틸리티
-3. <strong>domain 모듈</strong>: Entity, Repository 인터페이스, Service (Option A) / Entity만 (Option B)
+3. <strong>domain 모듈</strong>: Entity, Repository 인터페이스, Service (Option B-1) / Entity만 (Option B-2)
 4. <strong>infra 모듈</strong>: Repository 구현체, JPA 설정
 5. <strong>api 모듈</strong>: Controller, Security, Swagger
 6. <strong>통합 테스트</strong>: `api` 모듈에서 전체 흐름 테스트
@@ -594,6 +594,8 @@ docker-compose up -d
 <summary><strong>동시성 처리 힌트 — 재고 차감</strong></summary>
 
 재고 차감 시 동시성 문제 해결 방법이다. 비관적 락은 단순하고 안전하지만 처리량이 떨어지고, 낙관적 락은 처리량이 높지만 충돌 시 재시도 로직이 필요하다.
+특히 4.3절처럼 <strong>여러 상품을 한 번에 주문할 때</strong>는 요청마다 `productId`를 오름차순으로 정렬한 뒤 락을 걸어야 교차 주문 데드락을 막는다.
+(락 전략과 분산 락 심화는 [DB 데드락·락 전략 가이드](/blog/db-deadlock-and-lock-strategy-guide)와 [실전 동시성·재고 제어 가이드](/blog/springboot-practical-guide-1) 참고.)
 
 ```kotlin
 // 1. 비관적 락
@@ -644,14 +646,14 @@ class OrderEventListener(
 </details>
 
 <details>
-<summary><strong>멀티 모듈 구조 힌트 — Gradle 설정과 Option A/B 코드</strong></summary>
+<summary><strong>멀티 모듈 구조 힌트 — Gradle 설정과 Option B-1/B-2 코드</strong></summary>
 
 멀티 모듈에는 두 가지 접근 방식이 있다.
 
 | 옵션 | Service 위치 | Repository 처리 | 특징 |
 |------|-------------|----------------|------|
-| <strong>Option A (정석)</strong> | domain | 인터페이스/구현 분리 | DIP 엄격 적용 |
-| <strong>Option B (간소화)</strong> | api | JpaRepository 직접 사용 | 실용적, 코드량 적음 |
+| <strong>Option B-1 (정석)</strong> | domain | 인터페이스/구현 분리 | DIP 엄격 적용 |
+| <strong>Option B-2 (간소화)</strong> | api | JpaRepository 직접 사용 | 실용적, 코드량 적음 |
 
 <strong>settings.gradle.kts</strong>
 
@@ -677,20 +679,20 @@ dependencyResolutionManagement {
 ```kotlin
 // marketplace-common: 의존성 없음 (공통 유틸·예외)
 
-// marketplace-domain
+// marketplace-domain (plugins에 kotlin("plugin.jpa") 필수 적용)
 dependencies {
     implementation(project(":marketplace-common"))
     implementation(libs.spring.boot.starter.data.jpa)
 }
 
-// marketplace-infra
+// marketplace-infra (plugins에 id("com.google.devtools.ksp") 적용)
 dependencies {
     implementation(project(":marketplace-common"))
     implementation(project(":marketplace-domain"))
     implementation(libs.spring.boot.starter.data.jpa)
-    // QueryDSL (선택)
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
+    // OpenFeign QueryDSL 7 + KSP (선택)
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
     runtimeOnly(libs.h2)
     runtimeOnly(libs.mysql.connector.j)
 }
@@ -700,12 +702,12 @@ dependencies {
     implementation(project(":marketplace-common"))
     implementation(project(":marketplace-domain"))
     implementation(project(":marketplace-infra"))
-    implementation(libs.spring.boot.starter.web)
+    implementation(libs.spring.boot.starter.webmvc)
     implementation(libs.spring.boot.starter.security)
 }
 ```
 
-<strong>Option A: Repository 인터페이스/구현 분리 (DIP)</strong>
+<strong>Option B-1: Repository 인터페이스/구현 분리 (DIP)</strong>
 
 ```kotlin
 // marketplace-domain/.../ProductRepository.kt (인터페이스)
@@ -722,11 +724,11 @@ class ProductRepositoryImpl(
 
     override fun save(product: Product): Product = jpaRepository.save(product)
 
-    override fun findById(id: Long): Product? = jpaRepository.findById(id).orElse(null)
+    override fun findById(id: Long): Product? = jpaRepository.findByIdOrNull(id)
 }
 ```
 
-<strong>Option B: QueryDSL Custom Repository 패턴 (간소화)</strong>
+<strong>Option B-2: QueryDSL Custom Repository 패턴 (간소화)</strong>
 
 ```kotlin
 // marketplace-infra/.../ProductJpaRepository.kt
@@ -775,10 +777,10 @@ fun main(args: Array<String>) {
 <details>
 <summary><strong>멀티 모듈 Docker 빌드 힌트</strong></summary>
 
-Java 21 + Gradle 8.10 기준 멀티 스테이지 빌드. 6편 1.2절 패턴 그대로다.
+Java 21 + Gradle 8.14+(Spring Boot 4 최소 요구치) 기준 멀티 스테이지 빌드. 6편 1.2절 패턴 그대로다.
 
 ```dockerfile
-FROM gradle:8.10-jdk21 AS builder
+FROM gradle:8.14-jdk21 AS builder
 WORKDIR /app
 
 # Gradle 파일 먼저 복사 (캐싱)
@@ -798,9 +800,11 @@ RUN gradle :marketplace-api:bootJar --no-daemon -x test
 # Runtime
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-COPY --from=builder /app/marketplace-api/build/libs/*.jar app.jar
+COPY --from=builder /app/marketplace-api/build/libs/marketplace-api.jar app.jar
+RUN addgroup -S spring && adduser -S spring -G spring
+USER spring:spring
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
 
 </details>
@@ -811,4 +815,4 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 - [Kotlin Spring 가이드](https://kotlinlang.org/docs/jvm-spring-boot-restful.html)
 - [JPA Buddy — Kotlin entities](https://www.jpa-buddy.com/blog/best-practices-and-common-pitfalls/)
 - [Spring Security 7 reference](https://docs.spring.io/spring-security/reference/)
-- [QueryDSL 공식 문서](https://querydsl.com/)
+- [OpenFeign QueryDSL 공식 GitHub](https://github.com/OpenFeign/querydsl)
