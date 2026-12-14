@@ -1,10 +1,10 @@
 ---
 title: "Spring Boot Practical Guide Part 3: Event-Driven Architecture"
-description: "Building a reliable event system with Kafka and the Outbox pattern"
+description: "Building a production-grade event pipeline with Spring Boot 4, Apache Kafka 4.0 (KRaft), Transactional Outbox (SKIP LOCKED), idempotent consumers, @RetryableTopic DLT, and AWS/Datadog alternatives"
 pubDate: "2026-01-25T12:00:00+09:00"
 lang: en
-tags: ["Spring Boot", "Kafka", "Event-Driven", "Backend", "Practical Guide"]
-heroImage: "../../../assets/PracticalGuideSeries.png"
+tags: ["Spring Boot", "Kafka", "Event-Driven", "Outbox", "Backend", "Practical Guide"]
+heroImage: "../../../assets/SpringBootPracticalGuide3.png"
 ---
 
 ## Series Navigation
@@ -17,966 +17,562 @@ heroImage: "../../../assets/PracticalGuideSeries.png"
 
 ## Introduction
 
-In a microservice environment, inter-service communication determines the performance and reliability of the entire system. Synchronous direct calls create tight coupling and cascade failures, and **event-driven architecture** is widely used to solve these problems.
+As backend systems grow, synchronous request-response chains create tight coupling, long tail latency, and cascading outages. **Event-Driven Architecture (EDA)** breaks that coupling—but dropping a broker into your architecture is only half the story.
+
+Without solving **dual writes**, unacknowledged async publishes, duplicate deliveries, and poison-pill retry loops, an event pipeline fails silently. This guide walks through a production-ready **Spring Boot 4 + Apache Kafka 4.0 (KRaft)** event system.
 
 **Topics covered in Part 3:**
-- Limitations of synchronous approaches and advantages of event-driven design
-- The role of message queues and Kafka fundamentals
-- Ensuring event publishing reliability with the Outbox pattern
-- Consumer idempotency implementation strategies
+- Why synchronous fan-out breaks down and how to design evolvable events (Schema Registry)
+- Dual-write failure modes and Transactional Outbox (`FOR UPDATE SKIP LOCKED` vs. Debezium CDC)
+- Race-free idempotent consumers under At-least-once delivery
+- Apache Kafka 4.0 (KRaft, ZooKeeper removed) fundamentals and `@RetryableTopic` DLT handling
+- Self-hosted Kafka vs. Amazon MSK, Confluent Cloud, AWS SQS/SNS, and Datadog observability
 
 ### Table of Contents
 
-- [Event-Driven Architecture (EDA)](#1-event-driven-architecture-eda)
-- [Message Queue](#2-message-queue)
-- [Event Design](#3-event-design)
-- [Reliability Problem in Event Publishing](#4-reliability-problem-in-event-publishing)
-- [Outbox Pattern Implementation](#5-outbox-pattern-implementation)
-- [Duplicate Publishing and Idempotency](#6-duplicate-publishing-and-idempotency)
-- [Kafka Fundamentals](#7-kafka-fundamentals)
-- [Kafka Configuration](#8-kafka-configuration)
-- [End-to-End Flow Summary](#9-end-to-end-flow-summary)
-- [FAQ](#10-faq-interview-prep)
+- [1. Event-Driven Architecture (EDA)](#1-event-driven-architecture-eda)
+- [2. Message Brokers and Messaging Models](#2-message-brokers-and-messaging-models)
+- [3. Event Design and Schema Evolution](#3-event-design-and-schema-evolution)
+- [4. Reliability in Event Publishing and the Outbox Pattern](#4-reliability-in-event-publishing-and-the-outbox-pattern)
+- [5. Implementing the Outbox Pattern (Polling vs. CDC)](#5-implementing-the-outbox-pattern-polling-vs-cdc)
+- [6. Duplicate Delivery and Idempotent Consumers](#6-duplicate-delivery-and-idempotent-consumers)
+- [7. Apache Kafka 4.0 (KRaft) Fundamentals](#7-apache-kafka-40-kraft-fundamentals)
+- [8. Spring Boot 4 Kafka Setup, DLT (`@RetryableTopic`), and Poison Pill Defense](#8-spring-boot-4-kafka-setup-dlt-retryabletopic-and-poison-pill-defense)
+- [9. End-to-End Flow and Cloud / Managed Alternatives](#9-end-to-end-flow-and-cloud--managed-alternatives)
+- [10. FAQ (Interview Prep)](#10-faq-interview-prep)
 - [Summary](#summary)
 
 ---
 
 ## 1. Event-Driven Architecture (EDA)
 
-### 1.1 Limitations of Traditional Synchronous Approach
-
-**Direct Call Method (Request-Response)**
+### 1.1 Limits of Synchronous Direct Calls
 
 ```
-Order Service directly calls all downstream tasks:
+OrderService directly calls every downstream service:
 
 [OrderService]
-     |
-     |-->  [InventoryService].decreaseStock()    (50ms)
-     |-->  [PaymentService].processPayment()     (200ms)
-     |-->  [EmailService].sendConfirmation()     (500ms)
-     |-->  [NotificationService].sendPush()      (300ms)
-     +-->  [AnalyticsService].recordOrder()      (100ms)
+     │
+     ├──▶ [InventoryService].decreaseStock()    (50ms)
+     ├──▶ [PaymentService].processPayment()     (200ms)
+     ├──▶ [EmailService].sendConfirmation()     (500ms)
+     ├──▶ [NotificationService].sendPush()      (300ms)
+     └──▶ [AnalyticsService].recordOrder()      (100ms)
 
-Total response time: 1,150ms
+Total latency: 1,150ms (an EmailService outage fails the order itself)
 ```
 
-**Problems:**
-
-| Problem | Description |
-|---------|-------------|
-| **Tight Coupling** | OrderService depends on 5 services |
-| **Long Response Time** | Must wait for all tasks to complete before responding |
-| **Failure Propagation** | EmailService failure -> Order failure |
-| **Difficult to Extend** | Adding new features requires modifying OrderService |
+| Problem | Impact |
+|---------|--------|
+| **Tight coupling** | `OrderService` depends on the API and uptime of 5 downstream services |
+| **High latency** | Users wait for non-critical work (email, push, analytics) |
+| **Cascading failure** | A slow mail provider triggers checkout timeouts |
+| **Hard to extend** | Every new side effect requires editing order creation code |
 
 ### 1.2 Event-Driven Approach
 
-**"Announce what happened" and let interested services react**
+Complete the core state transition synchronously, then publish the fact **`OrderCreated`** so interested services react asynchronously:
 
 ```
 [OrderService]
-     |
-     +-->  "An order has been created" (publish event)
-              |
-              |-->  [InventoryService] "I'll decrease stock"
-              |-->  [PaymentService] "I'll process payment"
-              |-->  [EmailService] "I'll send an email"
-              |-->  [NotificationService] "I'll send a push notification"
-              +-->  [AnalyticsService] "I'll record it"
-
-OrderService response time: 50ms (only event publishing)
-The rest is processed asynchronously by each service
+     │
+     └──▶ Publish "OrderCreated" (DB + Outbox write ~50ms)
+              │
+              ├──▶ [EmailService]        Send confirmation email
+              ├──▶ [NotificationService] Send push notification
+              └──▶ [AnalyticsService]    Aggregate order metrics
 ```
-
-### 1.3 Core Concepts
-
-```
-+------------------------------------------------------------------+
-|                    Event-Driven Architecture                       |
-|                                                                    |
-|   +-----------+         +-----------+         +-----------+       |
-|   | Producer  | ------> |  Message  | ------> | Consumer  |       |
-|   | (Publisher)|  Event  |   Queue   |  Event  |(Subscriber)|      |
-|   +-----------+         |  (Broker) |         +-----------+       |
-|                         +-----------+                              |
-|        |                      |                      |             |
-|   "Something happened"   Store/deliver msgs   "I'll handle it"    |
-|                                                                    |
-+------------------------------------------------------------------+
-```
-
-| Term | Description | Project Example |
-|------|-------------|-----------------|
-| **Event** | A fact that occurred in the system | "Order was created" |
-| **Producer** | The service that publishes events | OrderService |
-| **Consumer** | The service that consumes events | EmailService |
-| **Message Queue** | Stores and delivers events | Kafka |
 
 ---
 
-## 2. Message Queue
+## 2. Message Brokers and Messaging Models
 
-### 2.1 What Is a Message Queue?
-
-**Analogy: Post Office System**
-
-```
-[Synchronous] - Direct delivery
-Sender --------------------------> Receiver
-       Sender goes to receiver's house
-       and delivers directly (waits if receiver is absent)
-
-[Message Queue] - Via post office
-Sender -->  [Post Office] -->  Receiver
-             |
-             +-- Stores messages
-             +-- Holds messages if receiver is absent
-             +-- Receiver picks up when ready
-```
-
-### 2.2 Benefits of Message Queues
+### 2.1 Why Introduce a Broker?
 
 | Benefit | Description | Example |
 |---------|-------------|---------|
-| **Asynchronous Processing** | No waiting for response | Respond immediately after ordering, email sent later |
-| **Decoupling** | Removes direct dependencies between services | OrderService doesn't need to know EmailService |
-| **Buffering** | Absorbs traffic spikes | 1000 req/s -> queue them and process gradually |
-| **Reliability** | Prevents message loss | Messages preserved even if consumer dies |
-| **Scalability** | Horizontal scaling of consumers | Add more consumers if processing is slow |
+| **Async decoupling** | Keep core APIs fast | Respond immediately, send emails asynchronously |
+| **Traffic buffering** | Absorb bursts smoothly | Smooth out flash-sale spikes |
+| **Fault isolation** | Messages persist while consumers restart | Zero lost notifications during deploys |
+| **Horizontal scale** | Add partitions and consumer pods | Scale email workers independently of checkout |
 
-### 2.3 Types of Message Queues
+### 2.2 Comparing Messaging Platforms
 
-| Type | Characteristics | Use Case |
-|------|-----------------|----------|
-| **Kafka** | High performance, persistent storage, reprocessing | High-volume event streaming |
-| **RabbitMQ** | Flexible routing, various protocols | When complex routing is needed |
-| **AWS SQS** | Managed, easy setup | AWS environments |
-| **Redis Pub/Sub** | Ultra-lightweight, memory-based | Real-time notifications (non-persistent) |
-
-### 2.4 Point-to-Point vs Pub/Sub
-
-**Point-to-Point (1:1)**
-```
-Producer -->  [Queue] -->  Consumer
-               |
-               +-- Only one Consumer receives the message
-```
-
-**Publish/Subscribe (1:N)** - Kafka's approach
-```
-Producer -->  [Topic] --+-->  Consumer Group A
-                        +-->  Consumer Group B
-                        +-->  Consumer Group C
-
-               +-- All groups receive the same message
-```
+| Platform | Strengths | Best Fit |
+|----------|-----------|----------|
+| **Apache Kafka 4.0 (KRaft)** | High throughput, durable log, offset replay | Event streaming, multi-consumer pipelines, audit replay |
+| **RabbitMQ** | Flexible exchange routing, work-queue semantics | Complex routing, delayed/priority task queues |
+| **AWS SQS + SNS** | Fully managed serverless, near-zero ops | Small-to-medium AWS EDA without replay needs |
+| **Redis / Valkey Streams** | Sub-millisecond in-memory streaming | Lightweight real-time notifications |
 
 ---
 
-## 3. Event Design
+## 3. Event Design and Schema Evolution
 
-### 3.1 Characteristics of Good Events
+### 3.1 Four Rules of Well-Designed Events
 
-**1. Named in Past Tense (a fact that already occurred)**
-```
-Good: OrderCreated, PaymentCompleted, ItemShipped
-Bad:  CreateOrder, ProcessPayment, ShipItem
-```
+1. **Past-tense naming**: Describe facts that happened (`OrderCreated`, `PaymentCompleted`), not commands (`CreateOrder`).
+2. **Standard envelope metadata**: Include `eventId` (UUID), `schemaVersion`, and `occurredAt` (`Instant`, UTC).
+3. **Immutability**: Once emitted, a fact never mutates.
+4. **Right-sized self-containment**: Carry the core fields consumers need without leaking secrets (passwords, raw card numbers).
 
-**2. Immutable**
 ```kotlin
-// Events represent facts that occurred, so they cannot be changed
 data class OrderCreatedEvent(
-    val orderId: Long,
-    val buyerId: Long,
-    val totalAmount: BigDecimal,
-    val occurredAt: LocalDateTime = LocalDateTime.now()
-)
-```
-
-**3. Self-contained**
-```kotlin
-// Bad: Consumer needs additional queries
-data class OrderCreatedEvent(
-    val orderId: Long  // Not enough information
-)
-
-// Good: Contains all necessary information
-data class OrderCreatedEvent(
+    val eventId: String = UUID.randomUUID().toString(),
+    val schemaVersion: Int = 1,
+    val occurredAt: Instant = Instant.now(),
     val orderId: Long,
     val orderNumber: String,
     val buyerId: Long,
-    val buyerEmail: String,
-    val items: List<OrderItemDto>,
+    val sellerIds: List<Long>,
     val totalAmount: BigDecimal
 )
 ```
 
-### 3.2 Event Examples in the Project
+### 3.2 Schema Evolution and Schema Registry
 
-```kotlin
-// Order created event
-payload = mapOf(
-    "orderId" to savedOrder.id,
-    "buyerId" to buyerId,
-    "sellerIds" to sellerIds.toList(),
-    "totalAmount" to savedOrder.totalAmount,
-    "orderNumber" to savedOrder.orderNumber
-)
-
-// Order status changed event
-payload = mapOf(
-    "orderId" to savedOrder.id,
-    "buyerId" to order.buyer.id,
-    "sellerId" to sellerId,
-    "status" to newStatus.name,
-    "orderNumber" to savedOrder.orderNumber
-)
-```
+- **Default to `BACKWARD` compatibility**: Add new fields as optional/nullable with defaults; never rename or delete active fields in place (use Expand & Contract).
+- **Automate checks in CI**: Once multiple teams consume the same topics, enforce compatibility with **Confluent Schema Registry** or **AWS Glue Schema Registry** (Avro, Protobuf, or JSON Schema).
 
 ---
 
-## 4. Reliability Problem in Event Publishing
+## 4. Reliability in Event Publishing and the Outbox Pattern
 
-### 4.1 Dual Write Problem
+### 4.1 The Dual-Write Problem
+
+Databases and message brokers do not share a transaction boundary:
 
 ```kotlin
 @Transactional
-fun createOrder(request: CreateOrderRequest) {
-    // 1. Save order to DB
-    val order = orderRepository.save(Order(...))
-
-    // 2. Publish event to message queue
-    messageQueue.send(OrderCreatedEvent(order.id))  // <- Problem!
+fun createOrderUnsafe(request: CreateOrderRequest) {
+    val order = orderRepository.save(Order.create(request))
+    kafkaTemplate.send("marketplace.order.created", order.id.toString(), event)
 }
 ```
 
-**Why is this a problem?**
-
 ```
-DB and message queue are separate systems (different transactions)
-
-Case 1: DB commit succeeds, message publishing fails
-+---------+     +---------+
-|   DB    |     |  Queue  |
-| OK Save |     | X Fail  |
-+---------+     +---------+
--> Order exists but no event
-
-Case 2: Message published but DB rolls back
-+---------+     +---------+
-|   DB    |     |  Queue  |
-| X Rollback|   | OK Sent |
-+---------+     +---------+
--> No order but event exists
+Case 1: DB commits + Kafka publish fails  → Order exists, event is permanently lost
+Case 2: Kafka publishes + DB rolls back   → Phantom event triggers downstream work
 ```
 
-### 4.2 Solution: Outbox Pattern
+### 4.2 Transactional Outbox Pattern
 
-**Core Idea**: Store events in the **same DB** instead of the message queue
+Write the event into an **`outbox_events` table inside the exact same DB transaction** as the business entity, then relay pending rows to Kafka asynchronously:
 
 ```
-+------------------------------------------------------------------+
-|                   Single DB Transaction                            |
-|                                                                    |
-|   +------------------+     +------------------+                   |
-|   |  orders table    |     | outbox_events    |                   |
-|   |                  |     |     table        |                   |
-|   |  INSERT order    |     |  INSERT event    |                   |
-|   +------------------+     +------------------+                   |
-|                                                                    |
-|          Both succeed or both fail (atomicity)                     |
-+------------------------------------------------------------------+
-                                    |
-                            (Separate process)
-                                    |
-                                    v
-                         +---------------------+
-                         |   Message Queue     |
-                         |   (Kafka, etc.)     |
-                         +---------------------+
+┌─────────────────────────────────────────────────────────────────┐
+│                   Single DB Transaction (Atomic)                 │
+│                                                                  │
+│   ┌─────────────────┐         ┌──────────────────────┐          │
+│   │   orders table  │         │  outbox_events table │          │
+│   │  INSERT order   │         │  INSERT OrderCreated │          │
+│   └─────────────────┘         └──────────────────────┘          │
+└─────────────────────────────────────────────────────────────────┘
+                                           │
+                           (Relay: Polling or Debezium CDC)
+                                           │
+                                           ▼
+                                ┌─────────────────────┐
+                                │    Kafka 4.0 Topic  │
+                                └─────────────────────┘
 ```
 
-### 4.3 Guarantees of the Outbox Pattern
-
-| Guarantee | Description |
-|-----------|-------------|
-| **At-least-once** | Events are published at least once |
-| **Order Guarantee** | Events for the same aggregate are published in order |
-| **Failure Recovery** | PENDING events are re-published after app restart |
-
-**Note**: Duplicate publishing is possible -> Consumer idempotency is required
+Outbox guarantees **At-least-once** publishing. Pair it with an **idempotent consumer** (Section 6) to handle duplicates safely.
 
 ---
 
-## 5. Outbox Pattern Implementation
+## 5. Implementing the Outbox Pattern (Polling vs. CDC)
 
-### 5.1 Outbox Table
+### 5.1 Outbox Table DDL (Composite Index Is Mandatory)
+
+Without a composite index on `(status, created_at)`, polling every second turns into a full table scan as the table grows.
 
 ```sql
 CREATE TABLE outbox_events (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
-    aggregate_type VARCHAR(100) NOT NULL,   -- "Order"
-    aggregate_id VARCHAR(100) NOT NULL,     -- "123"
-    event_type VARCHAR(100) NOT NULL,       -- "OrderCreated"
-    payload TEXT NOT NULL,                  -- JSON data
-    status VARCHAR(20) DEFAULT 'PENDING',   -- PENDING/PROCESSED/FAILED
-    created_at DATETIME DEFAULT NOW(),
-    processed_at DATETIME,
-    retry_count INT DEFAULT 0
+    event_id CHAR(36) NOT NULL UNIQUE,
+    aggregate_type VARCHAR(100) NOT NULL,
+    aggregate_id VARCHAR(100) NOT NULL,
+    event_type VARCHAR(100) NOT NULL,
+    payload JSON NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    retry_count INT NOT NULL DEFAULT 0,
+    last_error VARCHAR(500),
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    processed_at DATETIME(6),
+    INDEX idx_outbox_status_created (status, created_at)
 );
 ```
 
-### 5.2 Saving Events Within a Transaction
+### 5.2 Saving Outbox Rows Inside the Order Transaction
 
 ```kotlin
 @Transactional
 fun createOrder(buyerId: Long, req: CreateOrderRequest): OrderResponse {
-    // 1. Save order (same transaction)
     val savedOrder = orderJpaRepository.save(order)
+    val event = OrderCreatedEvent(
+        orderId = savedOrder.id!!,
+        orderNumber = savedOrder.orderNumber,
+        buyerId = buyerId,
+        sellerIds = sellerIds.toList(),
+        totalAmount = savedOrder.totalAmount
+    )
 
-    // 2. Save event to Outbox (same transaction)
     outboxEventService.saveEvent(
+        eventId = event.eventId,
         aggregateType = "Order",
         aggregateId = savedOrder.id.toString(),
         eventType = "OrderCreated",
-        payload = mapOf(
-            "orderId" to savedOrder.id,
-            "buyerId" to buyerId,
-            "sellerIds" to sellerIds.toList(),
-            "totalAmount" to savedOrder.totalAmount
-        )
+        payload = objectMapper.writeValueAsString(event)
     )
-    // On commit, both are saved or both are rolled back
 
     return OrderResponse.from(savedOrder)
 }
 ```
 
-### 5.3 Separate Process Publishes to Message Queue
+### 5.3 Production-Safe Outbox Publisher (`SKIP LOCKED` + Broker ACK)
 
-```kotlin
-// OutboxPublisher.kt
-@Component
-@Profile("docker", "prod")
-class OutboxPublisher(
-    private val outboxJpaRepository: OutboxJpaRepository,
-    private val kafkaTemplate: KafkaTemplate<String, Any>
-) {
-    @Scheduled(fixedDelay = 1000)  // Every 1 second
-    @Transactional
-    fun publishPendingEvents() {
-        val pendingEvents = outboxJpaRepository.findRetryableEvents()
+Avoid the two most common Outbox bugs:
 
-        pendingEvents.forEach { event ->
-            try {
-                val topic = determineTopicForEvent(event.eventType)
-                kafkaTemplate.send(topic, event.aggregateId, event.payload)
-                event.markAsProcessed()
-            } catch (e: Exception) {
-                event.markAsFailed(e.message ?: "Unknown error")
-            }
-            outboxJpaRepository.save(event)
-        }
-    }
-
-    // Clean up processed events older than 7 days
-    @Scheduled(cron = "0 0 * * * *")
-    fun cleanupProcessedEvents() {
-        val cutoff = LocalDateTime.now().minusDays(7)
-        outboxJpaRepository.deleteProcessedEventsBefore(PROCESSED, cutoff)
-    }
-}
-```
-
-### 5.4 Outbox Entity
-
-```kotlin
-// OutboxEvent.kt
-@Entity
-@Table(name = "outbox_events")
-class OutboxEvent(
-    val aggregateType: String,    // "Order"
-    val aggregateId: String,      // "123"
-    val eventType: String,        // "OrderCreated"
-    val payload: String,          // JSON
-
-    var status: OutboxStatus = OutboxStatus.PENDING,
-    var retryCount: Int = 0
-) {
-    fun markAsProcessed() {
-        this.status = OutboxStatus.PROCESSED
-        this.processedAt = LocalDateTime.now()
-    }
-
-    fun markAsFailed(error: String) {
-        this.retryCount++
-        if (this.retryCount >= MAX_RETRY_COUNT) {
-            this.status = OutboxStatus.FAILED
-        }
-    }
-}
-```
-
----
-
-## 6. Duplicate Publishing and Idempotency
-
-### 6.1 Cases Where Duplicate Publishing Occurs
-
-Since the Outbox pattern guarantees **at-least-once** delivery, duplicate publishing can occur.
-
-**Case 1: Kafka publish succeeds, but DB update fails before completing**
-
-```
-OutboxPublisher execution flow:
-
-1. Query PENDING events             OK
-2. Publish to Kafka                 OK (message sent)
-3. Update status = PROCESSED        X  (server crash!)
-   ---------------------------------
-   |  What if the app dies here?   |
-   ---------------------------------
-
-After restart:
-- DB still shows status = PENDING
-- OutboxPublisher publishes the same event again
-- Consumer receives the same message twice
-```
-
-**Case 2: Network timeout**
-
-```
-1. Send publish request to Kafka    OK
-2. Kafka stores the message         OK
-3. Network timeout during response  X
-   ---------------------------------
-   |  Producer perceives failure   |
-   |  But Kafka actually stored it |
-   ---------------------------------
-
-4. Retry logic publishes again
-5. Kafka now has 2 copies of the same message
-```
-
-**Case 3: Simultaneous processing across multiple instances**
-
-```
-+------------------+     +------------------+
-|   Instance A     |     |   Instance B     |
-|                  |     |                  |
-| 1. Query event   |     | 1. Query event   |
-|    (id=1, PENDING)     |    (id=1, PENDING)
-|                  |     |                  |
-| 2. Publish to    |     | 2. Publish to    |
-|    Kafka         |     |    Kafka         |
-|                  |     |                  |
-| 3. PROCESSED     |     | 3. PROCESSED     |
-+------------------+     +------------------+
-
--> Same event published twice
-```
-
-### 6.2 Duplicate Handling Strategies
-
-**Strategy 1: Ensure idempotency in the Consumer (recommended)**
-
-```kotlin
-@Component
-class OrderEventConsumer(
-    private val processedEventRepository: ProcessedEventRepository,
-    private val emailService: EmailService
-) {
-    @KafkaListener(topics = ["marketplace.order.created"])
-    fun handleOrderCreated(payload: Map<String, Any>, ack: Acknowledgment) {
-        val eventId = payload["eventId"] as String
-
-        // 1. Check if this event was already processed
-        if (processedEventRepository.existsById(eventId)) {
-            log.info("Event already processed, skipping: $eventId")
-            ack.acknowledge()
-            return
-        }
-
-        // 2. Execute business logic
-        emailService.sendOrderConfirmation(payload)
-
-        // 3. Record processing completion
-        processedEventRepository.save(ProcessedEvent(eventId))
-
-        ack.acknowledge()
-    }
-}
-```
-
-**Strategy 2: Prevent duplicates with DB unique constraints**
-
-```kotlin
-// Email sending record table
-@Entity
-@Table(
-    uniqueConstraints = [
-        UniqueConstraint(columnNames = ["order_id", "email_type"])
-    ]
-)
-class EmailSentRecord(
-    val orderId: Long,
-    val emailType: String,  // "ORDER_CONFIRMATION"
-    val sentAt: LocalDateTime = LocalDateTime.now()
-)
-
-// Used in the Consumer
-fun sendOrderConfirmation(orderId: Long) {
-    try {
-        emailSentRecordRepository.save(
-            EmailSentRecord(orderId, "ORDER_CONFIRMATION")
-        )
-        // Save succeeded = first processing -> send email
-        emailService.send(...)
-    } catch (e: DataIntegrityViolationException) {
-        // Unique constraint violation = already processed -> skip
-        log.info("Email already sent, skipping: orderId=$orderId")
-    }
-}
-```
-
-**Strategy 3: Prevent concurrent processing with distributed locks**
-
-```kotlin
-@Component
-class OutboxPublisher(
-    private val redissonClient: RedissonClient
-) {
-    @Scheduled(fixedDelay = 1000)
-    fun publishPendingEvents() {
-        val lock = redissonClient.getLock("outbox-publisher-lock")
-
-        // Only one instance executes
-        if (lock.tryLock(0, 5, TimeUnit.SECONDS)) {
-            try {
-                doPublish()
-            } finally {
-                lock.unlock()
-            }
-        }
-    }
-}
-```
-
-**Strategy 4: Prevent concurrent reads with SELECT FOR UPDATE**
+1. **Fire-and-forget `kafkaTemplate.send()`**: `send()` is asynchronous. Always await broker acknowledgement with `.get(5, TimeUnit.SECONDS)` before marking the row `PROCESSED`.
+2. **Blocking or duplicate reads across pods**: Use **`FOR UPDATE SKIP LOCKED` + `LIMIT`** so multiple instances claim disjoint batches without blocking each other.
 
 ```kotlin
 interface OutboxJpaRepository : JpaRepository<OutboxEvent, Long> {
 
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT e FROM OutboxEvent e WHERE e.status = :status ORDER BY e.createdAt")
-    fun findPendingEventsWithLock(status: OutboxStatus): List<OutboxEvent>
+    @Query(
+        value = """
+        SELECT * FROM outbox_events
+        WHERE status = 'PENDING'
+        ORDER BY created_at ASC
+        LIMIT :batchSize
+        FOR UPDATE SKIP LOCKED
+        """,
+        nativeQuery = true
+    )
+    fun findPendingBatchForUpdate(batchSize: Int): List<OutboxEvent>
+
+    @Modifying
+    @Query("DELETE FROM OutboxEvent e WHERE e.status = :status AND e.processedAt < :cutoff")
+    fun deleteProcessedEventsBefore(status: OutboxStatus, cutoff: Instant): Int
 }
 ```
 
-### 6.3 Idempotency Design Principles
+```kotlin
+@Component
+@Profile("docker", "prod")
+class OutboxPublisher(
+    private val outboxJpaRepository: OutboxJpaRepository,
+    private val stringKafkaTemplate: KafkaTemplate<String, String>
+) {
+    @Scheduled(fixedDelay = 1000)
+    @Transactional
+    fun publishPendingEvents() {
+        val pendingEvents = outboxJpaRepository.findPendingBatchForUpdate(batchSize = 100)
 
-| Principle | Description | Example |
-|-----------|-------------|---------|
-| **Unique Identifier** | Include a unique ID in every event | `eventId: UUID` |
-| **Processing Record** | Store processed event IDs | `processed_events` table |
-| **Business Key** | Check duplicates by natural key | `orderId + emailType` |
-| **Result Consistency** | Same result after N executions | `UPDATE ... SET status = 'SENT'` |
+        pendingEvents.forEach { event ->
+            try {
+                val topic = determineTopicForEvent(event.eventType)
+                stringKafkaTemplate
+                    .send(topic, event.aggregateId, event.payload)
+                    .get(5, TimeUnit.SECONDS)
+                event.markAsProcessed()
+            } catch (ex: Exception) {
+                event.markAsFailed(ex.message ?: "Kafka publish failed")
+            }
+        }
+    }
 
+    @Scheduled(cron = "0 0 * * * *")
+    @Transactional
+    fun cleanupProcessedEvents() {
+        val cutoff = Instant.now().minus(7, ChronoUnit.DAYS)
+        outboxJpaRepository.deleteProcessedEventsBefore(OutboxStatus.PROCESSED, cutoff)
+    }
+
+    private fun determineTopicForEvent(eventType: String): String = when (eventType) {
+        "OrderCreated" -> KafkaConfig.ORDER_CREATED_TOPIC
+        "OrderStatusChanged" -> KafkaConfig.ORDER_STATUS_CHANGED_TOPIC
+        else -> throw IllegalArgumentException("Unknown eventType: $eventType")
+    }
+}
 ```
-Idempotent operation examples:
 
-OK Idempotent: UPDATE status = 'SENT' WHERE id = 123
-               (Result is the same no matter how many times it runs)
+> **Avoid Double JSON Serialization**: Because `OutboxEvent.payload` is already serialized JSON text, publish it using `StringSerializer` (`KafkaTemplate<String, String>`), not a JSON serializer that would wrap and escape it twice.
 
-X  Not idempotent: INSERT INTO emails (order_id, ...)
-                   (Running multiple times creates duplicate data)
+### 5.4 Polling Outbox vs. Debezium CDC vs. Spring Modulith
 
-X  Not idempotent: UPDATE point = point + 100
-                   (Running multiple times keeps increasing)
-
-OK Idempotent: UPDATE point = 1100 WHERE id = 123 AND point = 1000
-               (Conditional update ensures idempotency)
-```
+| Approach | Mechanism | Strengths | Trade-offs |
+|----------|-----------|-----------|------------|
+| **Spring Modulith / `@TransactionalEventListener`** | In-process event publication registry | No external broker needed | Scoped to a single deployable modular monolith |
+| **Polling Outbox (`SKIP LOCKED`)** | Scheduled batch query + Kafka send | Simple to build and operate | Polling latency (hundreds of ms–1s) + DB read load |
+| **CDC (Debezium + Kafka Connect)** | Streams DB binlog / WAL directly | Sub-second latency, zero polling queries | Adds Kafka Connect cluster operations |
 
 ---
 
-## 7. Kafka Fundamentals
+## 6. Duplicate Delivery and Idempotent Consumers
 
-### 7.1 Kafka Architecture
+### 6.1 Why Duplicates Are Inevitable
 
-```
-+------------------------------------------------------------------+
-|                        Kafka Cluster                               |
-|                                                                    |
-|   +----------------------------------------------------------+   |
-|   |              Topic: marketplace.order.created              |   |
-|   |                                                            |   |
-|   |   Partition 0: [msg0] [msg3] [msg6] ---->  offset         |   |
-|   |   Partition 1: [msg1] [msg4] [msg7] ---->  offset         |   |
-|   |   Partition 2: [msg2] [msg5] [msg8] ---->  offset         |   |
-|   |                                                            |   |
-|   +----------------------------------------------------------+   |
-|                                                                    |
-+------------------------------------------------------------------+
-```
+- App crashes after Kafka ACKs the message but before `status = PROCESSED` commits to DB
+- Network timeout during broker response causes producer retries
+- Consumer finishes work and crashes right before committing its Kafka offset
 
-#### Key Terms
+### 6.2 Race-Free Idempotent Consumer (PK Preemptive Insert + `@Transactional`)
 
-| Term | Description |
-|------|-------------|
-| **Topic** | Message category (similar to a table) |
-| **Partition** | A subdivision of a topic (for parallel processing) |
-| **Offset** | Position of a message within a partition |
-| **Consumer Group** | A set of consumers that consume messages together |
-
-### 7.2 Partitions and Parallel Processing
-
-```
-Topic: orders (3 partitions)
-
-[Producer]
-    |
-    +-- key=order-123 -->  Partition 0
-    +-- key=order-456 -->  Partition 1
-    +-- key=order-789 -->  Partition 2
-
-[Consumer Group: email-service]
-    |
-    +-- Consumer 1 <-- Partition 0
-    +-- Consumer 2 <-- Partition 1
-    +-- Consumer 3 <-- Partition 2
-
--> 3 Consumers process in parallel
--> Same key (orderId) goes to the same partition -> order guaranteed
-```
-
-### 7.3 Consumer Group
-
-```
-Processing the same message for different purposes:
-
-Topic: marketplace.order.created
-              |
-              +-->  Consumer Group: email-service
-              |         +-- Send order confirmation email
-              |
-              +-->  Consumer Group: notification-service
-              |         +-- Send push notification
-              |
-              +-->  Consumer Group: analytics-service
-                        +-- Aggregate order statistics
-
-Each group receives all messages (independent processing)
-```
-
-### 7.4 Message Retention Policy
-
-**Kafka's characteristic: Messages are NOT deleted after consumption**
-
-```
-Traditional message queue (RabbitMQ, etc.):
-+-----------------------------------------+
-| Queue: [msg1] [msg2] [msg3]             |
-|              v                          |
-|        Consumer consumes msg1           |
-|              v                          |
-| Queue: [msg2] [msg3]  <- msg1 deleted   |
-+-----------------------------------------+
-
-Kafka:
-+-----------------------------------------+
-| Topic: [msg1] [msg2] [msg3]             |
-|              v                          |
-|        Consumer consumes msg1           |
-|              v                          |
-| Topic: [msg1] [msg2] [msg3]  <- intact! |
-|         ^                               |
-|    Only the consumer's offset moves     |
-|    (0 -> 1)                             |
-+-----------------------------------------+
-```
-
-#### Why Doesn't Kafka Delete Messages?
-
-| Reason | Description |
-|--------|-------------|
-| **Multiple Consumer Groups** | Each group independently consumes the same messages |
-| **Reprocessing (Replay)** | Move offset back to reprocess past messages |
-| **Failure Recovery** | Process missed messages when consumer restarts |
-| **Audit Log** | Ability to trace past events |
-
-#### Retention Configuration
-
-```yaml
-# Kafka Topic configuration example
-retention.ms: 604800000     # 7 days (milliseconds)
-retention.bytes: -1         # No size limit (-1)
-
-# Or
-retention.hours: 168        # 7 days (hours)
-```
-
-#### Consumer Offset Management
-
-```
-Partition 0: [msg0] [msg1] [msg2] [msg3] [msg4] [msg5]
-              offset: 0     1      2      3      4      5
-
-Consumer Group A: offset = 3  (msg0~2 processed, processing from msg3)
-Consumer Group B: offset = 1  (msg0 processed, processing from msg1)
-Consumer Group C: offset = 5  (all processed)
-
--> Each group manages its own progress (offset) independently
--> Messages themselves are deleted according to the retention policy
-```
-
-#### Reprocessing (Replay) Use Cases
-
-**Usage scenarios:**
-- Reprocessing past data after a bug fix
-- Processing past events when adding a new Consumer Group
-- Re-querying events for data analysis
-
----
-
-## 8. Kafka Configuration
-
-### 8.1 Project's Kafka Config
+Checking `existsById()` before running business logic suffers from a Check-Then-Act race under concurrent redelivery. Instead, **insert into `processed_events(event_id PRIMARY KEY)` first** inside the same DB transaction:
 
 ```kotlin
-// KafkaConfig.kt
+@Entity
+@Table(name = "processed_events")
+class ProcessedEvent(
+    @Id
+    @Column(name = "event_id", length = 36)
+    val eventId: String,
+    val processedAt: Instant = Instant.now()
+)
+```
+
+```kotlin
+@Service
+class OrderEventProcessor(
+    private val processedEventRepository: ProcessedEventRepository,
+    private val emailService: EmailService
+) {
+    @Transactional
+    fun processOrderCreated(event: OrderCreatedEvent) {
+        try {
+            processedEventRepository.saveAndFlush(ProcessedEvent(eventId = event.eventId))
+        } catch (ex: DataIntegrityViolationException) {
+            return
+        }
+
+        emailService.sendOrderConfirmation(event.orderId, event.buyerId)
+    }
+}
+```
+
+---
+
+## 7. Apache Kafka 4.0 (KRaft) Fundamentals
+
+### 7.1 ZooKeeper Removal and KRaft Mode
+
+**Apache Kafka 4.0 completely removes ZooKeeper support.** Metadata consensus now runs natively via **KRaft (Kafka Raft)**, drastically simplifying both local Docker setups and production clusters.
+
+```yaml
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: marketplace-kafka
+    ports:
+      - "127.0.0.1:9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+```
+
+### 7.2 Topic, Partition, Offset, and Ordering
+
+```
+Topic: marketplace.order.created (3 partitions)
+
+[Producer]
+    ├── key=order-123 ──▶ Partition 0: [offset 0] [offset 1]
+    ├── key=order-456 ──▶ Partition 1: [offset 0] [offset 1]
+    └── key=order-789 ──▶ Partition 2: [offset 0] [offset 1]
+
+[Consumer Group: email-service]     → 1 consumer per partition (parallelism)
+[Consumer Group: analytics-service] → independent offsets on the same topic
+```
+
+Kafka guarantees ordering **within a single partition**, not across a whole topic. Passing `orderId` as the record key routes every lifecycle event for that order to the same partition.
+
+### 7.3 Message Retention
+
+Consumers advance their offset without deleting records, enabling disaster recovery and event replay:
+
+```properties
+# Topic-level override (milliseconds only)
+retention.ms=604800000
+retention.bytes=-1
+
+# Broker-level default (server.properties)
+log.retention.hours=168
+```
+
+---
+
+## 8. Spring Boot 4 Kafka Setup, DLT (`@RetryableTopic`), and Poison Pill Defense
+
+### 8.1 Producer Configuration (`KafkaConfig`)
+
+Spring Boot 4 / Spring for Apache Kafka 4.0 moves JSON serialization to Jackson 3 (`JacksonJsonSerializer` / `JacksonJsonDeserializer`). For pre-serialized Outbox JSON strings, use `StringSerializer`.
+
+```kotlin
 @Configuration
 @Profile("docker", "prod")
-class KafkaConfig {
-
+class KafkaConfig(
+    @Value("\${spring.kafka.bootstrap-servers}") private val bootstrapServers: String
+) {
     companion object {
         const val ORDER_CREATED_TOPIC = "marketplace.order.created"
         const val ORDER_STATUS_CHANGED_TOPIC = "marketplace.order.status-changed"
     }
 
     @Bean
-    fun producerFactory(): ProducerFactory<String, Any> {
-        return DefaultKafkaProducerFactory(mapOf(
-            ProducerConfig.BOOTSTRAP_SERVERS_CONFIG to bootstrapServers,
-            ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG to StringSerializer::class.java,
-            ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG to JsonSerializer::class.java,
-            ProducerConfig.ACKS_CONFIG to "all",        // Confirm all replicas
-            ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG to true  // Prevent duplicates
-        ))
-    }
+    fun stringProducerFactory(): ProducerFactory<String, String> =
+        DefaultKafkaProducerFactory(
+            mapOf(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG to bootstrapServers,
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG to StringSerializer::class.java,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG to StringSerializer::class.java,
+                ProducerConfig.ACKS_CONFIG to "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG to true,
+                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG to 30_000
+            )
+        )
+
+    @Bean
+    fun stringKafkaTemplate(
+        stringProducerFactory: ProducerFactory<String, String>
+    ): KafkaTemplate<String, String> = KafkaTemplate(stringProducerFactory)
 }
 ```
 
-### 8.2 Consumer Implementation Example
+### 8.2 Type-Safe Consumer with Non-Blocking Retry and DLT (`@RetryableTopic`)
+
+Without a dead-letter strategy, a malformed payload (poison pill) or flaky downstream API blocks the entire partition forever. Combine **`ErrorHandlingDeserializer`** with **`@RetryableTopic`** so failing events shift to retry topics (`-retry-0`, `-retry-1`) and finally land in `.dlt`:
 
 ```kotlin
 @Component
 class OrderEventConsumer(
-    private val emailService: EmailService
+    private val objectMapper: tools.jackson.databind.ObjectMapper,
+    private val orderEventProcessor: OrderEventProcessor
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @RetryableTopic(
+        attempts = "4",
+        backOff = BackOff(delay = 2_000, multiplier = 2.0, maxDelay = 30_000),
+        dltTopicSuffix = ".dlt",
+        exclude = [IllegalArgumentException::class]
+    )
     @KafkaListener(
-        topics = ["marketplace.order.created"],
+        topics = [KafkaConfig.ORDER_CREATED_TOPIC],
         groupId = "email-service"
     )
-    fun handleOrderCreated(
-        payload: Map<String, Any>,
-        ack: Acknowledgment
+    fun handleOrderCreated(rawPayload: String) {
+        val event = objectMapper.readValue(rawPayload, OrderCreatedEvent::class.java)
+        orderEventProcessor.processOrderCreated(event)
+    }
+
+    @DltHandler
+    fun handleDlt(
+        rawPayload: String,
+        @Header(KafkaHeaders.RECEIVED_TOPIC) topic: String,
+        @Header(KafkaHeaders.EXCEPTION_MESSAGE) errorMessage: String
     ) {
-        val orderId = payload["orderId"] as Long
-        val buyerId = payload["buyerId"] as Long
-
-        // Idempotency check (prevent duplicate processing)
-        if (emailService.alreadySent(orderId)) {
-            ack.acknowledge()
-            return
-        }
-
-        emailService.sendOrderConfirmation(orderId, buyerId)
-        ack.acknowledge()  // Commit after processing complete
+        log.error("Event moved to DLT [topic={}, error={}]: {}", topic, errorMessage, rawPayload)
     }
 }
 ```
 
 ---
 
-## 9. End-to-End Flow Summary
+## 9. End-to-End Flow and Cloud / Managed Alternatives
+
+### 9.1 End-to-End Architecture Flow
 
 ```
-+------------------------------------------------------------------+
-|  1. Order creation request                                         |
-|     POST /api/v1/orders                                           |
-+------------------------------------------------------------------+
-                              |
-                              v
-+------------------------------------------------------------------+
-|  2. OrderService.createOrder() - Single transaction                |
-|                                                                    |
-|     orders table             outbox_events table                  |
-|     +---------------+       +-------------------+                 |
-|     | INSERT order  |       | INSERT event      |                 |
-|     | id=123        |       | type=OrderCreated  |                |
-|     | status=PENDING|       | status=PENDING     |                |
-|     +---------------+       +-------------------+                 |
-|                                                                    |
-|     -> Return response (fast)                                      |
-+------------------------------------------------------------------+
-                              |
-                              v
-+------------------------------------------------------------------+
-|  3. OutboxPublisher (runs every 1 second)                          |
-|                                                                    |
-|     Query outbox_events (status=PENDING)                          |
-|              |                                                     |
-|              v                                                     |
-|     Publish to Kafka -->  marketplace.order.created               |
-|              |                                                     |
-|              v                                                     |
-|     Update status = PROCESSED                                      |
-+------------------------------------------------------------------+
-                              |
-                              v
-+------------------------------------------------------------------+
-|  4. Kafka Consumers (each processes independently)                 |
-|                                                                    |
-|     +------------------+  +------------------+                    |
-|     | EmailService     |  | NotificationSvc  |                    |
-|     | Order confirm    |  | Push notification|                    |
-|     | email            |  |                  |                    |
-|     +------------------+  +------------------+                    |
-+------------------------------------------------------------------+
+1. POST /api/v1/orders
+         │
+         ▼
+2. OrderService.createOrder()  [Single DB Transaction]
+   ├── INSERT orders
+   └── INSERT outbox_events (event_id, status='PENDING')
+         │
+         ▼
+3. OutboxPublisher (FOR UPDATE SKIP LOCKED) or Debezium CDC
+   ├── Publish to Kafka 4.0 (KRaft) + await broker ACK
+   └── Mark status = 'PROCESSED'
+         │
+         ▼
+4. Kafka Consumers (email-service, notification-service, analytics-service)
+   ├── Preemptive PK INSERT into processed_events (idempotency)
+   ├── Transient error → @RetryableTopic (non-blocking exponential backoff)
+   └── Exhausted retries → .dlt isolation + alert
 ```
+
+### 9.2 In Production: Self-Hosted Open Source vs. Cloud & Managed Alternatives
+
+Operating Kafka brokers involves disk I/O tuning, partition rebalancing, upgrades, and capacity planning. Match your operational model to team size:
+
+| Area | Self-Hosted Open Source | Cloud / Commercial Managed | Practical Guidance |
+|------|------|------|------|
+| **Event Streaming Broker** | Self-hosted Kafka 4.0 (KRaft / Strimzi on K8s) | **Amazon MSK** (Provisioned / Serverless), **Confluent Cloud** | Without dedicated platform engineers, MSK or Confluent Cloud usually delivers a lower total cost of ownership. |
+| **Lightweight Async Messaging** | Kafka / RabbitMQ | **AWS SQS + SNS Fan-out**, **AWS EventBridge** | If you do not need offset replay or massive stream throughput, SQS + SNS cuts operational overhead by an order of magnitude. |
+| **Schema Governance** | Self-hosted Schema Registry | **AWS Glue Schema Registry**, **Confluent Schema Registry** | Automatically enforces `BACKWARD` schema compatibility in CI as teams grow. |
+| **Pipeline Observability** | Kafka Exporter + Prometheus + Grafana | **Datadog (Kafka / MSK Integration & Data Streams Monitoring)** | Always alert on three signals: **Consumer Lag spikes**, **DLT arrivals (> 0)**, and **Outbox `PENDING` backlog age**. |
 
 ---
 
 ## 10. FAQ (Interview Prep)
 
-### Q1. What are the pros and cons of event-driven architecture?
+### Q1. What are the trade-offs of Event-Driven Architecture?
 
-**Pros:**
-- Loose coupling between services (decoupling)
-- Reduced response time through asynchronous processing
-- Independent scaling of individual services
-- Failure isolation (one service failure doesn't propagate)
-
-**Cons:**
-- Difficult debugging (complex flow tracing)
-- Eventual consistency
-- Must consider message ordering and duplicate handling
-- Increased infrastructure complexity
+- **Pros**: Loose coupling, faster core APIs, independent horizontal scaling, fault isolation
+- **Cons**: Eventual consistency, harder distributed debugging (requires OpenTelemetry tracing in Part 6), duplicate/ordering/DLT overhead
 
 ### Q2. Why use the Outbox pattern?
 
-DB persistence and message publishing are separate transactions, so only one might succeed (dual write problem). The Outbox pattern stores events in the same DB transaction to guarantee atomicity, and a separate process later publishes them to the message queue.
+Because database commits and broker publishes cannot join one atomic transaction (the dual-write problem). Writing the event into the same DB transaction eliminates lost events, while a separate relay handles delivery.
 
-### Q3. At-least-once vs At-most-once vs Exactly-once?
+### Q3. At-most-once vs. At-least-once vs. Exactly-once?
 
-| Guarantee Level | Meaning | Implementation |
-|----------------|---------|----------------|
-| At-most-once | At most once (possible loss) | Commit before processing |
-| At-least-once | At least once (possible duplicates) | Commit after processing |
-| Exactly-once | Exactly once | Transaction + idempotency |
+Most production systems choose **At-least-once + idempotent consumers**. Kafka's built-in exactly-once semantics cover Kafka-to-Kafka streams only; once external databases or APIs are involved, consumer idempotency is still required.
 
-In practice, **at-least-once + consumer idempotency** is the realistic choice.
+### Q4. How do you guarantee strict ordering?
 
-### Q4. How do you implement consumer idempotency?
+Route related events with the same partition key (`orderId`). Note that non-blocking `@RetryableTopic` can reorder messages when one fails; for strictly ordered streams, use blocking retries before routing to DLT.
 
-```kotlin
-fun handleEvent(event: OrderCreatedEvent, ack: Acknowledgment) {
-    // 1. Check if already processed
-    if (processedEventRepository.exists(event.eventId)) {
-        ack.acknowledge()
-        return
-    }
+### Q5. Kafka vs. AWS SQS + SNS?
 
-    // 2. Execute business logic
-    processOrder(event)
-
-    // 3. Record processing completion
-    processedEventRepository.save(event.eventId)
-
-    ack.acknowledge()
-}
-```
-
-### Q5. What if message ordering matters?
-
-Messages with the same key (e.g., orderId) go to the same partition, so ordering is guaranteed.
-
-```kotlin
-// Events for the same order go to the same partition
-kafkaTemplate.send(topic, orderId.toString(), payload)
-```
-
-### Q6. Kafka vs RabbitMQ: How to choose?
-
-| Criteria | Kafka | RabbitMQ |
-|----------|-------|----------|
-| Throughput | High (millions of msg/s) | Medium |
-| Message Retention | Persistent storage | Deleted after consumption |
-| Reprocessing | Possible (move offset) | Difficult |
-| Routing | Simple | Complex routing possible |
-| Use Case | Event streaming, logs | Task queues, RPC |
-
----
-
-## 11. Project File Structure
-
-```
-marketplace/
-+-- marketplace-domain/
-|   +-- src/main/kotlin/.../outbox/
-|       +-- OutboxEvent.kt              # Outbox entity
-|
-+-- marketplace-infra/
-|   +-- src/main/kotlin/.../outbox/
-|       +-- OutboxJpaRepository.kt      # Repository
-|
-+-- marketplace-api/
-|   +-- src/main/kotlin/.../
-|       +-- config/
-|       |   +-- KafkaConfig.kt          # Kafka configuration
-|       +-- outbox/
-|       |   +-- OutboxPublisher.kt      # Publishing scheduler
-|       +-- order/
-|           +-- OrderService.kt         # Event persistence
-|
-+-- docker-compose.yml                  # Kafka, Zookeeper
-```
+Choose **Kafka / Amazon MSK** when you need replayable event logs, multiple independent consumer groups, or high-throughput streaming. Choose **AWS SQS + SNS** for straightforward async decoupling with minimal operations.
 
 ---
 
 ## Summary
 
-### Core Pattern Comparison
+### Key Patterns
 
-| Pattern | Purpose | Key Concept |
-|---------|---------|-------------|
-| **Event-Driven** | Loose coupling between services | Producer -> Queue -> Consumer |
-| **Outbox Pattern** | Event publishing reliability | Store DB and event in the same transaction |
-| **Idempotency** | Duplicate message handling | Same result after processing same message N times |
-
-### Message Guarantee Levels
-
-| Guarantee Level | Meaning | Implementation |
-|----------------|---------|----------------|
-| At-most-once | At most once (possible loss) | Commit before processing |
-| At-least-once | At least once (possible duplicates) | Commit after processing |
-| Exactly-once | Exactly once | Transaction + idempotency |
+| Pattern | Goal | Production Essential |
+|---------|------|----------------------|
+| **Transactional Outbox** | Eliminate dual writes | `(status, created_at)` index + `SKIP LOCKED` + broker ACK |
+| **Idempotent Consumer** | Safe duplicate handling | Preemptive PK insert into `processed_events` inside TX |
+| **Non-Blocking Retry + DLT** | Fault isolation | `@RetryableTopic` + `ErrorHandlingDeserializer` + DLT alerts |
+| **Kafka 4.0 KRaft** | Simpler operations | No ZooKeeper, partition-key ordering |
 
 ### Quick Checklist
 
-- [ ] Are events stored in the same transaction as the DB? (Outbox pattern)
-- [ ] Is idempotency guaranteed in the consumer?
-- [ ] Are duplicate checks performed using event IDs?
-- [ ] Is ordering guaranteed for messages with the same key? (partition key)
-- [ ] Is there a retry/DLQ strategy for processing failures?
-- [ ] Are events named in past tense? (OrderCreated)
-- [ ] Do events contain all necessary information? (self-containment)
+- [ ] Are business data and outbox events persisted in the same DB transaction?
+- [ ] Does `outbox_events` have a `(status, created_at)` composite index and `FOR UPDATE SKIP LOCKED`?
+- [ ] Does the publisher await broker ACK (`.get()`) before marking rows `PROCESSED`?
+- [ ] Are pre-serialized JSON payloads published with `StringSerializer` to prevent double serialization?
+- [ ] Does consumer idempotency use a preemptive PK/UNIQUE insert rather than `existsById`?
+- [ ] Are `@RetryableTopic`, `.dlt`, and `ErrorHandlingDeserializer` configured against poison pills?
+- [ ] Are Consumer Lag, DLT arrivals, and Outbox `PENDING` backlog monitored and alerted?
 
 ---
 
-The next part covers **Resilience Patterns (Circuit Breaker, Rate Limiter)**.
+Next, Part 4 covers **Resilience Patterns (Resilience4j, Spring Framework 7 `@Retryable`, and AWS/Envoy boundaries)**.
 
 [Next: Part 4 - Resilience Patterns](/en/blog/springboot-practical-guide-4)
