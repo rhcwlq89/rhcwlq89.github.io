@@ -2,6 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 2: Database & Testing — Spring Boot 4 · Kotlin Environment Separation, Test Pyramid, Testcontainers"
 description: "On a Spring Boot 4 + Kotlin stack — picking the right DB per environment, the ddl-auto policy, gotchas when implementing a Memory Repository, choosing annotations along the Test Pyramid, when to reach for Dummy/Stub/Spy/Mock/Fake, and using Testcontainers to surface the bugs H2's dialect differences hide. Written with data classes and val/var instead of Lombok. Series Part 2."
 pubDate: "2026-01-11T10:00:00+09:00"
+updatedDate: "2026-12-14T22:15:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "JPA", "Testing", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide2.png"
@@ -73,25 +74,28 @@ flowchart LR
     Base --> Prod
 ```
 
-**Shared config (application.yml)**
+<strong>Shared config (application.yml)</strong>
 
 ```yaml
 spring:
   jpa:
-    show-sql: true
     properties:
       hibernate:
         format_sql: true
         default_batch_fetch_size: 100
     open-in-view: false
+
+logging:
+  level:
+    org.hibernate.SQL: debug   # Prefer SLF4J logger over show-sql (System.out)
 ```
 
-**Local H2 config (application-local.yml)**
+<strong>Local H2 config (application-local.yml)</strong>
 
 ```yaml
 spring:
   datasource:
-    url: jdbc:h2:mem:localdb;DB_CLOSE_DELAY=-1
+    url: jdbc:h2:mem:localdb;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
     driver-class-name: org.h2.Driver
     username: sa
     password:
@@ -104,22 +108,27 @@ spring:
       ddl-auto: create-drop
 ```
 
-**Test H2 config (application-test.yml)**
+<strong>Test H2 config (application-test.yml)</strong>
 
 ```yaml
 spring:
   datasource:
-    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    url: jdbc:h2:mem:testdb;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
     driver-class-name: org.h2.Driver
     username: sa
     password:
   jpa:
     hibernate:
       ddl-auto: create-drop
-    show-sql: false
+
+logging:
+  level:
+    org.hibernate.SQL: warn
 ```
 
-**Docker RDB config (application-staging.yml example)**
+> <strong>Note</strong>: Adding `MODE=MySQL` narrows basic syntax gaps in H2, but compatibility is never 100%. Once you use MySQL-specific functions or index hints, move those tests to Testcontainers (§5).
+
+<strong>Docker RDB config (application-staging.yml example)</strong>
 
 ```yaml
 spring:
@@ -139,8 +148,7 @@ spring:
 ```yaml
 services:
   mysql-db:
-    container_name: mysql-db
-    image: mysql:8.0
+    image: mysql:8.4
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
@@ -149,17 +157,18 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-password}
       TZ: Asia/Seoul
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - db_data:/var/lib/mysql
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
 volumes:
   db_data:
@@ -195,7 +204,7 @@ The graduation point from `ddl-auto` is clear: <strong>as soon as a team shares 
 
 When the task requires a "pure in-memory store," there are three common traps.
 
-**1. ID generation — use `AtomicLong`**
+<strong>1. ID generation — use `AtomicLong`</strong>
 
 ```kotlin
 // Bad — race condition
@@ -207,19 +216,19 @@ private val sequence = AtomicLong(0)
 product.id = sequence.incrementAndGet()
 ```
 
-**2. Defensive copy — never expose the stored reference directly**
+<strong>2. Defensive copy — never expose the stored reference directly</strong>
 
 ```kotlin
 // Dangerous — external callers can mutate the stored object
 return store[id]
 
-// Safe — return a copy
-return store[id]?.copy()  // data class copy()
+// Safe — return a copy (dedicated domain model or explicit snapshot helper)
+return store[id]?.snapshot()
 ```
 
-JPA relies on the persistence context to track changes. A Memory Repository has no such mechanism. Without a defensive copy, tests can corrupt the store's state.
+JPA relies on the persistence context to track changes. A Memory Repository has no such mechanism. Without a defensive copy, tests can corrupt the store's state. (As covered in Part 1 §5.1, JPA entities shouldn't be `data class`es, so provide an explicit copy method or separate the domain model when backing a Fake.)
 
-**3. Pagination — must be implemented manually**
+<strong>3. Pagination — must be implemented manually</strong>
 
 ```kotlin
 fun findAll(pageable: Pageable): Page<Product> {
@@ -246,7 +255,7 @@ These are the JPA options that belong in the shared `application.yml`. Understan
 
 | Option | Recommended value | Reason |
 |--------|------------------|--------|
-| `show-sql` | `true` (dev), `false` (prod) | SQL visibility — performance and security concern in production |
+| `logging.level.org.hibernate.SQL` | `debug` (dev), `warn` (prod) | Prefer the SLF4J logger over `show-sql: true` (which prints to `System.out` outside log control) |
 | `format_sql` | `true` | Query readability |
 | `default_batch_fetch_size` | `100` | Mitigates N+1 by batching fetches into IN queries |
 | `open-in-view` | `false` | Disabling OSIV exposes lazy-loading exceptions at the boundary they actually occur |
@@ -265,7 +274,7 @@ These are the JPA options that belong in the shared `application.yml`. Understan
 | Aggregates, subqueries, multi-join | — | ✅ |
 | Dynamic sort or pagination | — | ✅ |
 
-**JPAQueryFactory bean registration (Kotlin)**
+<strong>JPAQueryFactory bean registration (Kotlin)</strong>
 
 ```kotlin
 @Configuration(proxyBeanMethods = false)
@@ -277,16 +286,22 @@ class QuerydslConfig(
 }
 ```
 
-**build.gradle.kts dependencies**
+<strong>build.gradle.kts dependencies (OpenFeign QueryDSL 7 + KSP)</strong>
 
 ```kotlin
+plugins {
+    id("com.google.devtools.ksp") version "2.3.x"
+}
+
 dependencies {
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 }
 ```
 
-Q-Classes are auto-generated by `kapt` at build time by scanning entity classes. Generated output lands in `build/generated/source/kapt/main` — add this path to `.gitignore`.
+> <strong>Caution — Why not legacy `com.querydsl:5.0.0` + `kapt`</strong>:
+> The original `com.querydsl` project is unmaintained (including CVE-2024-49203) and incompatible with Hibernate 7 / Spring Boot 4.
+> Use the actively maintained <strong>OpenFeign QueryDSL 7.x</strong> fork, and generate Q-Classes with <strong>KSP</strong> (`build/generated/ksp/main`, added to `.gitignore`) instead of legacy `kapt` on Kotlin 2.x.
 
 ### 2.3 Aside: What `@Configuration(proxyBeanMethods = false)` Means
 
@@ -389,7 +404,11 @@ The most common mistake in pre-interview submissions is writing every test with 
 | `@WebMvcTest` | MVC beans only | Fast | Controller HTTP response verification |
 | `@SpringBootTest` | Full context | Slow | E2E, multi-layer integration |
 
-Both `@DataJpaTest` and `@WebMvcTest` apply `@Transactional` by default, rolling back after each test.
+`@DataJpaTest` applies `@Transactional` by default, rolling back after each test. `@WebMvcTest` is a web-only slice with no database or transaction layer at all.
+
+> <strong>Note — Spring Boot 4 modularized test changes</strong>:
+> - <strong>Dedicated slice starters &amp; packages</strong>: Boot 4 splits slice starters (`spring-boot-starter-webmvc-test`, `spring-boot-starter-data-jpa-test`) and relocates annotations (`org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest`, `org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest`).
+> - <strong>`@MockBean` removed → `@MockitoBean`</strong>: Legacy `@MockBean` and `@SpyBean` are removed in Boot 4. Use Spring Test's `@MockitoBean` / `@MockitoSpyBean` (or `@MockkBean` via SpringMockK 5).
 
 ### 3.3 Test Doubles — Dummy, Stub, Spy, Mock, Fake
 
@@ -451,7 +470,7 @@ Implements the interface for real, but backed by memory (or a simple data struct
 
 Validate Repositories with `@DataJpaTest` + real H2 or Testcontainers. Domain layer value objects and entities should almost always be tested as themselves.
 
-**Anti-pattern: excessive mocking**
+<strong>Anti-pattern: excessive mocking</strong>
 
 ```kotlin
 // Bad — test only verifies implementation details, not behavior
@@ -466,11 +485,16 @@ val found = service.find(1L)
 assertThat(found.id).isEqualTo(saved.id)
 ```
 
-**Fixed with a Fake Repository**
+<strong>Fixed with a Fake Repository</strong>
 
-First, what `FakeProductRepository` actually is. It implements the same JPA Repository interface, but it's backed by a `Map` instead of a database.
+First, note an architectural prerequisite for `FakeProductRepository`: <strong>if `ProductRepository` directly extends `JpaRepository`, it inherits 30+ methods and is impractical to fake.</strong> To use a Fake cleanly, define a narrow domain port interface (`ProductRepository`) implemented by a JPA adapter in production and by `FakeProductRepository` in tests.
 
 ```kotlin
+interface ProductRepository {
+    fun save(product: Product): Product
+    fun findByIdOrNull(id: Long): Product?
+}
+
 class FakeProductRepository : ProductRepository {
 
     private val store = ConcurrentHashMap<Long, Product>()
@@ -478,13 +502,13 @@ class FakeProductRepository : ProductRepository {
 
     override fun save(product: Product): Product {
         val id = product.id ?: sequence.incrementAndGet()
-        val saved = product.copy(id = id)
+        val saved = product.withId(id)
         store[id] = saved
         return saved
     }
 
-    override fun findById(id: Long): Optional<Product> =
-        Optional.ofNullable(store[id])
+    override fun findByIdOrNull(id: Long): Product? =
+        store[id]?.snapshot()
 }
 ```
 
@@ -549,32 +573,35 @@ The Mock version above, in contrast, has both `save()` and `findById()` stubbed 
 
 ```kotlin
 @DataJpaTest
+@Import(QuerydslConfig::class)  // Include when testing Querydsl custom repositories
 class ProductRepositoryTest(
-    @Autowired private val productRepository: ProductRepository
+    @Autowired private val productRepository: ProductRepository,
+    @Autowired private val em: TestEntityManager,
 ) : FunSpec({
 
-    test("Save product") {
-        val product = Product(name = "Test Product", price = 10000)
-        val saved = productRepository.save(product)
+    extensions(SpringExtension)
 
-        saved.id shouldNotBe null
-        saved.name shouldBe "Test Product"
-    }
+    test("Save product and reload from DB") {
+        val saved = productRepository.save(Product(name = "Test Product", price = 10000))
+        em.flush()
+        em.clear()  // Clear 1st-level cache so findByIdOrNull runs a real SELECT
 
-    test("Find product by ID") {
-        val product = productRepository.save(Product(name = "Test Product", price = 10000))
+        val found = productRepository.findByIdOrNull(saved.id!!)
 
-        val found = productRepository.findById(product.id!!)
-
-        found.isPresent shouldBe true
-        found.get().name shouldBe "Test Product"
+        found shouldNotBe null
+        found!!.name shouldBe "Test Product"
     }
 })
 ```
 
+> <strong>Caution — Three `@DataJpaTest` gotchas</strong>:
+> - <strong>`em.flush()` + `em.clear()`</strong>: Reading right after `save()` inside the same transaction hits Hibernate's 1st-level cache instead of issuing a `SELECT`, hiding mapping or query bugs.
+> - <strong>`SpringExtension`</strong>: Kotest Specs require `SpringExtension` (per Spec or globally in `ProjectConfig`) for `@Autowired` and `@MockkBean` injection to work.
+> - <strong>Pairing with Testcontainers</strong>: `@DataJpaTest` replaces the DataSource with embedded H2 by default; add `@AutoConfigureTestDatabase(replace = Replace.NONE)` to target a real container.
+
 ### 4.2 Service — Mock vs Fake Trade-offs
 
-**MockK BehaviorSpec (Mock approach)**
+<strong>MockK BehaviorSpec (Mock approach)</strong>
 
 ```kotlin
 class ProductServiceTest : BehaviorSpec({
@@ -599,7 +626,7 @@ class ProductServiceTest : BehaviorSpec({
 })
 ```
 
-**Fake Repository pattern — suited for Services with heavy Repository dependencies**
+<strong>Fake Repository pattern — suited for Services with heavy Repository dependencies</strong>
 
 ```kotlin
 class ProductServiceFakeTest {
@@ -629,11 +656,12 @@ A Fake Repository implements the `ProductRepository` interface using an in-memor
 ```kotlin
 @WebMvcTest(ProductController::class)
 class ProductControllerKotestTest(
-    private val mockMvc: MockMvc,
-    @MockkBean private val productService: ProductService
+    @Autowired private val mockMvc: MockMvc,
+    @Autowired private val jsonMapper: JsonMapper,  // Spring Boot 4 default Jackson 3 bean
+    @MockkBean private val productService: ProductService,
 ) : DescribeSpec({
 
-    val objectMapper = ObjectMapper().registerModule(JavaTimeModule())
+    extensions(SpringExtension)
 
     describe("POST /api/v1/products") {
         context("when a valid request is given") {
@@ -644,7 +672,7 @@ class ProductControllerKotestTest(
                 mockMvc.perform(
                     post("/api/v1/products")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request))
+                        .content(jsonMapper.writeValueAsString(request))
                 )
                     .andExpect(status().isCreated)
                     .andExpect(jsonPath("$.data").value(1))
@@ -658,7 +686,7 @@ class ProductControllerKotestTest(
                 mockMvc.perform(
                     post("/api/v1/products")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(invalidRequest))
+                        .content(jsonMapper.writeValueAsString(invalidRequest))
                 )
                     .andExpect(status().isBadRequest)
             }
@@ -667,11 +695,13 @@ class ProductControllerKotestTest(
 })
 ```
 
-> <strong>Note</strong>: To use `@MockkBean` in Kotlin MockMvc tests, the `spring-mockk` dependency is required.
+> <strong>Note — Spring Boot 4 + SpringMockK 5 &amp; Jackson 3</strong>:
+> Spring Boot 4 defaults to Jackson 3 (`tools.jackson.databind.json.JsonMapper`) with built-in Java Time support, so manual `JavaTimeModule` registration is no longer needed.
+> For `@MockkBean`, use Boot 4-compatible `springmockk:5.x` (or built-in `@MockitoBean` if using Mockito).
 >
 > ```kotlin
 > // build.gradle.kts
-> testImplementation("com.ninja-squad:springmockk:4.0.2")
+> testImplementation("com.ninja-squad:springmockk:5.0.1")
 > ```
 
 ### 4.4 Aside: Kotlin + Kotest BDD Style — Choosing a Spec
@@ -705,46 +735,49 @@ H2 is fast and requires no setup, but it is not identical to MySQL or PostgreSQL
 
 ### 5.2 Testcontainers Setup
 
-**Dependencies (build.gradle.kts)**
+<strong>Dependencies (build.gradle.kts — Testcontainers 2.0 + Spring Boot integration)</strong>
 
 ```kotlin
 dependencies {
-    testImplementation("org.testcontainers:testcontainers:1.19.0")
-    testImplementation("org.testcontainers:mysql:1.19.0")
-    testImplementation("org.testcontainers:junit-jupiter:1.19.0")
+    testImplementation("org.springframework.boot:spring-boot-testcontainers")
+    testImplementation("org.testcontainers:testcontainers-mysql")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter")
 }
 ```
 
-**Test class configuration**
+<strong>Test configuration (`@ServiceConnection` replaces `@DynamicPropertySource`)</strong>
 
 ```kotlin
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfig {
+    @Bean
+    @ServiceConnection
+    fun mysqlContainer(): MySQLContainer = MySQLContainer("mysql:8.4")
+        .withDatabaseName("testdb")
+        .withUsername("test")
+        .withPassword("test")
+}
+
 @SpringBootTest
-@Testcontainers
-class ProductIntegrationTest {
-
-    companion object {
-        @Container
-        @JvmStatic
-        val mysql: MySQLContainer<*> = MySQLContainer("mysql:8.0")
-            .withDatabaseName("testdb")
-            .withUsername("test")
-            .withPassword("test")
-
-        @DynamicPropertySource
-        @JvmStatic
-        fun configureProperties(registry: DynamicPropertyRegistry) {
-            registry.add("spring.datasource.url", mysql::getJdbcUrl)
-            registry.add("spring.datasource.username", mysql::getUsername)
-            registry.add("spring.datasource.password", mysql::getPassword)
-        }
+@Import(TestcontainersConfig::class)
+class ProductIntegrationTest(
+    @Autowired private val productRepository: ProductRepository,
+) {
+    @AfterEach
+    fun tearDown() {
+        productRepository.deleteAllInBatch()
     }
 
     @Test
     fun `native query verification`() {
-        // Test queries that only work correctly on real MySQL
+        // Test queries that only work correctly on real MySQL 8.4
     }
 }
 ```
+
+> <strong>Caution — Two real-world Testcontainers tips</strong>:
+> - <strong>`@TestConfiguration` + `@ServiceConnection`</strong>: eliminates `@DynamicPropertySource` boilerplate and lets Spring's context cache reuse a single MySQL container across integration test classes for faster CI runs.
+> - <strong>Avoid `@Transactional` rollback on full integration tests</strong>: HTTP calls on separate threads (`WebTestClient` / `TestRestTemplate`) or `REQUIRES_NEW` transactions cannot see uncommitted test data or roll back cleanly. Prefer explicit cleanup (`deleteAllInBatch()` or `TRUNCATE`) in `@AfterEach`.
 
 ### 5.3 When to Apply — Always vs Critical Paths Only
 
@@ -768,7 +801,7 @@ Testcontainers is much slower than slice tests due to container startup time. Us
 - <strong>Memory Repository must mimic JPA</strong> — `AtomicLong` for ID generation, defensive copies on return, and manual `PageImpl` for pagination. Skip any of these and tests will silently corrupt state or fail to mirror JPA behavior.
 - <strong>The Test Pyramid keeps the suite fast and maintainable</strong> — `@DataJpaTest` for Repositories, `@WebMvcTest` for Controllers, `@ExtendWith(MockitoExtension.class)` for pure logic. Limit `@SpringBootTest` to one or two E2E scenarios.
 - <strong>Mock at boundaries; use Fake for internal Repository dependencies</strong> — Mock only what you cannot control. For Services with Repository-heavy flows, a Fake Repository exercises actual save/find behavior.
-- <strong>Testcontainers catches what H2 hides</strong> — wire in a real MySQL/PostgreSQL container via `@DynamicPropertySource` whenever native queries or DB-specific features are in play.
+- <strong>Testcontainers catches what H2 hides</strong> — wire in a real MySQL/PostgreSQL container via `@ServiceConnection` whenever native queries or DB-specific features are in play.
 
 Part 3 covers API documentation (Swagger/OpenAPI), cross-cutting concern handling with AOP, and logging infrastructure. You'll see why Swagger is more than just annotating endpoints, and how `@Around` AOP cleanly separates logging and performance measurement from business logic.
 

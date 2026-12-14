@@ -2,6 +2,7 @@
 title: "스프링 사전과제 가이드 2편: Database & Testing — Spring Boot 4 · Kotlin 환경 분리·테스트 피라미드·Testcontainers"
 description: "Spring Boot 4 + Kotlin 환경에서 환경별 DB 선택과 ddl-auto 정책, Memory Repository 구현 시 주의사항, Test Pyramid에 따른 어노테이션 선택 기준, 테스트 대역(Dummy·Stub·Spy·Mock·Fake) 선택 기준, Testcontainers로 H2 방언 차이가 가리는 버그를 잡는 법까지 — data class·val/var로 Lombok 없이 풀이한 시리즈 2편."
 pubDate: 2026-01-11T10:00:00+09:00
+updatedDate: 2026-12-14T22:15:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -84,25 +85,28 @@ flowchart LR
     Base --> Prod
 ```
 
-**공통 설정 (application.yml)**
+<strong>공통 설정 (application.yml)</strong>
 
 ```yaml
 spring:
   jpa:
-    show-sql: true
     properties:
       hibernate:
         format_sql: true
         default_batch_fetch_size: 100
     open-in-view: false
+
+logging:
+  level:
+    org.hibernate.SQL: debug   # show-sql(System.out) 대신 로거 사용 권장
 ```
 
-**로컬 H2 설정 (application-local.yml)**
+<strong>로컬 H2 설정 (application-local.yml)</strong>
 
 ```yaml
 spring:
   datasource:
-    url: jdbc:h2:mem:localdb;DB_CLOSE_DELAY=-1
+    url: jdbc:h2:mem:localdb;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
     driver-class-name: org.h2.Driver
     username: sa
     password:
@@ -115,22 +119,27 @@ spring:
       ddl-auto: create-drop
 ```
 
-**테스트 H2 설정 (application-test.yml)**
+<strong>테스트 H2 설정 (application-test.yml)</strong>
 
 ```yaml
 spring:
   datasource:
-    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    url: jdbc:h2:mem:testdb;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
     driver-class-name: org.h2.Driver
     username: sa
     password:
   jpa:
     hibernate:
       ddl-auto: create-drop
-    show-sql: false
+
+logging:
+  level:
+    org.hibernate.SQL: warn
 ```
 
-**Docker RDB 설정 (application-staging.yml 예시)**
+> <strong>참고</strong>: H2 URL에 `MODE=MySQL`을 붙이면 기본 문법 차이를 일부 줄여주지만 완벽하지는 않다. MySQL 전용 함수·인덱스 힌트가 필요해지면 5절의 Testcontainers로 넘어간다.
+
+<strong>Docker RDB 설정 (application-staging.yml 예시)</strong>
 
 ```yaml
 spring:
@@ -150,8 +159,7 @@ spring:
 ```yaml
 services:
   mysql-db:
-    container_name: mysql-db
-    image: mysql:8.0
+    image: mysql:8.4
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
@@ -160,17 +168,18 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-password}
       TZ: Asia/Seoul
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - db_data:/var/lib/mysql
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
 volumes:
   db_data:
@@ -207,7 +216,7 @@ volumes:
 
 과제에서 "순수 메모리 저장소"를 요구하는 경우, 흔히 빠지는 함정이 세 가지다.
 
-**1. ID 생성 — `AtomicLong`을 써야 한다**
+<strong>1. ID 생성 — `AtomicLong`을 써야 한다</strong>
 
 ```kotlin
 // ❌ 잘못된 예 — 동시성 문제
@@ -219,19 +228,19 @@ private val sequence = AtomicLong(0)
 product.id = sequence.incrementAndGet()
 ```
 
-**2. 방어적 복사 — 반환값이 저장소 원본을 노출하면 안 된다**
+<strong>2. 방어적 복사 — 반환값이 저장소 원본을 노출하면 안 된다</strong>
 
 ```kotlin
 // ❌ 위험 — 외부에서 수정하면 저장소 데이터도 바뀜
 return store[id]
 
-// ✅ 안전 — 새 객체로 복사해서 반환
-return store[id]?.copy()  // data class의 copy()
+// ✅ 안전 — 새 객체로 복사해서 반환 (메모리 전용 data class 또는 별도 copy/snapshot 메서드)
+return store[id]?.snapshot()
 ```
 
-JPA는 영속성 컨텍스트가 변경 감지를 책임지지만, Memory Repository에는 그 메커니즘이 없다. 방어적 복사 없이는 테스트가 저장소 상태를 오염시킨다.
+JPA는 영속성 컨텍스트가 변경 감지를 책임지지만, Memory Repository에는 그 메커니즘이 없다. 방어적 복사 없이는 테스트가 저장소 상태를 오염시킨다. (1편 5.1절에서 봤듯 JPA Entity에는 `data class`를 쓰지 않으므로, 일반 Entity에 Fake를 붙일 때는 별도 복사 메서드를 두거나 도메인 모델을 분리한다.)
 
-**3. 페이징 — 직접 구현해야 한다**
+<strong>3. 페이징 — 직접 구현해야 한다</strong>
 
 ```kotlin
 fun findAll(pageable: Pageable): Page<Product> {
@@ -258,7 +267,7 @@ fun findAll(pageable: Pageable): Page<Product> {
 
 | 옵션 | 권장값 | 이유 |
 |------|--------|------|
-| `show-sql` | `true` (개발), `false` (운영) | SQL 가시성 — 운영에선 성능·보안 이슈 |
+| `logging.level.org.hibernate.SQL` | `debug` (개발), `warn` (운영) | `show-sql: true`는 `System.out`으로 찍혀 로거 제어가 안 되므로 SLF4J 로거 사용 권장 |
 | `format_sql` | `true` | 쿼리 가독성 |
 | `default_batch_fetch_size` | `100` | N+1 문제 완화 (IN 쿼리로 일괄 로딩) |
 | `open-in-view` | `false` | OSIV를 끄면 트랜잭션 범위 밖 지연 로딩 예외가 즉시 드러남 |
@@ -281,7 +290,7 @@ Querydsl을 도입하는 시점의 기준은 다음과 같다.
 | 집계·서브쿼리·다중 조인 | — | ✅ |
 | 정렬·페이징이 동적으로 바뀜 | — | ✅ |
 
-**JPAQueryFactory Bean 등록 (Kotlin)**
+<strong>JPAQueryFactory Bean 등록 (Kotlin)</strong>
 
 ```kotlin
 @Configuration(proxyBeanMethods = false)
@@ -293,16 +302,22 @@ class QuerydslConfig(
 }
 ```
 
-**build.gradle.kts 의존성**
+<strong>build.gradle.kts 의존성 (OpenFeign QueryDSL 7 + KSP)</strong>
 
 ```kotlin
+plugins {
+    id("com.google.devtools.ksp") version "2.3.x"
+}
+
 dependencies {
-    implementation("com.querydsl:querydsl-jpa:5.0.0:jakarta")
-    kapt("com.querydsl:querydsl-apt:5.0.0:jakarta")
+    implementation("io.github.openfeign.querydsl:querydsl-jpa:7.0")
+    ksp("io.github.openfeign.querydsl:querydsl-ksp-codegen:7.0")
 }
 ```
 
-Q-Class는 빌드 시 `kapt`가 엔티티 클래스를 스캔하여 자동 생성한다. 생성 경로는 `build/generated/source/kapt/main` 이며, `.gitignore`에 추가한다.
+> <strong>주의 — 원본 `com.querydsl:5.0.0`과 `kapt`를 쓰지 않는 이유</strong>:
+> 원본 `com.querydsl`은 유지보수가 중단(CVE-2024-49203 포함)됐고 Hibernate 7 / Spring Boot 4와 호환되지 않는다.
+> 현재 표준은 커뮤니티 포크인 <strong>OpenFeign QueryDSL 7.x</strong>이며, Kotlin 2.x에서는 느린 `kapt` 대신 <strong>KSP</strong>(`build/generated/ksp/main`, `.gitignore` 등록)로 Q-Class를 생성한다.
 
 ### 2.3 참고: `@Configuration(proxyBeanMethods = false)`의 의미
 
@@ -407,7 +422,12 @@ flowchart TB
 | `@WebMvcTest` | MVC 관련 빈만 | 빠름 | Controller HTTP 응답 검증 |
 | `@SpringBootTest` | 전체 컨텍스트 | 느림 | E2E, 여러 계층 통합 |
 
-`@DataJpaTest`와 `@WebMvcTest`는 각각 `@Transactional`이 기본 적용되어 테스트 종료 후 자동 롤백된다.
+`@DataJpaTest`는 `@Transactional`이 기본 적용되어 각 테스트 종료 후 자동 롤백된다. 반면 `@WebMvcTest`는 웹 계층만 로드하는 슬라이스이므로 DB·트랜잭션 자체가 없다.
+
+> <strong>참고 — Spring Boot 4 테스트 모듈화 변경점</strong>:
+> - <strong>전용 테스트 스타터</strong>: Boot 4에서는 슬라이스별 스타터(`spring-boot-starter-webmvc-test`, `spring-boot-starter-data-jpa-test`)가 분리됐다.
+>   패키지도 `org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest`, `org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest`로 이동했다.
+> - <strong>`@MockBean` 제거 → `@MockitoBean`</strong>: Boot 4에서 구 `@MockBean`·`@SpyBean`이 제거됐다. Spring Test 공식 `@MockitoBean`·`@MockitoSpyBean`(또는 Kotlin SpringMockK 5의 `@MockkBean`)을 사용한다.
 
 ### 3.3 테스트 대역(Test Double) — Dummy·Stub·Spy·Mock·Fake
 
@@ -469,7 +489,7 @@ Spy가 적합한 상황:
 
 Repository는 `@DataJpaTest` + 실제 H2 또는 Testcontainers로 검증한다. 도메인 계층의 값 객체(VO)·엔티티는 거의 항상 실제 객체를 그대로 쓴다.
 
-**과도한 Mock 사용의 안티패턴**
+<strong>과도한 Mock 사용의 안티패턴</strong>
 
 ```kotlin
 // ❌ 과도한 Mock — 테스트가 구현 세부사항만 검증함
@@ -484,11 +504,18 @@ val found = service.find(1L)
 assertThat(found.id).isEqualTo(saved.id)
 ```
 
-**Fake Repository로 개선**
+<strong>Fake Repository로 개선</strong>
 
-먼저 `FakeProductRepository`의 정체를 명확히 해 두자. JPA Repository 인터페이스를 그대로 구현하되, DB 대신 `Map`으로 동작한다.
+먼저 `FakeProductRepository`의 전제 조건을 짚고 가자. <strong>`ProductRepository`가 `JpaRepository`를 직접 상속하면 메서드가 30개 넘어 Fake로 구현할 수 없다.</strong>
+
+Fake 패턴을 쓰려면 도메인이 필요한 메서드만 선언한 인터페이스(`ProductRepository`)를 먼저 둔다. 운영에서는 JPA 어댑터가, 테스트에서는 `FakeProductRepository`가 이를 구현하는 포트·어댑터 구조로 분리한다.
 
 ```kotlin
+interface ProductRepository {
+    fun save(product: Product): Product
+    fun findByIdOrNull(id: Long): Product?
+}
+
 class FakeProductRepository : ProductRepository {
 
     private val store = ConcurrentHashMap<Long, Product>()
@@ -496,13 +523,13 @@ class FakeProductRepository : ProductRepository {
 
     override fun save(product: Product): Product {
         val id = product.id ?: sequence.incrementAndGet()
-        val saved = product.copy(id = id)
+        val saved = product.withId(id)
         store[id] = saved
         return saved
     }
 
-    override fun findById(id: Long): Optional<Product> =
-        Optional.ofNullable(store[id])
+    override fun findByIdOrNull(id: Long): Product? =
+        store[id]?.snapshot()
 }
 ```
 
@@ -567,32 +594,35 @@ class ProductServiceTest {
 
 ```kotlin
 @DataJpaTest
+@Import(QuerydslConfig::class)  // Querydsl 빈이 필요할 때 명시
 class ProductRepositoryTest(
-    @Autowired private val productRepository: ProductRepository
+    @Autowired private val productRepository: ProductRepository,
+    @Autowired private val em: TestEntityManager,
 ) : FunSpec({
 
-    test("상품 저장") {
-        val product = Product(name = "테스트 상품", price = 10000)
-        val saved = productRepository.save(product)
+    extensions(SpringExtension)
 
-        saved.id shouldNotBe null
-        saved.name shouldBe "테스트 상품"
-    }
+    test("상품 저장 후 DB에서 다시 조회") {
+        val saved = productRepository.save(Product(name = "테스트 상품", price = 10000))
+        em.flush()
+        em.clear()  // 1차 캐시를 비워 실제 SELECT 쿼리가 나가게 검증
 
-    test("상품 조회") {
-        val product = productRepository.save(Product(name = "테스트 상품", price = 10000))
+        val found = productRepository.findByIdOrNull(saved.id!!)
 
-        val found = productRepository.findById(product.id!!)
-
-        found.isPresent shouldBe true
-        found.get().name shouldBe "테스트 상품"
+        found shouldNotBe null
+        found!!.name shouldBe "테스트 상품"
     }
 })
 ```
 
+> <strong>주의 — `@DataJpaTest` 실전 함정 3가지</strong>:
+> - <strong>`em.flush()` + `em.clear()`</strong>: 같은 트랜잭션 안에서 `save()` 직후 `findByIdOrNull()`을 부르면 DB가 아니라 1차 캐시에서 꺼내므로 쿼리·매핑 버그를 놓친다.
+> - <strong>`SpringExtension`</strong>: Kotest에서 `@Autowired`·`@MockkBean`이 동작하려면 Spec(또는 전역 `ProjectConfig`)에 `SpringExtension`을 등록해야 한다.
+> - <strong>Testcontainers 결합</strong>: `@DataJpaTest`는 기본적으로 내장 H2로 교체하므로, 실제 MySQL 컨테이너를 붙이려면 `@AutoConfigureTestDatabase(replace = Replace.NONE)`을 추가한다.
+
 ### 4.2 Service — Mock과 Fake의 트레이드오프
 
-**MockK BehaviorSpec (Mock 방식)**
+<strong>MockK BehaviorSpec (Mock 방식)</strong>
 
 ```kotlin
 class ProductServiceTest : BehaviorSpec({
@@ -617,7 +647,7 @@ class ProductServiceTest : BehaviorSpec({
 })
 ```
 
-**Fake Repository 패턴 — Repository 의존이 많은 Service에 적합**
+<strong>Fake Repository 패턴 — Repository 의존이 많은 Service에 적합</strong>
 
 ```kotlin
 class ProductServiceFakeTest {
@@ -649,11 +679,12 @@ Fake Repository는 `ProductRepository` 인터페이스를 구현한 메모리 �
 ```kotlin
 @WebMvcTest(ProductController::class)
 class ProductControllerKotestTest(
-    private val mockMvc: MockMvc,
-    @MockkBean private val productService: ProductService
+    @Autowired private val mockMvc: MockMvc,
+    @Autowired private val jsonMapper: JsonMapper,  // Spring Boot 4 기본 Jackson 3 빈 주입
+    @MockkBean private val productService: ProductService,
 ) : DescribeSpec({
 
-    val objectMapper = ObjectMapper().registerModule(JavaTimeModule())
+    extensions(SpringExtension)
 
     describe("POST /api/v1/products") {
         context("유효한 요청이 주어지면") {
@@ -664,7 +695,7 @@ class ProductControllerKotestTest(
                 mockMvc.perform(
                     post("/api/v1/products")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request))
+                        .content(jsonMapper.writeValueAsString(request))
                 )
                     .andExpect(status().isCreated)
                     .andExpect(jsonPath("$.data").value(1))
@@ -678,7 +709,7 @@ class ProductControllerKotestTest(
                 mockMvc.perform(
                     post("/api/v1/products")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(invalidRequest))
+                        .content(jsonMapper.writeValueAsString(invalidRequest))
                 )
                     .andExpect(status().isBadRequest)
             }
@@ -687,11 +718,13 @@ class ProductControllerKotestTest(
 })
 ```
 
-> <strong>참고</strong>: Kotlin MockMvc 테스트에서 `@MockkBean`을 사용하려면 `spring-mockk` 의존성이 필요하다.
+> <strong>참고 — Spring Boot 4 + SpringMockK 5 &amp; Jackson 3</strong>:
+> Spring Boot 4에서는 Jackson 3(`tools.jackson.databind.json.JsonMapper`)가 기본이며 Java Time 지원이 내장되어 `JavaTimeModule` 수동 등록이 필요 없다.
+> `@MockkBean`을 쓰려면 Spring Boot 4 호환 버전인 `springmockk:5.x`를 추가한다(Mockito 기반이라면 별도 라이브러리 없이 `@MockitoBean` 사용).
 >
 > ```kotlin
 > // build.gradle.kts
-> testImplementation("com.ninja-squad:springmockk:4.0.2")
+> testImplementation("com.ninja-squad:springmockk:5.0.1")
 > ```
 
 ### 4.4 참고: Kotlin + Kotest BDD 스타일 — Spec 유형 선택
@@ -727,46 +760,50 @@ H2는 빠르고 설정이 간단하지만, MySQL이나 PostgreSQL과 완전히 �
 
 ### 5.2 Testcontainers 설정
 
-**의존성 (build.gradle.kts)**
+<strong>의존성 (build.gradle.kts — Testcontainers 2.0 + Spring Boot 통합)</strong>
 
 ```kotlin
 dependencies {
-    testImplementation("org.testcontainers:testcontainers:1.19.0")
-    testImplementation("org.testcontainers:mysql:1.19.0")
-    testImplementation("org.testcontainers:junit-jupiter:1.19.0")
+    testImplementation("org.springframework.boot:spring-boot-testcontainers")
+    testImplementation("org.testcontainers:testcontainers-mysql")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter")
 }
 ```
 
-**테스트 클래스 설정**
+<strong>테스트 설정 (`@ServiceConnection`으로 `@DynamicPropertySource` 제거)</strong>
 
 ```kotlin
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfig {
+    @Bean
+    @ServiceConnection
+    fun mysqlContainer(): MySQLContainer = MySQLContainer("mysql:8.4")
+        .withDatabaseName("testdb")
+        .withUsername("test")
+        .withPassword("test")
+}
+
 @SpringBootTest
-@Testcontainers
-class ProductIntegrationTest {
-
-    companion object {
-        @Container
-        @JvmStatic
-        val mysql: MySQLContainer<*> = MySQLContainer("mysql:8.0")
-            .withDatabaseName("testdb")
-            .withUsername("test")
-            .withPassword("test")
-
-        @DynamicPropertySource
-        @JvmStatic
-        fun configureProperties(registry: DynamicPropertyRegistry) {
-            registry.add("spring.datasource.url", mysql::getJdbcUrl)
-            registry.add("spring.datasource.username", mysql::getUsername)
-            registry.add("spring.datasource.password", mysql::getPassword)
-        }
+@Import(TestcontainersConfig::class)
+class ProductIntegrationTest(
+    @Autowired private val productRepository: ProductRepository,
+) {
+    @AfterEach
+    fun tearDown() {
+        productRepository.deleteAllInBatch()
     }
 
     @Test
     fun `네이티브 쿼리 검증`() {
-        // 실제 MySQL에서만 동작하는 쿼리 테스트
+        // 실제 MySQL 8.4에서만 동작하는 쿼리 테스트
     }
 }
 ```
+
+> <strong>주의 — Testcontainers 실전 팁 2가지</strong>:
+> - <strong>`@TestConfiguration` + `@ServiceConnection`</strong>: URL·계정 수동 매핑(`@DynamicPropertySource`)이 사라지고, Spring 컨텍스트 캐싱 덕분에 여러 통합 테스트가 MySQL 컨테이너 1대를 재사용해 CI가 빨라진다.
+> - <strong>통합 테스트에서 `@Transactional` 롤백 주의</strong>: `WebTestClient`/`TestRestTemplate` 같은 별도 스레드 요청이나 `REQUIRES_NEW` 트랜잭션에서는 테스트에 건 `@Transactional`이 커밋되지 않아 데이터를 못 보거나 롤백이 깨진다.
+>   통합 테스트는 `@AfterEach`에서 `deleteAllInBatch()`나 `TRUNCATE`로 정리하는 편이 안전하다.
 
 ### 5.3 적용 기준 — 항상 vs 핵심만
 
@@ -791,7 +828,7 @@ Testcontainers는 컨테이너 기동 시간 때문에 슬라이스 테스트보
 - <strong>Memory Repository는 JPA를 흉내 내야 한다</strong> — `AtomicLong` ID 생성, 방어적 복사, 페이징 직접 구현까지 빠뜨리지 않는다.
 - <strong>Test Pyramid를 따르면 테스트가 빠르고 유지 가능해진다</strong> — Repository는 `@DataJpaTest`, Controller는 `@WebMvcTest`, 순수 로직은 `@ExtendWith(MockitoExtension.class)`. `@SpringBootTest`는 E2E 한두 개로 제한한다.
 - <strong>Mock은 경계에만, Fake는 내부 Repository 의존에</strong> — 외부 API·시간처럼 제어 불가능한 것만 Mock하고, 내부 Repository 의존은 Fake로 실제 저장·조회 동작을 검증한다.
-- <strong>H2가 숨기는 버그는 Testcontainers로 잡는다</strong> — 네이티브 쿼리나 DB 전용 기능을 쓴다면 `@DynamicPropertySource`로 실제 MySQL/PostgreSQL 컨테이너를 연결한다.
+- <strong>H2가 숨기는 버그는 Testcontainers로 잡는다</strong> — 네이티브 쿼리나 DB 전용 기능을 쓴다면 `@ServiceConnection`으로 실제 MySQL/PostgreSQL 컨테이너를 연결한다.
 
 3편에서는 API 문서화(Swagger/OpenAPI), AOP를 이용한 횡단 관심사 처리, 로깅 기반 설정을 다룬다.
 
