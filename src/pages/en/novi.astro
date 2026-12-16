@@ -3,8 +3,6 @@ import BaseHead from "../../components/BaseHead.astro";
 import Footer from "../../components/Footer.astro";
 import Header from "../../components/Header.astro";
 import { SITE_TITLE, CONTACT_EMAIL } from "../../consts";
-
-const effectiveDate = "2026-02-11";
 ---
 
 <!doctype html>
@@ -12,7 +10,7 @@ const effectiveDate = "2026-02-11";
   <head>
     <BaseHead
       title={`Novi Notes | ${SITE_TITLE}`}
-      description="Novi Notes - All-in-one note app for professionals on macOS. Support page and privacy policy."
+      description="Novi Notes v1.1.18 — Local-first AI note app and workspace for macOS. Support page and legal information."
       lang="en"
     />
   </head>
@@ -20,30 +18,28 @@ const effectiveDate = "2026-02-11";
     <Header lang="en" />
     <main>
       <article>
-        <h1>Novi Notes</h1>
-        <p>All-in-one note app for professionals on macOS</p>
+        <h1>Novi Notes (v1.1.18)</h1>
+        <p>Local-first AI note app &amp; workspace for macOS (<a href="/en/novi-note/">View product landing page →</a>)</p>
 
         <hr />
 
         <h2>About the App</h2>
         <p>
-          Novi Notes is a native macOS note app designed for professionals.
-          Manage daily notes, documents, manuals, post-its, and calendars all in one place.
+          Novi Notes is a native macOS note app built for knowledge workers and developers.
+          Manage daily notes, documents, manuals, calendars, and native MCP integrations for Claude Desktop, Claude Code, Codex CLI, and Antigravity (Beta) in one local-first app.
         </p>
 
         <h3>Key Features</h3>
         <ul>
-          <li>Daily Notes &mdash; TODO checklists, work logs, auto carry-over of incomplete tasks</li>
-          <li>Block Editor &mdash; 15 block types (text, headings, lists, code, tables, images, audio, Mermaid diagrams, and more)</li>
-          <li>Documents & Manuals &mdash; folder organization, version history, PDF/Markdown export</li>
-          <li>Post-its &mdash; 20 colors, flexible layouts</li>
-          <li>Calendar &mdash; macOS EventKit integration, event CRUD</li>
-          <li>Wiki Links & Backlinks &mdash; connect documents together</li>
-          <li>Split View &mdash; side-by-side editing</li>
-          <li>Menu Bar &mdash; quick access to TODOs and memos</li>
-          <li>Voice Recording &mdash; Apple Speech & Whisper speech-to-text</li>
-          <li>Backup/Restore, iCloud Sync</li>
-          <li>AI Integration via MCP (optional)</li>
+          <li>AI MCP Integration &mdash; One-click setup for Claude Desktop, Claude Code, Codex CLI, and Antigravity (Beta), plus built-in <code>todo-now</code> and <code>todo-sync</code> skills</li>
+          <li>Auto AI Work Log &mdash; Automatically appends finished Claude Code session summaries to your Daily Note via the built-in SessionEnd hook</li>
+          <li>AI Workspace Hub &mdash; Author and deploy AI Skills (shared via <code>.agents/skills.json</code>), visually toggle/edit Hooks, inspect 3-tier settings hierarchy, and detect conflicts</li>
+          <li>System Audio + Mic Recording &mdash; Uninterrupted background recording with on-device WhisperKit transcription and automatic idle RAM cleanup</li>
+          <li>Daily Notes &mdash; TODO checklists, 7-day carry-over audit trail with AI overwrite protection, and sticky notes panel</li>
+          <li>Block Editor &mdash; 16 block types, Mermaid diagram expand modal, document templates, <code>[[Wiki links]]</code> &amp; backlinks, path breadcrumbs, and split view</li>
+          <li>Documents &amp; Manuals &mdash; Folder trees, version history, and PDF (auto TOC) / Markdown export</li>
+          <li>Local-First &amp; GitHub Backup &mdash; SwiftData local storage plus incremental backup/restore to your own private GitHub repository (Keychain token)</li>
+          <li>Calendar &mdash; Native macOS EventKit &amp; Reminders integration with event CRUD</li>
         </ul>
 
         <hr />
@@ -61,6 +57,7 @@ const effectiveDate = "2026-02-11";
 
         <h2>Legal</h2>
         <ul>
+          <li><a href="/en/novi-note/">Product Landing Page</a></li>
           <li><a href="/en/novi/privacy">Privacy Policy</a></li>
           <li><a href="/en/novi/terms">Terms of Service</a></li>
           <li><a href="/en/novi/support">Support</a></li>

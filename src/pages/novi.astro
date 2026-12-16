@@ -3,8 +3,6 @@ import BaseHead from "../components/BaseHead.astro";
 import Footer from "../components/Footer.astro";
 import Header from "../components/Header.astro";
 import { SITE_TITLE, CONTACT_EMAIL } from "../consts";
-
-const effectiveDate = "2026-02-11";
 ---
 
 <!doctype html>
@@ -12,7 +10,7 @@ const effectiveDate = "2026-02-11";
   <head>
     <BaseHead
       title={`Novi Notes | ${SITE_TITLE}`}
-      description="Novi Notes - macOS용 올인원 직장인 노트앱. 지원 페이지 및 개인정보 처리방침."
+      description="Novi Notes v1.1.18 — macOS용 로컬 우선 AI 노트 및 워크스페이스. 지원 페이지 및 운영 정보."
       lang="ko"
     />
   </head>
@@ -20,37 +18,35 @@ const effectiveDate = "2026-02-11";
     <Header lang="ko" />
     <main>
       <article>
-        <h1>Novi Notes</h1>
-        <p>macOS용 올인원 직장인 노트앱</p>
+        <h1>Novi Notes (v1.1.18)</h1>
+        <p>macOS용 로컬 우선 AI 노트 &amp; 워크스페이스 (<a href="/novi-note/">제품 랜딩페이지 보기 →</a>)</p>
 
         <hr />
 
         <h2>앱 소개</h2>
         <p>
-          Novi Notes는 직장인을 위한 macOS 네이티브 노트앱입니다.
-          데일리 노트, 일반문서, 매뉴얼, 포스트잇, 캘린더를 하나의 앱에서 관리할 수 있습니다.
+          Novi Notes는 직장인과 개발자를 위한 macOS 네이티브 노트앱입니다.
+          데일리 노트, 일반문서, 매뉴얼, 캘린더, 그리고 Claude Desktop · Claude Code · Codex CLI · Antigravity(Beta) 연동을 하나의 로컬 앱에서 관리합니다.
         </p>
 
         <h3>주요 기능</h3>
         <ul>
-          <li>데일리 노트 &mdash; TODO 체크리스트, 업무일지, 미완료 자동 이월</li>
-          <li>블록 에디터 &mdash; 15가지 블록 타입 (텍스트, 제목, 목록, 코드, 테이블, 이미지, 오디오, Mermaid 등)</li>
-          <li>일반문서 & 매뉴얼 &mdash; 폴더 구조, 버전 관리, PDF/Markdown 내보내기</li>
-          <li>포스트잇 &mdash; 20가지 색상, 유연한 레이아웃</li>
-          <li>캘린더 &mdash; macOS 캘린더 연동, 일정 CRUD</li>
-          <li>위키 링크 & 백링크 &mdash; 문서 간 연결</li>
-          <li>분할 화면 &mdash; 좌우 비교 편집</li>
-          <li>메뉴바 &mdash; TODO 빠른 확인/추가</li>
-          <li>음성 녹음 &mdash; Apple Speech & Whisper 음성 인식</li>
-          <li>백업/복원, iCloud 동기화</li>
-          <li>AI 연동 (MCP, 선택 기능)</li>
+          <li>AI MCP 연동 &mdash; Claude Desktop, Claude Code, Codex CLI, Antigravity(Beta) 원클릭 연결 및 내장 <code>todo-now</code> · <code>todo-sync</code> 스킬</li>
+          <li>AI 자동 업무일지 &mdash; SessionEnd 훅으로 종료된 Claude Code 세션을 데일리 노트 업무일지에 자동 기록</li>
+          <li>Workspace 제어 센터 &mdash; AI Skills 작성·배포(<code>.agents/skills.json</code> 공유), Hooks 시각적 토글·편집, 3-tier 설정 계층, 충돌 감지</li>
+          <li>시스템 오디오 + 마이크 녹음 &mdash; 백그라운드 녹음 유지, WhisperKit 온디바이스 전사 및 자동 메모리 해제</li>
+          <li>데일리 노트 &mdash; TODO 체크리스트, 7일 미완료 자동 이월(이월 기록 보존 · 덮어쓰기 방지), 포스트잇 패널</li>
+          <li>블록 에디터 &mdash; 16종 블록, Mermaid 다이어그램 확대 모달, 문서 템플릿, <code>[[Wiki 링크]]</code> · 백링크, 경로 브레드크럼, 분할 화면</li>
+          <li>일반문서 &amp; 매뉴얼 &mdash; 폴더 트리, 버전 관리, PDF(자동 목차)·Markdown 내보내기</li>
+          <li>로컬 우선 &amp; GitHub 백업 &mdash; SwiftData 로컬 저장 + 개인 GitHub 레포 증분 백업/복원(Keychain 토큰)</li>
+          <li>캘린더 &mdash; macOS 캘린더 · 미리알림 연동, 일정 CRUD</li>
         </ul>
 
         <hr />
 
         <h2>지원 (Support)</h2>
         <p>
-          앱 사용 중 문제가 발생하거나 기능 요청이 있으시면 아래로 연락해 주세요.
+          앱 사용 중 문제가 발생하거나 기능 요청이 있으면 아래로 연락해 주세요.
         </p>
         <ul>
           <li>이메일: <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a></li>
@@ -61,6 +57,7 @@ const effectiveDate = "2026-02-11";
 
         <h2>운영 정보</h2>
         <ul>
+          <li><a href="/novi-note/">제품 소개 랜딩페이지</a></li>
           <li><a href="/novi/privacy">개인정보 처리방침</a></li>
           <li><a href="/novi/terms">이용약관</a></li>
           <li><a href="/novi/support">고객 지원</a></li>
