@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 1편: Core Application Layer — Spring Boot 4 · Kotlin 4계층 설계"
 description: "Spring Boot 4 + Kotlin 환경에서 사전과제 평가자가 반복적으로 지적하는 4계층 설계 포인트만 추렸다. Controller·Service·Repository·Domain 책임 분리, Request → Command 변환, @Transactional(readOnly=true)의 실제 효과, GlobalExceptionHandler 3단 우선순위까지 — Kotlin data class·primary constructor·val/var로 Lombok 없이 자연스럽게 풀이한 시리즈 1편."
 pubDate: 2026-01-09T10:00:00+09:00
-updatedDate: 2026-12-14T21:54:00+09:00
+updatedDate: 2026-12-17T02:35:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -17,11 +17,13 @@ heroImage: "../../assets/SpringBootPreInterviewGuide1.png"
 
 "스프링 사전과제, 어디까지 해야 잘했다고 할까?"
 
-여러 번 사전과제를 제출하고 리뷰하면서 반복적으로 지적되는 포인트들이 있다. 대부분은 "기능은 동작한다"가 아니라 <strong>"계층 책임이 섞여 있다"</strong>에서 시작된다. 이 시리즈는 그 포인트들을 평가자 시점으로 정리한 가이드다.
+여러 번 사전과제를 제출하고 리뷰하면서 평가자가 반복적으로 지적하는 포인트가 있다. 대부분은 "기능이 동작한다"가 아니라 <strong>"계층 책임이 섞여 있다"</strong>에서 시작한다. 이 시리즈는 그 포인트를 평가자 시점으로 정리한 가이드다.
 
-1편은 출발점인 <strong>Controller · Service · Repository · Domain 4계층</strong>이다. 4계층의 책임을 어떻게 나누는지, Request DTO를 Service에 직접 넘기지 않고 Command로 변환하는 이유, `@Transactional(readOnly = true)`가 실제로 무엇을 하는지, 그리고 GlobalExceptionHandler가 왜 단순한 catch-all이 아닌지를 다룬다.
+1편은 출발점인 <strong>Controller · Service · Repository · Domain 4계층</strong>이다. 네 계층의 책임을 나누는 기준과 Request DTO를 Command로 변환해 Service에 넘기는 이유를 정리한다.
 
-대상 독자는 "스프링은 안다, 그런데 사전과제 평가자가 어디를 보는지는 잘 모르겠는" 주니어 백엔드 개발자다. 다 읽고 나면 4계층 사이에서 무엇을 어디에 둘지 망설이지 않게 된다.
+이어서 `@Transactional(readOnly = true)`의 실제 동작과 GlobalExceptionHandler가 단순한 catch-all이 아닌 이유를 다룬다.
+
+대상 독자는 "스프링은 알지만 사전과제 평가자가 어디를 보는지 잘 모르겠는" 주니어 백엔드 개발자다. 다 읽고 나면 4계층 사이에서 무엇을 어디에 둘지 망설이지 않는다.
 
 - <strong>1편 — Core Application Layer (이 글)</strong>
 - 2편 — [Database & Testing](/blog/spring-boot-pre-interview-guide-2)
@@ -37,9 +39,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide1.png"
 
 - <strong>4계층 책임 구분이 평가의 절반</strong> — Controller는 HTTP만, Service는 트랜잭션과 비즈니스 로직, Repository는 쿼리, Domain은 상태와 불변식. 책임이 섞이면 감점.
 - <strong>Request DTO ≠ Service 입력</strong> — Request DTO는 Controller에서만 살고, Service에는 Command로 변환해서 넘긴다. 웹 의존성을 Service 테스트에서 떼어내기 위해서다.
-- <strong>`@Transactional(readOnly = true)`는 No Transaction이 아니다</strong> — 트랜잭션은 시작되지만 Dirty Checking과 자동 flush가 꺼지고, Read Replica 라우팅 힌트로 쓰일 수 있다. 클래스 레벨에 두고 쓰기 메서드에서만 오버라이드하는 패턴이 표준.
-- <strong>Entity는 Setter 대신 비즈니스 메서드</strong> — `setName()` 대신 `update(name, category)`. 무분별한 상태 변경을 막고, 불변식이 코드로 드러난다. Kotlin은 kotlin-jpa 플러그인이 no-arg 생성자를 자동 합성한다.
-- <strong>GlobalExceptionHandler는 3단</strong> — `CommonException`(의도된 비즈니스 예외) → `MethodArgumentNotValidException`(Validation 실패) → `Exception`(Fallback). Fallback이 없으면 Whitelabel 페이지가 노출되고, 그 자체가 감점이다.
+- <strong>`@Transactional(readOnly = true)`는 No Transaction이 아니다</strong> — 트랜잭션은 시작하지만 Dirty Checking과 자동 flush를 끄고, DB에 Read Replica 라우팅 힌트를 전달한다. 클래스 레벨에 두고 쓰기 메서드에서만 오버라이드한다.
+- <strong>Entity는 Setter 대신 비즈니스 메서드</strong> — `setName()` 대신 `update(name, category)`를 둔다. 무분별한 상태 변경을 막고 불변식을 코드로 드러낸다. Kotlin은 `kotlin-jpa` 플러그인이 무인자 생성자를 자동 합성한다.
+- <strong>GlobalExceptionHandler는 3계층 우선순위</strong> — 비즈니스 예외(`CommonException`), 입력·파싱 검증 예외, Fallback(`Exception`) 순으로 처리한다. Fallback이 없으면 Whitelabel 페이지가 그대로 노출해 감점을 받는다.
 
 ---
 
@@ -56,7 +58,7 @@ flowchart TB
     subgraph App["Spring Boot Application"]
         Controller["Controller<br/>@RestController"]
         Service["Service<br/>@Service · @Transactional"]
-        Repository["Repository<br/>JpaRepository · Querydsl"]
+        Repository["Repository<br/>JpaRepository · QueryDSL"]
         Entity["Entity<br/>Domain Model"]
         Handler["GlobalExceptionHandler<br/>@RestControllerAdvice"]
     end
@@ -75,9 +77,10 @@ flowchart TB
 
 핵심은 화살표의 방향이다. <strong>Controller는 Service만 알고, Service는 Repository와 Entity를 알고, Repository는 DB만 안다.</strong> 역방향 의존(Service가 HTTP를 알거나, Entity가 DTO를 아는)은 전부 안티패턴이다.
 
-> <strong>참고 — Spring Boot 4 + Kotlin 2.3 프로젝트 셋업</strong>: 본 글은 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이다(Java 21/25 LTS 지원).
-> 핵심은 두 Kotlin 플러그인이다 — <strong>`kotlin-spring`</strong>은 `@Service`·`@Transactional` 등 Spring 빈 클래스를 `open` 처리해 프록시를 가능하게 한다.
-> <strong>`kotlin-jpa`</strong>는 `@Entity`에 무인자 기본 생성자를 자동 합성하고(Kotlin 2.2+ 기준 `open` 처리 포함), Lombok 없이 data class·`val`/`var`로 간결하게 작성한다.
+> <strong>참고 — Spring Boot 4 + Kotlin 2.3 프로젝트 셋업</strong>:
+> 본 글은 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이다(Java 21/25 LTS 지원).
+> <strong>`kotlin-spring`</strong>은 `@Service`·`@Transactional` 같은 Spring 빈 클래스를 `open` 처리해 프록시 생성을 지원한다.
+> <strong>`kotlin-jpa`</strong>는 `@Entity`에 무인자 기본 생성자를 자동 합성하므로(Kotlin 2.2 이상은 `open` 처리 포함) Lombok 없이 `val`/`var`로 간결하게 작성한다.
 
 ### 1.2 계층별 책임
 
@@ -198,13 +201,13 @@ fun cancel() {
 - <strong>의도 모호</strong> — `{"status":"CANCELLED"}`는 "사용자가 취소"인지 "관리자가 강제 변경"인지 감사 로그에서 안 드러난다.
 - <strong>부수 효과가 묶인 동작</strong> — 취소가 "환불 + 재고 복구 + 알림"을 트리거하면 PATCH는 너무 가볍다. 이런 케이스는 `POST /orders/{id}/cancel`이 더 정직.
 
-요약: 단순 상태 변경은 리소스 PATCH로, 도메인 동사가 핵심인 워크플로는 행위 URI로. 둘을 섞지 말고 README에 선택 이유만 적으면 된다.
+요약하면 단순 상태 변경은 리소스 PATCH로, 도메인 동사가 핵심인 워크플로는 행위 URI로 설계한다. 둘을 섞지 말고 README에 선택 이유를 적는다.
 
 </details>
 
 ### 2.3 URI 하드코딩 방지
 
-반복적으로 사용되는 URI는 상수로 관리한다.
+반복해서 쓰는 URI는 상수로 관리한다.
 
 ```kotlin
 object ApiPaths {
@@ -218,8 +221,8 @@ object ApiPaths {
 
 일반적으로 응답코드, 응답메시지, 데이터 영역으로 구성한다.
 
-- <strong>HTTP Status</strong>: 프로토콜 의미 (200, 400, 500 등)
-- <strong>code</strong>: 비즈니스 에러 분류 (ERR001, ERR002 등)
+- <strong>HTTP Status</strong> — 프로토콜 의미 (200, 400, 500)
+- <strong>code</strong> — 비즈니스 에러 분류 (ERR001, ERR002)
 
 > <strong>예외</strong>: 파일 다운로드, 스트리밍 API, HealthCheck는 공통 응답 클래스를 적용하지 않는 것이 적절하다.
 
@@ -240,7 +243,7 @@ object ApiPaths {
 
 대부분의 국내 기업에서는 공통 응답 클래스를 사용한다. 특히 레거시 시스템이나 다양한 클라이언트(웹, 앱, 외부 연동)를 지원해야 하는 경우 유용하다.
 
-<strong>과제에서는</strong> 요구사항에 명시되어 있지 않다면 공통 응답 클래스를 사용하는 것이 안전하다. 단, HTTP Status도 함께 적절히 설정해야 한다 (예: 201 Created, 404 Not Found).
+<strong>과제에서는</strong> 별도 요구사항이 없다면 공통 응답 클래스를 쓰는 편이 안전하다. 단, HTTP Status도 상황에 맞게 함께 설정한다 (예: 201 Created, 404 Not Found).
 
 </details>
 
@@ -265,14 +268,19 @@ data class CommonResponse<T>(
 
 ### 2.5 DTO Validation과 Command 변환
 
-- `@Valid`, `@NotBlank`, `@Size`, `@NotNull` 등 활용
-- 중첩된 DTO도 `@Valid` 처리
-- ExceptionHandler에서 Validation 예외 처리
-- <strong>Request DTO는 Controller에서만 사용하고, Service에는 Command 객체로 변환하여 전달</strong>
+- `@Valid`, `@NotBlank`, `@Size`, `@NotNull` 어노테이션을 활용해 입력을 검증한다.
+- 중첩 DTO에도 `@Valid`를 붙여 하위 필드까지 검증한다.
+- ExceptionHandler에서 Validation 예외를 400 응답으로 변환한다.
+- <strong>Request DTO는 Controller에서만 쓰고, Service에는 Command 객체로 변환해 전달한다.</strong>
 
-> <strong>Tip</strong>: Request DTO를 직접 Service로 전달하면 Presentation Layer와 Business Layer 간의 결합도가 높아진다. Command 객체를 사용하면 레이어 간 책임이 명확히 분리되고, Service 테스트 시 웹 관련 의존성 없이 테스트할 수 있다.
+> <strong>Tip</strong>:
+> Request DTO를 Service에 직접 넘기면 Presentation Layer와 Business Layer의 결합도가 높아진다.
+> Command 객체를 두면 레이어 책임을 명확히 분리하고, Service 단위 테스트에서 웹 의존성을 떼어낼 수 있다.
 
-> <strong>참고 — Kotlin Bean Validation은 `@field:` 접두어가 필요하다</strong>: primary constructor의 `val`은 기본적으로 property로 처리된다. Bean Validation 어노테이션을 field에 적용하려면 `@field:NotBlank`처럼 명시해야 한다. `@NotBlank val name`이라고만 쓰면 어노테이션이 property-getter에 붙어 validation이 동작하지 않는다.
+> <strong>참고 — Kotlin Bean Validation은 `@field:` 접두어가 필요하다</strong>:
+> primary constructor의 `val`은 기본으로 property에 매핑한다.
+> Bean Validation 어노테이션을 field에 적용하려면 `@field:NotBlank`처럼 대상을 명시해야 한다.
+> `@NotBlank val name`이라고만 적으면 property-getter에 붙어 검증이 동작하지 않는다.
 
 <details>
 <summary><strong>Command 패턴, 과연 항상 필요한가?</strong></summary>
@@ -435,14 +443,14 @@ class ProductController(
 <summary><strong>readOnly = true의 실제 효과</strong></summary>
 
 <strong>동작 원리</strong>
-1. <strong>Dirty Checking 비활성화</strong>: 엔티티 변경 감지를 하지 않아 스냅샷 저장 비용 절약
-2. <strong>Flush 모드 변경</strong>: `FlushMode.MANUAL`로 설정되어 자동 flush 방지
-3. <strong>DB 힌트 전달</strong>: 일부 DB(MySQL의 경우 Read Replica 라우팅 등)에서 읽기 전용 힌트로 활용
+1. <strong>Dirty Checking 비활성화</strong> — 엔티티 변경 감지를 꺼서 스냅샷 저장 비용을 아낀다.
+2. <strong>Flush 모드 변경</strong> — `FlushMode.MANUAL`로 바꿔 자동 flush를 막는다.
+3. <strong>DB 힌트 전달</strong> — MySQL Read Replica 라우팅 같은 읽기 전용 힌트를 DB 드라이버에 넘긴다.
 
 <strong>주의사항</strong>
-- `readOnly = true`여도 <strong>트랜잭션은 시작</strong>된다 (No Transaction이 아님)
-- 엔티티를 수정하면 <strong>예외 없이 무시</strong>된다 (조용히 실패할 수 있어 주의)
-- OSIV가 켜져 있으면 지연 로딩은 여전히 동작함
+- `readOnly = true`여도 <strong>트랜잭션은 시작한다</strong>(No Transaction이 아니다).
+- 엔티티를 수정해도 <strong>예외 없이 변경을 무시한다</strong>(조용히 실패하므로 주의한다).
+- OSIV가 켜져 있으면 지연 로딩은 그대로 동작한다.
 
 <strong>FlushMode 종류</strong>
 
@@ -630,7 +638,7 @@ fun softDelete() {
 | Soft delete | 방법 4 (도메인 메서드) |
 | 수만 건 일괄 (배치) | 방법 3 (@Modifying) |
 
-<strong>"deleteById는 거의 안 쓴다"</strong>가 결론. 짧긴 하지만 "조용한 성공"이 거의 항상 버그의 입구가 된다.
+<strong>"deleteById는 거의 안 쓴다"</strong>가 결론이다. 짧은 한 줄이지만 "조용한 성공"이 거의 항상 버그의 입구로 이어진다.
 
 </details>
 
@@ -638,14 +646,14 @@ fun softDelete() {
 <summary><strong>deleteAll() vs deleteAllInBatch() 차이</strong></summary>
 
 <strong>deleteAll()</strong>
-- 엔티티를 하나씩 조회 후 삭제 (N+1 쿼리 발생)
-- `@PreRemove`, `@PostRemove` 등 JPA 콜백 실행됨
-- Cascade 삭제가 동작함
+- 엔티티를 하나씩 조회한 뒤 삭제한다(N+1 쿼리 발생).
+- `@PreRemove`, `@PostRemove` 같은 JPA 콜백을 실행한다.
+- Cascade 삭제가 동작한다.
 
 <strong>deleteAllInBatch()</strong>
-- 단일 DELETE 쿼리로 일괄 삭제
-- JPA 콜백 실행되지 않음
-- Cascade 삭제가 동작하지 않음 (FK 제약조건 위반 가능)
+- 단일 DELETE 쿼리로 일괄 삭제한다.
+- JPA 콜백을 실행하지 않는다.
+- Cascade 삭제가 동작하지 않는다(FK 제약조건 위반 가능).
 
 <strong>실무 팁</strong>
 
@@ -669,18 +677,21 @@ fun softDelete() {
 - 조회 시 항상 삭제 여부 조건 필요 (Hibernate 7 기준 `@SQLRestriction` 또는 네이티브 `@SoftDelete`; 구 `@Where`는 Hibernate 7에서 제거됨)
 - Soft Delete의 시간 데이터·부분 인덱스 함정은 [RDB 설계 7편 — 안티패턴과 시간 데이터 설계](/blog/rdb-antipattern-temporal-design-guide)에서 더 자세히 다룬다.
 
-> <strong>컬럼 선택</strong>: `deletedAt`(timestamp)이 `deleted`(boolean)보다 표준이다. 언제 삭제됐는지가 한 컬럼에 담기고, 메서드명도 `findByIdAndDeletedAtIsNull`("deletedAt이 null인 것 = 살아있는 것")로 자연스럽게 읽힌다. boolean `deleted`는 `findByIdAndDeletedFalse`처럼 어순이 어색해지고, 삭제 시점도 따로 컬럼을 둬야 한다.
+> <strong>컬럼 선택</strong>:
+> `deletedAt`(timestamp)이 `deleted`(boolean)보다 표준이다.
+> 삭제 시점이 한 컬럼에 담기고, 메서드명도 `findByIdAndDeletedAtIsNull`("deletedAt이 null인 살아있는 데이터")로 자연스럽게 읽힌다.
+> boolean `deleted`는 `findByIdAndDeletedFalse`처럼 어순이 어색하고 삭제 시점 컬럼을 따로 둬야 한다.
 
 <strong>실무에서의 선택</strong>
 
-대부분의 실무 프로젝트에서는 Soft Delete를 사용한다. 특히:
-- 법적으로 데이터 보관이 필요한 경우 (금융, 의료 등)
+대부분의 실무 프로젝트는 Soft Delete를 쓴다. 특히 다음 세 경우에 필수다.
+- 법적으로 데이터를 보관해야 하는 도메인 (금융, 의료)
 - 삭제 취소 기능이 필요한 경우
-- 삭제된 데이터도 통계/분석에 활용하는 경우
+- 삭제한 데이터도 통계·분석에 활용하는 경우
 
 <strong>과제에서의 권장</strong>
 
-요구사항에 명시되지 않았다면 Hard Delete로 구현해도 무방하다. Soft Delete를 구현한다면 조회 로직에서 삭제된 데이터를 필터링하는 것을 잊지 말아야 한다.
+요구사항에 별도 명시가 없다면 Hard Delete로 구현해도 무방하다. Soft Delete를 선택했다면 모든 조회 로직에서 삭제 데이터를 빠짐없이 필터링한다.
 
 ```kotlin
 // Soft Delete 구현 시 조회 메서드 예시 (deletedAt 컬럼 기준)
@@ -851,7 +862,7 @@ fun findProductDetail(productId: Long): FindProductDetailResponse {
 <details>
 <summary><strong>MapStruct 대안</strong></summary>
 
-DTO가 많거나 그래프가 깊으면(Order → OrderItems → Product) 보일러플레이트를 크게 줄여준다.
+DTO가 많거나 `Order`, `OrderItems`, `Product`처럼 객체 그래프가 깊으면 보일러플레이트를 크게 줄인다.
 
 ```kotlin
 @Mapper(componentModel = "spring")
@@ -873,12 +884,14 @@ interface ProductMapper {
 
 - <strong>Nullable 처리</strong>: Kotlin nullable 타입 활용 (`Product?`)
 - <strong>단순 조회</strong>: JPA Query Method 활용
-- <strong>복잡한 조회</strong>: Querydsl 활용
-- <strong>Querydsl 사용 시</strong>: `@Transactional` 명시
+- <strong>복잡한 조회</strong>: QueryDSL 활용
+- <strong>QueryDSL 사용 시</strong>: `@Transactional` 명시
 
 ### 4.2 페이징 처리
 
-`PageableExecutionUtils.getPage()`를 사용하면 마지막 페이지일 경우 count 쿼리를 생략하여 성능상 이점이 있다. 그리고 한 가지 잊기 쉬운 것 — Spring Data는 클라이언트가 `?size=10000` 같은 큰 페이지를 요청하면 그대로 받아준다. <strong>전역 상한을 application.yml에 박아두지 않으면 메모리·DB 부하의 입구가 된다.</strong>
+`PageableExecutionUtils.getPage()`를 쓰면 마지막 페이지에서 count 쿼리를 생략해 성능을 아낀다.
+
+한 가지 놓치기 쉬운 점이 있다. Spring Data는 클라이언트가 `?size=10000` 같은 큰 페이지를 요청하면 그대로 받아들인다. <strong>`application.yml`에 전역 상한을 박아두지 않으면 메모리·DB 부하의 입구로 이어진다.</strong>
 
 <details>
 <summary><strong>페이징 전역 설정 (application.yml)</strong></summary>
@@ -888,11 +901,12 @@ spring:
   data:
     web:
       pageable:
-        default-page-size: 20    # @PageableDefault 누락 시 기본
-        max-page-size: 100       # 상한 — 이걸 넘는 size 요청은 잘림
+        default-page-size: 20
+        max-page-size: 100
 ```
 
-`max-page-size`는 Controller에서 `Pageable`을 받는 모든 엔드포인트에 자동 적용된다. Controller마다 따로 검증할 필요가 없어서 빠뜨리기 쉬운 보호막이다.
+- `default-page-size: 20` — `@PageableDefault`를 빠뜨렸을 때 쓰는 기본 페이지 크기다.
+- `max-page-size: 100` — Controller에서 `Pageable`을 받는 모든 엔드포인트에 자동으로 적용해 상한을 넘는 `size` 요청을 자른다.
 
 </details>
 
@@ -953,11 +967,13 @@ class ProductRepositoryImpl(
 }
 ```
 
-> <strong>주의 — `pageable.sort`가 무시되는 함정</strong>:
-> 위 QueryDSL 예제는 `.orderBy(product.id.desc())`로 고정해 클라이언트의 `?sort=` 파라미터가 조용히 무시된다.
-> 동적 정렬을 지원할 때는 사용자 입력을 그대로 넘기지 말고, 허용된 컬럼만 `when`으로 매핑하는 화이트리스트 메서드로 `OrderSpecifier`를 만들어야 한다.
+> <strong>주의 — `pageable.sort`를 무시하는 함정</strong>:
+> 위 QueryDSL 예제는 `.orderBy(product.id.desc())`로 고정해 클라이언트의 `?sort=` 파라미터를 조용히 무시한다.
+> 동적 정렬을 지원할 때는 사용자 입력을 그대로 넘기지 말고, 허용한 컬럼만 `when`으로 매핑하는 화이트리스트 메서드로 `OrderSpecifier`를 만든다.
 
-> <strong>참고</strong>: 페이지네이션 심화(Page vs Slice, 커서 기반 페이지네이션)는 [4편 — Performance](/blog/spring-boot-pre-interview-guide-4)에서, Querydsl 의존성과 설정은 [2편 — Database &amp; Testing](/blog/spring-boot-pre-interview-guide-2)에서 다룬다.
+> <strong>참고</strong>:
+> 페이지네이션 심화(Page vs Slice, 커서 기반 페이지네이션)는 [4편 — Performance](/blog/spring-boot-pre-interview-guide-4)에서 다룬다.
+> QueryDSL 의존성과 설정은 [2편 — Database &amp; Testing](/blog/spring-boot-pre-interview-guide-2)을 참고한다.
 
 ---
 
@@ -965,7 +981,7 @@ class ProductRepositoryImpl(
 
 ### 5.1 설계 원칙
 
-- <strong>Setter 대신 비즈니스 메서드</strong>: `updateName()`, `activate()` 등
+- <strong>Setter 대신 비즈니스 메서드</strong>: `updateName()`, `activate()`처럼 의도를 드러내는 메서드를 둔다.
 - <strong>kotlin-jpa 플러그인이 no-arg 생성자를 자동 합성</strong>: 명시적 protected 생성자 불필요
 - <strong>연관 Entity 분리</strong>: 하위 Entity가 필요하면 분리
 - <strong>고정 값</strong>: Enum 활용
@@ -1025,7 +1041,7 @@ Kotlin은 Lombok이 필요 없다. Java에서 `@Getter`/`@Setter`/`@RequiredArgs
 
 ### 5.2 BaseEntity
 
-생성일시, 수정일시 등 공통 영역은 BaseEntity로 분리한다.
+생성일시와 수정일시 같은 공통 필드는 `BaseEntity`로 분리한다.
 
 ```kotlin
 @MappedSuperclass
@@ -1133,13 +1149,13 @@ override fun hashCode(): Int = Hibernate.getClass(this).hashCode()
 
 ### 5.4 연관관계 매핑
 
-사전과제 도메인은 거의 항상 연관관계를 가진다(주문-상품, 회원-주문 등). 평가에서 가장 자주 지적되는 두 가지가 <strong>fetch 타입 미지정</strong>과 <strong>양방향 매핑 남용</strong>이다.
+사전과제 도메인은 거의 항상 연관관계를 가진다(주문-상품, 회원-주문). 평가자가 가장 자주 지적하는 두 가지는 <strong>fetch 타입 미지정</strong>과 <strong>양방향 매핑 남용</strong>이다.
 
 핵심 원칙 세 가지:
 
-- <strong>fetch는 항상 LAZY로 명시</strong> — `@ManyToOne`/`@OneToOne`의 기본값이 EAGER라서 명시 안 하면 N+1의 단골손님이 된다.
-- <strong>양방향은 꼭 필요할 때만</strong> — 양쪽에서 다 탐색해야 하는 경우가 아니면 단방향(`@ManyToOne` 한쪽만)이 안전하다.
-- <strong>Cascade는 ALL을 피하고 필요한 것만</strong> — 자식 lifecycle이 부모와 정말 동일한 경우에만 `PERSIST`/`REMOVE` 명시.
+- <strong>fetch는 항상 LAZY로 명시한다</strong> — `@ManyToOne`과 `@OneToOne`은 기본값이 EAGER라서 생략하면 N+1 쿼리를 만든다.
+- <strong>양방향은 꼭 필요할 때만 쓴다</strong> — 양쪽에서 모두 탐색해야 하는 경우가 아니면 단방향(`@ManyToOne` 한쪽)이 안전하다.
+- <strong>Cascade는 ALL을 피하고 필요한 항목만 지정한다</strong> — 자식 생명주기가 부모와 완전히 같을 때만 `PERSIST`·`REMOVE`를 명시한다.
 
 <details>
 <summary><strong>단방향 @ManyToOne (Kotlin) — 가장 안전한 기본형</strong></summary>
@@ -1248,15 +1264,17 @@ Spring은 예외 클래스의 상속 계층을 기준으로 <strong>가장 구�
 | 1 | `CommonException::class` | 비즈니스 로직에서 의도적으로 발생시킨 예외 |
 | 2 | `MethodArgumentNotValidException` · `HandlerMethodValidationException` | `@Valid` DTO 검증 실패 및 `@RequestParam`·`@PathVariable` 제약 위반 (400) |
 | 3 | `HttpMessageNotReadableException` · `MethodArgumentTypeMismatchException` | 잘못된 JSON 문법, 존재하지 않는 Enum 값, 경로/쿼리 타입 불일치 (400) |
-| 4 | `Exception::class` | 위에서 처리되지 않은 모든 예외 (500 Fallback) |
+| 4 | `Exception::class` | 앞선 핸들러가 잡지 않은 모든 예외 (500 Fallback) |
 
 ### 6.2 핸들러별 역할
 
-- <strong>CommonException 핸들러</strong> — 서비스 로직에서 명시적으로 던진 예외(`NotFoundException`, `BadRequestException` 등). 정의된 HTTP 상태 코드와 에러 코드를 그대로 응답한다.
+- <strong>CommonException 핸들러</strong> — 서비스 로직에서 명시적으로 던진 예외(`NotFoundException`, `BadRequestException`)를 처리한다. 예외에 정의한 HTTP 상태 코드와 에러 코드를 그대로 응답한다.
 - <strong>Validation · 요청 파싱 핸들러</strong> — `@Valid` DTO 실패, `@RequestParam` 제약 위반, 깨진 JSON이나 잘못된 Enum·타입 입력을 모두 <strong>400 Bad Request</strong>로 정리한다. 빠뜨리면 Fallback으로 빠져 500이 내려간다.
-- <strong>Exception 핸들러 (Fallback)</strong> — 위 핸들러에서 잡히지 않은 모든 예외를 받는 최후 방어선. 내부 정보(NPE, DB 오류 등)는 숨기고 서버 로그에만 전체 스택트레이스를 남긴다.
+- <strong>Exception 핸들러 (Fallback)</strong> — 위 핸들러가 잡지 않은 모든 예외를 받는 최후 방어선이다. 내부 정보(`NullPointerException`, DB 오류)는 숨기고 서버 로그에만 전체 스택트레이스를 남긴다.
 
-> <strong>주의</strong>: Fallback 핸들러가 없으면 Spring 기본 에러 페이지(Whitelabel Error Page)나 스택트레이스가 그대로 노출된다. 과제 평가 시 이런 화면이 노출되면 예외 처리 미흡으로 감점된다.
+> <strong>주의</strong>:
+> Fallback 핸들러가 없으면 Spring 기본 에러 페이지(Whitelabel Error Page)나 스택트레이스를 그대로 노출한다.
+> 과제 평가에서 이런 화면이 드러나면 예외 처리 미흡으로 감점을 받는다.
 
 ### 6.3 GlobalExceptionHandler 구현
 
@@ -1266,11 +1284,6 @@ class GlobalExceptionHandler {
 
     private val log = LoggerFactory.getLogger(this::class.java)
 
-    /**
-     * 비즈니스 예외 처리
-     * - 서비스에서 의도적으로 발생시킨 예외
-     * - 예외에 정의된 HTTP 상태 코드와 에러 코드를 그대로 사용
-     */
     @ExceptionHandler(CommonException::class)
     fun handleCommonException(e: CommonException): ResponseEntity<CommonResponse<Unit>> {
         val response = CommonResponse.error<Unit>(
@@ -1280,11 +1293,6 @@ class GlobalExceptionHandler {
         return ResponseEntity(response, e.statusCode)
     }
 
-    /**
-     * Validation 예외 처리
-     * - @Valid 검증 실패 시 발생
-     * - 실패한 필드명과 메시지를 추출하여 응답
-     */
     @ExceptionHandler(MethodArgumentNotValidException::class)
     fun handleValidationException(
         e: MethodArgumentNotValidException,
@@ -1307,12 +1315,6 @@ class GlobalExceptionHandler {
         return ResponseEntity(response, HttpStatus.BAD_REQUEST)
     }
 
-    /**
-     * 예상치 못한 예외 처리 (Fallback)
-     * - 위 핸들러에서 잡히지 않은 모든 예외를 처리
-     * - 내부 정보 노출 방지를 위해 일반적인 메시지만 응답
-     * - 디버깅을 위해 서버 로그에는 전체 스택트레이스 기록
-     */
     @ExceptionHandler(Exception::class)
     fun handleException(e: Exception): ResponseEntity<CommonResponse<Unit>> {
         log.error("Unexpected error occurred", e)
@@ -1336,11 +1338,11 @@ class GlobalExceptionHandler {
 
 ## 정리
 
-- <strong>4계층은 의존 방향이 한쪽이다</strong> — Controller → Service → Repository → DB. 역방향 의존은 전부 안티패턴, 평가자는 이걸 가장 먼저 본다.
-- <strong>Request DTO는 Controller에서 죽인다</strong> — Service에는 Command만 들어간다. Service 테스트에서 `MockMvc` 없이 단위 테스트가 가능해야 한다는 신호다.
-- <strong>읽기 트랜잭션과 쓰기 트랜잭션을 분리한다</strong> — 클래스에 `@Transactional(readOnly = true)`, 쓰기 메서드에만 `@Transactional`. 단순한 한 줄이지만 Dirty Checking 비용과 Read Replica 라우팅 가능성을 동시에 챙긴다.
-- <strong>Entity는 상태 변경 메서드로 말한다</strong> — Setter 대신 `update()`, `enable()`, `disable()`. 무엇을 바꿀 수 있는지가 코드에 드러나야 한다.
-- <strong>예외는 핸들러에서 응답으로 변환한다</strong> — `CommonException` → 의도된 에러 응답, Validation → 필드 메시지, Fallback → 내부 정보 숨기고 일반 메시지. Fallback 누락은 그 자체가 감점.
+- <strong>4계층은 의존 방향이 한쪽이다</strong> — Controller가 Service를, Service가 Repository와 Domain을 호출하는 단방향만 허용한다. 역방향 의존은 평가자가 가장 먼저 감점하는 안티패턴이다.
+- <strong>Request DTO는 Controller에서 끝낸다</strong> — Service에는 Command만 넘긴다. Service 단위 테스트를 `MockMvc` 없이 돌릴 수 있다는 신호다.
+- <strong>읽기 트랜잭션과 쓰기 트랜잭션을 분리한다</strong> — 클래스에 `@Transactional(readOnly = true)`, 쓰기 메서드에만 `@Transactional`을 둔다. Dirty Checking 비용을 줄이고 Read Replica 라우팅 가능성도 연다.
+- <strong>Entity는 상태 변경 메서드로 말한다</strong> — Setter 대신 `update()`, `enable()`, `disable()`을 노출해 무엇을 바꿀 수 있는지 코드에 드러낸다.
+- <strong>예외는 핸들러에서 일관된 응답으로 바꾼다</strong> — `CommonException`은 의도한 에러 응답으로, 입력·파싱 검증 실패는 400 메시지로, Fallback은 내부 정보를 숨긴 일반 메시지로 처리한다.
 
 ### 레이어별 체크리스트
 
@@ -1348,27 +1350,29 @@ class GlobalExceptionHandler {
 |--------|------------|
 | <strong>Controller</strong> | HTTP Method 매핑, URI 설계, Validation, 공통 응답, Request → Command 변환 |
 | <strong>Service</strong> | 트랜잭션 분리, 예외 처리, Response DTO 정적 팩토리, Command 입력 |
-| <strong>Repository</strong> | Nullable 처리, 페이징, Querydsl 활용 |
+| <strong>Repository</strong> | Nullable 처리, 페이징, QueryDSL 활용 |
 | <strong>Domain</strong> | 비즈니스 메서드, BaseEntity, kotlin-jpa plugin, 연관관계 fetch=LAZY |
-| <strong>Exception Handler</strong> | 우선순위 3단, Fallback의 정보 노출 차단 |
+| <strong>Exception Handler</strong> | 우선순위 3계층, Fallback의 정보 노출 차단 |
 
 <details>
 <summary><strong>제출 직전 Quick Checklist</strong></summary>
 
-- [ ] CRUD와 HTTP Method가 올바르게 매핑되어 있는가?
+- [ ] CRUD와 HTTP Method를 일관되게 매핑했는가?
 - [ ] URI가 자원을 명확하게 표현하는가?
-- [ ] DTO에 Validation이 적용되어 있는가? (`@field:NotBlank` 형식으로?)
-- [ ] Request DTO를 Command로 변환하여 Service에 전달하는가?
-- [ ] 조회 트랜잭션에 `readOnly = true`가 설정되어 있는가?
-- [ ] Entity → Response DTO 변환이 `from()` 정적 팩토리 패턴인가?
-- [ ] `@ManyToOne` / `@OneToOne`의 fetch가 `LAZY`로 명시되어 있는가?
-- [ ] 양방향 매핑이 정말 필요한 경우에만 사용되었는가?
-- [ ] 예외 처리가 GlobalExceptionHandler에서 일관되게 처리되는가?
-- [ ] Entity에 setter 대신 비즈니스 메서드가 있는가?
-- [ ] Fallback 핸들러(`Exception::class`)가 정의되어 있는가?
+- [ ] DTO 필드에 `@field:NotBlank` 형식으로 Validation을 걸었는가?
+- [ ] Request DTO를 Command로 변환해 Service에 넘기는가?
+- [ ] 조회 트랜잭션에 `readOnly = true`를 설정했는가?
+- [ ] Entity에서 Response DTO로 변환할 때 `from()` 정적 팩토리를 쓰는가?
+- [ ] `@ManyToOne`과 `@OneToOne`에 `fetch = LAZY`를 명시했는가?
+- [ ] 양방향 매핑을 꼭 필요한 경우에만 썼는가?
+- [ ] 예외를 `GlobalExceptionHandler`에서 일관되게 처리하는가?
+- [ ] Entity에 Setter 대신 비즈니스 메서드를 뒀는가?
+- [ ] Fallback 핸들러(`Exception::class`)를 정의했는가?
 
 </details>
 
-다음 편은 <strong>Database & Testing</strong>이다. 4계층을 코드로 그렸다면, 이제 그 코드가 어떤 DB 위에서 어떻게 검증되는지를 본다. 프로파일별 H2/MySQL 분리, JPA 매핑의 함정, 그리고 단위·슬라이스·통합 테스트를 어떻게 나눠서 작성하면 평가자에게 "이 사람은 테스트를 진짜로 짠다"는 인상을 주는지를 다룰 예정이다.
+다음 편은 <strong>Database & Testing</strong>이다. 4계층을 코드로 그렸다면 이제 그 코드가 올라갈 DB와 검증 전략을 본다.
+
+프로파일별 H2/MySQL 분리, JPA 매핑 함정, 그리고 단위·슬라이스·통합 테스트를 나누는 기준을 정리한다.
 
 [다음: 2편 — Database &amp; Testing](/blog/spring-boot-pre-interview-guide-2)

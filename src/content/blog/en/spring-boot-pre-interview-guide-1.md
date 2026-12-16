@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 1: Core Application Layer — Spring Boot 4 · Kotlin Four-Layer Design"
 description: "The four-layer design points evaluators repeatedly flag in Spring Boot pre-interview assignments — Controller/Service/Repository/Domain responsibility split, Request → Command conversion, what @Transactional(readOnly=true) actually does, and the three-tier priority of GlobalExceptionHandler — written for a Spring Boot 4 + Kotlin stack where data classes, primary constructors, and val/var replace Lombok naturally. Series Part 1."
 pubDate: "2026-01-09T10:00:00+09:00"
-updatedDate: "2026-12-14T21:54:00+09:00"
+updatedDate: "2026-12-17T02:35:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "REST API", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide1.png"
@@ -34,7 +34,7 @@ The target reader is a junior backend engineer who knows Spring but isn't sure w
 - <strong>Request DTO ≠ Service input</strong> — Request DTOs live only in the Controller; convert them to Commands before passing to the Service. The point is to keep web dependencies out of Service tests.
 - <strong>`@Transactional(readOnly = true)` is not "no transaction"</strong> — A transaction does start, but Dirty Checking and auto-flush are off, and it can serve as a Read Replica routing hint. The standard pattern: declare it at the class level and override only on write methods.
 - <strong>Entities expose business methods, not setters</strong> — `update(name, category)` instead of `setName()`. This blocks indiscriminate state changes and makes invariants visible in code. The `kotlin-jpa` plugin synthesizes the no-arg constructor automatically.
-- <strong>GlobalExceptionHandler is three-tiered</strong> — `CommonException` (intentional business errors) → `MethodArgumentNotValidException` (validation failures) → `Exception` (fallback). Without the fallback, the Whitelabel page leaks — which is itself a deduction.
+- <strong>GlobalExceptionHandler uses three priority tiers</strong> — business exceptions (`CommonException`), input/parsing validation exceptions, and fallback (`Exception`). Without the fallback, Spring leaks the Whitelabel error page, which costs points immediately.
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TB
     subgraph App["Spring Boot Application"]
         Controller["Controller<br/>@RestController"]
         Service["Service<br/>@Service · @Transactional"]
-        Repository["Repository<br/>JpaRepository · Querydsl"]
+        Repository["Repository<br/>JpaRepository · QueryDSL"]
         Entity["Entity<br/>Domain Model"]
         Handler["GlobalExceptionHandler<br/>@RestControllerAdvice"]
     end
@@ -850,7 +850,7 @@ For collection responses, use `entities.map { FindProductDetailResponse.from(it)
 <details>
 <summary><strong>MapStruct alternative</strong></summary>
 
-When you have many DTOs or deep graphs (Order → OrderItems → Product), MapStruct cuts the boilerplate substantially.
+When you have many DTOs or deep object graphs (such as Order, OrderItems, and Product), MapStruct cuts the boilerplate substantially.
 
 ```kotlin
 @Mapper(componentModel = "spring")
@@ -1265,11 +1265,6 @@ class GlobalExceptionHandler {
 
     private val log = LoggerFactory.getLogger(this::class.java)
 
-    /**
-     * Business exception handler
-     * - Handles exceptions intentionally thrown from the service
-     * - Uses the HTTP status code and error code defined in the exception as-is
-     */
     @ExceptionHandler(CommonException::class)
     fun handleCommonException(e: CommonException): ResponseEntity<CommonResponse<Unit>> {
         val response = CommonResponse.error<Unit>(
@@ -1279,11 +1274,6 @@ class GlobalExceptionHandler {
         return ResponseEntity(response, e.statusCode)
     }
 
-    /**
-     * Validation exception handler
-     * - Triggered when @Valid validation fails
-     * - Extracts the failed field name and message for the response
-     */
     @ExceptionHandler(MethodArgumentNotValidException::class)
     fun handleValidationException(
         e: MethodArgumentNotValidException,
@@ -1306,12 +1296,6 @@ class GlobalExceptionHandler {
         return ResponseEntity(response, HttpStatus.BAD_REQUEST)
     }
 
-    /**
-     * Unexpected exception handler (Fallback)
-     * - Catches all exceptions not handled by the above handlers
-     * - Returns a generic message to prevent internal information exposure
-     * - Records the full stack trace in server logs for debugging
-     */
     @ExceptionHandler(Exception::class)
     fun handleException(e: Exception): ResponseEntity<CommonResponse<Unit>> {
         log.error("Unexpected error occurred", e)
@@ -1335,11 +1319,11 @@ class GlobalExceptionHandler {
 
 ## Recap
 
-- <strong>The four layers depend in one direction</strong> — Controller → Service → Repository → DB. Reverse dependencies are anti-patterns, and that's the first thing evaluators look at.
-- <strong>Request DTOs die in the Controller</strong> — only Commands enter the Service. The signal is that Service tests must run as unit tests without `MockMvc`.
+- <strong>The four layers depend in one direction</strong> — Controller calls Service, and Service calls Repository and Domain. Reverse dependencies are anti-patterns, and that is the first thing evaluators look for.
+- <strong>Request DTOs die in the Controller</strong> — only Commands enter the Service. The signal is that Service tests run as unit tests without `MockMvc`.
 - <strong>Separate read and write transactions</strong> — `@Transactional(readOnly = true)` on the class, `@Transactional` on write methods. One line, two wins: lower Dirty Checking cost and Read Replica routing potential.
 - <strong>Entities speak through state-changing methods</strong> — `update()`, `enable()`, `disable()` instead of setters. What can change must be visible in code.
-- <strong>Exceptions become responses in the handler</strong> — `CommonException` → intended error response, validation → field message, fallback → hide internals and return a generic message. A missing fallback is itself a deduction.
+- <strong>Exceptions become uniform responses in the handler</strong> — `CommonException` returns the intended error response, input/parsing failures return a 400 field message, and the fallback hides internal details behind a generic message.
 
 ### Checklist by Layer
 
@@ -1347,7 +1331,7 @@ class GlobalExceptionHandler {
 |--------|------------|
 | <strong>Controller</strong> | HTTP method mapping, URI design, validation, common response, Request → Command conversion |
 | <strong>Service</strong> | Transaction split, exception handling, Response DTO static factory, Command input |
-| <strong>Repository</strong> | Nullable handling, pagination, Querydsl usage |
+| <strong>Repository</strong> | Nullable handling, pagination, QueryDSL usage |
 | <strong>Domain</strong> | Business methods, BaseEntity, `kotlin-jpa` plugin, associations with fetch=LAZY |
 | <strong>Exception Handler</strong> | Three-tier priority, fallback that blocks internal exposure |
 
@@ -1356,10 +1340,10 @@ class GlobalExceptionHandler {
 
 - [ ] Are CRUD operations correctly mapped to HTTP methods?
 - [ ] Do URIs clearly represent resources?
-- [ ] Is validation applied to DTOs? (using `@field:NotBlank` form?)
-- [ ] Are Request DTOs converted to Commands before being passed to the Service?
-- [ ] Is `readOnly = true` set for read transactions?
-- [ ] Does Entity → Response DTO conversion use a `from()` static factory?
+- [ ] Is validation applied to DTOs using `@field:NotBlank`?
+- [ ] Are Request DTOs converted to Commands before passing them to the Service?
+- [ ] Is `readOnly = true` set on read transactions?
+- [ ] Does Entity-to-Response DTO conversion use a `from()` static factory?
 - [ ] Are `@ManyToOne` / `@OneToOne` declared with `fetch = LAZY`?
 - [ ] Is bidirectional mapping used only when truly necessary?
 - [ ] Are exceptions handled consistently in the GlobalExceptionHandler?
