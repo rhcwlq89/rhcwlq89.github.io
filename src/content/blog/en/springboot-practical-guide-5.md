@@ -2,36 +2,39 @@
 title: "Spring Boot Practical Guide Part 5: Database Optimization and Query Strategy"
 description: "Production DB optimization on Spring Boot 4 covering composite/covering indexes, bug-free URL-safe cursor pagination, Read Replica routing, N+1 fixes, QueryDSL 7 (KSP) vs. jOOQ, and Amazon Aurora/RDS Proxy/Datadog DBM"
 pubDate: "2026-01-25T14:00:00+09:00"
+updatedDate: "2026-12-17T03:35:00+09:00"
 lang: en
 tags: ["Spring Boot", "Database", "Index", "Pagination", "QueryDSL", "jOOQ", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide5.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 4: Resilience Patterns](/en/blog/springboot-practical-guide-4) | **Part 5: DB Optimization** | [Part 6: Observability](/en/blog/springboot-practical-guide-6) |
+Over 80% of web backend latency bottlenecks live in the database. Before adding cache clusters or bigger app nodes, getting <strong>index design, cursor pagination, read/write splitting, and N+1 elimination</strong> right yields far bigger gains.
+
+This guide covers <strong>MySQL 8.4 LTS / PostgreSQL 18 + Spring Boot 4</strong>, fixes common bugs (redundant indexes, colon-broken cursor parsing, collection fetch-join memory pagination), compares <strong>QueryDSL 7 (KSP) vs. jOOQ vs. Kotlin JDSL</strong>, and maps out <strong>Amazon Aurora, RDS Proxy, and Datadog DBM</strong>.
+
+See the [previous post](/en/blog/springboot-practical-guide-4) for Resilience patterns and fault isolation.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- <strong>Part 5 — Database Optimization and Query Strategies (this post)</strong>
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-Over 80% of web backend latency bottlenecks live in the database. Before adding cache clusters or bigger app nodes, getting **index design, cursor pagination, read/write splitting, and N+1 elimination** right yields far bigger gains.
-
-This guide covers **MySQL 8.4 LTS / PostgreSQL 18 + Spring Boot 4**, fixes common bugs (redundant indexes, colon-broken cursor parsing, collection fetch-join memory pagination), compares **QueryDSL 7 (KSP) vs. jOOQ vs. Kotlin JDSL**, and maps out **Amazon Aurora, RDS Proxy, and Datadog DBM**.
-
-### Table of Contents
-
-- [1. Why Database Optimization Comes First](#1-why-database-optimization-comes-first)
-- [2. Index Design (Composite, Covering, and Skip Scan)](#2-index-design-composite-covering-and-skip-scan)
-- [3. Pagination Optimization (URL-Safe Cursor Pagination)](#3-pagination-optimization-url-safe-cursor-pagination)
-- [4. Read Replicas and Replication Lag](#4-read-replicas-and-replication-lag)
-- [5. N+1 Queries and Collection Pagination Traps](#5-n1-queries-and-collection-pagination-traps)
-- [6. Choosing a Query Tool (QueryDSL 7 KSP vs. jOOQ vs. Kotlin JDSL)](#6-choosing-a-query-tool-querydsl-7-ksp-vs-jooq-vs-kotlin-jdsl)
-- [7. In Production: Self-Hosted vs. Cloud & Managed Alternatives](#7-in-production-self-hosted-vs-cloud--managed-alternatives)
-- [8. FAQ (Interview Prep)](#8-faq-interview-prep)
-- [Summary](#summary)
+- <strong>Prune redundant indexes and verify plans with `EXPLAIN ANALYZE`</strong> — lead composite indexes with equality columns, follow with range or sort columns, and use covering indexes to skip table lookups.
+- <strong>Replace deep `OFFSET` queries with URL-safe cursor pagination</strong> — encode `epochMilli|id` using unpadded URL-safe Base64 to avoid colon collisions and broken query parameters.
+- <strong>Wrap Read Replica routing in `LazyConnectionDataSourceProxy`</strong> — defer connection acquisition until `@Transactional(readOnly = true)` is evaluated, and pin critical post-write reads to Primary.
+- <strong>Never pair collection `JOIN FETCH` with `Pageable`</strong> — avoid in-memory pagination OOM (`HHH90003004`) by using `default_batch_fetch_size: 100` or two-step ID pagination.
+- <strong>Match query tools and managed DBs to team scale</strong> — OpenFeign QueryDSL 7 (KSP) for dynamic JPA filters, jOOQ for heavy analytical SQL, and Amazon Aurora + AWS RDS Proxy for autoscaled connection pools.
 
 ---
 

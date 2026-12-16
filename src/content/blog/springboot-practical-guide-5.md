@@ -2,57 +2,62 @@
 title: "스프링부트 실무 가이드 5편: 데이터베이스 최적화와 쿼리 전략"
 description: "복합·커버링 인덱스, 버그 없는 URL-safe 커서 페이지네이션, Read Replica 라우팅, N+1 해법, QueryDSL 7(KSP)·jOOQ, Amazon Aurora·RDS Proxy·Datadog DBM 실무 전략 가이드"
 pubDate: 2026-01-25T14:00:00+09:00
-tags: ["Spring Boot", "Database", "Index", "Pagination", "QueryDSL", "jOOQ", "Backend", "실무가이드"]
+updatedDate: 2026-12-17T03:35:00+09:00
+tags:
+  - Spring Boot
+  - Database
+  - Index
+  - Pagination
+  - QueryDSL
+  - jOOQ
+  - Backend
+  - 실무가이드
 heroImage: "../../assets/SpringBootPracticalGuide5.png"
----
-
-## 시리즈 네비게이션
-
-| 이전 | 현재 | 다음 |
-|:---:|:---:|:---:|
-| [4편: Resilience 패턴](/blog/springboot-practical-guide-4) | **5편: DB 최적화** | [6편: 모니터링](/blog/springboot-practical-guide-6) |
-
 ---
 
 ## 서론
 
-웹 애플리케이션 성능 병목의 80% 이상은 데이터베이스에서 터진다. 캐시나 서버 증설보다 **인덱스 설계, 커서 기반 페이지네이션, 읽기/쓰기 분리, N+1 제거**가 훨씬 근본적이고 비용 효율적이다.
+웹 애플리케이션 성능 병목의 80% 이상은 데이터베이스에서 터진다. 캐시나 서버 증설보다 <strong>인덱스 설계, 커서 기반 페이지네이션, 읽기/쓰기 분리, N+1 제거</strong>가 훨씬 근본적이고 비용 효율적이다.
 
-이번 편에서는 **MySQL 8.4 LTS / PostgreSQL 18 + Spring Boot 4** 기준으로 실무에서 자주 터지는 중복 인덱스·커서 파싱 버그·컬렉션 Fetch Join 메모리 페이징 함정을 교정하고, **QueryDSL 7(KSP) vs jOOQ 선택 기준**과 **Amazon Aurora · RDS Proxy · Datadog DBM** 활용법까지 정리한다.
+이번 편에서는 <strong>MySQL 8.4 LTS / PostgreSQL 18 + Spring Boot 4</strong> 기준으로 실무에서 자주 터지는 중복 인덱스, 커서 파싱 버그, 컬렉션 Fetch Join 메모리 페이징 함정을 교정한다.
 
-**5편에서 다루는 내용:**
-- B+Tree · 복합 인덱스 · 커버링 인덱스 · Skip Scan 최신 동작
-- Offset 한계와 URL-safe Base64 커서 기반 페이지네이션(Keyset Pagination)
-- `LazyConnectionDataSourceProxy` 기반 Read Replica 라우팅과 복제 지연(Read-Your-Writes) 대응
-- N+1 문제와 컬렉션 Fetch Join + 페이징 OOM 함정 회피
-- QueryDSL 7(KSP) · jOOQ · Kotlin JDSL 선택 기준 및 Amazon Aurora · RDS Proxy · Datadog DBM
+이어서 QueryDSL 7(KSP)과 jOOQ 선택 기준, 그리고 Amazon Aurora·RDS Proxy·Datadog DBM 활용법까지 정리한다.
 
-### 목차
+[이전 글](/blog/springboot-practical-guide-4)에서 Resilience 패턴과 장애 격리를 다뤘다.
 
-- [1. 왜 데이터베이스 최적화가 최우선인가?](#1-왜-데이터베이스-최적화가-최우선인가)
-- [2. 인덱스 설계 (복합 · 커버링 · Skip Scan)](#2-인덱스-설계-복합--커버링--skip-scan)
-- [3. 페이지네이션 최적화 (URL-safe 커서 기반)](#3-페이지네이션-최적화-url-safe-커서-기반)
-- [4. Read Replica (읽기/쓰기 분리와 복제 지연)](#4-read-replica-읽기쓰기-분리와-복제-지연)
-- [5. N+1 문제와 컬렉션 페이징 함정](#5-n1-문제와-컬렉션-페이징-함정)
-- [6. 쿼리 도구 선택 (QueryDSL 7 KSP vs jOOQ vs Kotlin JDSL)](#6-쿼리-도구-선택-querydsl-7-ksp-vs-jooq-vs-kotlin-jdsl)
-- [7. 실무에서는? 오픈소스 vs 클라우드·상용 매니지드](#7-실무에서는-오픈소스-vs-클라우드상용-매니지드)
-- [8. FAQ (면접 대비)](#8-faq-면접-대비)
-- [정리](#정리)
+- 1편 — [동시성 제어와 재고 관리](/blog/springboot-practical-guide-1)
+- 2편 — [캐싱 전략과 Redis · Valkey 활용](/blog/springboot-practical-guide-2)
+- 3편 — [이벤트 드리븐 아키텍처](/blog/springboot-practical-guide-3)
+- 4편 — [Resilience 패턴과 장애 격리](/blog/springboot-practical-guide-4)
+- <strong>5편 — 데이터베이스 최적화와 쿼리 전략 (이 글)</strong>
+- 6편 — [옵저버빌리티 (Metrics · Traces · Health)](/blog/springboot-practical-guide-6)
+- 7편 — [구조화된 로깅과 파이프라인](/blog/springboot-practical-guide-7)
+- 8편 — [실무 검증 전략 (Testcontainers · 장애 주입 · 부하 테스트)](/blog/springboot-practical-guide-8)
+- 9편 — [Virtual Threads와 Spring Boot 4 동시성 실무](/blog/springboot-practical-guide-9)
+
+---
+
+## TL;DR
+
+- <strong>복합 인덱스는 선행 중복을 제거하고 `EXPLAIN ANALYZE`로 검증한다</strong> — 등호 조건을 앞에, 범위·정렬 컬럼을 뒤에 두고 커버링 인덱스로 테이블 랜덤 I/O를 없앤다.
+- <strong>깊은 페이지 조회는 URL-safe 커서 페이지네이션으로 바꾼다</strong> — `epochMilli|id`와 패딩 없는 URL-safe Base64를 써야 콜론 충돌과 쿼리 파라미터 깨짐을 막는다.
+- <strong>Read Replica 라우팅은 `LazyConnectionDataSourceProxy`가 필수다</strong> — 트랜잭션 `readOnly` 판정 뒤 커넥션을 잡도록 감싸고, 쓰기 직후 조회는 Primary로 고정한다.
+- <strong>컬렉션 `JOIN FETCH`와 `Pageable`을 함께 쓰지 않는다</strong> — 메모리 페이징 OOM을 피하려면 `default_batch_fetch_size: 100`이나 2단계 ID 조회 패턴을 쓴다.
+- <strong>팀 SQL 복잡도에 맞춰 쿼리 도구와 매니지드 DB를 고른다</strong> — 동적 검색은 OpenFeign QueryDSL 7(KSP), 복잡한 집계·정산 SQL은 jOOQ, 대규모 커넥션 폭증은 Amazon Aurora와 AWS RDS Proxy로 푼다.
 
 ---
 
 ## 1. 왜 데이터베이스 최적화가 최우선인가?
 
-```
-일반적인 웹 요청 응답 시간 분포:
+일반적인 웹 요청 1건(총 230ms)의 시간 분포를 쪼개 보면 DB 쿼리가 대부분을 차지한다.
 
-┌─────────────────────────────────────────────────────────────┐
-│  Network     │ App Logic │      Database Query              │
-│    10ms      │   20ms    │         200ms (87%)              │
-└─────────────────────────────────────────────────────────────┘
-```
+| 구간 | 소요 시간 | 비중 |
+|------|----------|------|
+| <strong>네트워크</strong> | 10ms | 4% |
+| <strong>애플리케이션 로직</strong> | 20ms | 9% |
+| <strong>데이터베이스 쿼리</strong> | 200ms | 87% |
 
-데이터가 100만 건을 넘기면 인덱스 없는 `WHERE status = 'ON_SALE'` 쿼리는 수 초로 치솟지만, 적절한 복합 인덱스 하나로 수 ms 수준까지 떨어뜨릴 수 있다.
+데이터가 100만 건을 넘기면 인덱스 없는 `WHERE status = 'ON_SALE'` 쿼리는 수 초로 치솟지만, 복합 인덱스 하나로 수 ms 수준까지 떨어뜨릴 수 있다.
 
 ---
 
@@ -80,9 +85,10 @@ CREATE INDEX idx_orders_status ON orders(status);
 2. **범위(`>`, `<`, `BETWEEN`) 또는 `ORDER BY` 정렬 컬럼을 뒤쪽에** 배치한다.
 3. 동등 조건 간에는 **카디널리티(선택도)가 높은 컬럼**을 앞에 둔다.
 
-> **최신 옵티마이저 변화 — Index Skip Scan (MySQL 8.0/8.4 · PostgreSQL 18)**
->
-> 흔히 "복합 인덱스 `(status, created_at)`에서 선행 컬럼 `status` 조건이 없으면 무조건 Full Table Scan"이라고 외우지만, 선행 컬럼의 고유값 수가 적을 때(예: `status` 3종) **MySQL 8.0+/8.4**와 **PostgreSQL 18 B-tree Skip Scan**은 선행 값을 건너뛰며 인덱스를 탈 수 있다. 그래도 항상 `EXPLAIN ANALYZE`로 실제 실행 계획을 확인하는 습관이 중요하다.
+> <strong>최신 옵티마이저 변화 — Index Skip Scan (MySQL 8.0/8.4 · PostgreSQL 18)</strong>:
+> 흔히 복합 인덱스 `(status, created_at)`에서 선행 컬럼 `status` 조건이 없으면 무조건 Full Table Scan이라고 외운다.
+> 하지만 `status`처럼 고유값 수가 적은 선행 컬럼은 <strong>MySQL 8.0+/8.4</strong>와 <strong>PostgreSQL 18 B-tree Skip Scan</strong>이 값을 건너뛰며 인덱스를 탈 수 있다.
+> 그래도 항상 `EXPLAIN ANALYZE`로 실제 실행 계획을 확인하는 습관이 중요하다.
 
 ### 2.3 커버링 인덱스 (Covering Index)
 
@@ -213,7 +219,9 @@ private fun cursorCondition(cursorTime: Instant?, cursorId: Long?): BooleanExpre
 
 ### 4.1 `LazyConnectionDataSourceProxy`가 필수인 이유
 
-Spring `@Transactional`은 기본 DataSource를 쓰면 메서드 진입 시점에 **트랜잭션의 `readOnly` 속성이 확정되기 전에 커넥션을 미리 획득**해 버려, 모든 요청이 Primary로만 빠지는 버그가 난다. 반드시 `LazyConnectionDataSourceProxy`로 감싸 실제 SQL 실행 직전에 `TransactionSynchronizationManager.isCurrentTransactionReadOnly()`를 평가하게 만든다.
+Spring `@Transactional`은 기본 `DataSource`를 쓰면 메서드 진입 시점에 <strong>`readOnly` 속성이 확정하기 전에 커넥션을 미리 획득</strong>해 모든 요청이 Primary로만 빠진다.
+
+반드시 `LazyConnectionDataSourceProxy`로 감싸 실제 SQL 실행 직전에 `TransactionSynchronizationManager.isCurrentTransactionReadOnly()`를 평가하게 만든다.
 
 ```kotlin
 enum class DataSourceType { PRIMARY, REPLICA }
@@ -292,7 +300,7 @@ spring:
 
 ### 5.2 컬렉션 `JOIN FETCH` + `Pageable` 메모리 페이징 경고
 
-`@OneToMany` 컬렉션을 `JOIN FETCH`하면서 `Pageable`을 넘기면 Hibernate가 DB에 `LIMIT`을 걸지 못하고 **전체 행을 JVM 메모리에 올려 페이징(`HHH90003004`)**하다가 OOM을 일으킨다.
+`@OneToMany` 컬렉션을 `JOIN FETCH`하면서 `Pageable`을 넘기면 Hibernate가 DB에 `LIMIT`을 걸지 못하고 <strong>전체 행을 JVM 메모리에 올려 페이징(`HHH90003004`)</strong>하다가 OOM을 일으킨다.
 
 - **해법 1**: `@ManyToOne`만 `JOIN FETCH`하고, `@OneToMany` 컬렉션은 `default_batch_fetch_size: 100`으로 `IN` 배치 조회한다.
 - **해법 2**: 1차 쿼리로 커버링 인덱스를 타서 페이징된 `order.id` 20개만 뽑고, 2차 쿼리에서 `WHERE o.id IN (:ids)` + `JOIN FETCH`로 본문을 채운다.
@@ -306,7 +314,7 @@ spring:
 | 도구 | 코드 생성 | 강점 | 적합한 상황 |
 |------|----------|------|------------|
 | **OpenFeign QueryDSL 7 + KSP** | KSP (`Q` 클래스) | JPA 엔티티 기반 동적 `WHERE`·정렬에 가장 친숙, `kapt` 제거 | 기존 JPA/QueryDSL 팀, CRUD + 동적 검색 중심 |
-| **jOOQ** | DB 스키마 기반 코드 생성 | CTE, 윈도우 함수, `SKIP LOCKED`, Upsert 등 SQL 100% 제어 + 컴파일 타임 검증 | 복잡한 통계·정산·대용량 리포트 쿼리가 많은 팀 |
+| <strong>jOOQ</strong> | DB 스키마 기반 코드 생성 | CTE, 윈도우 함수, `SKIP LOCKED`, Upsert까지 SQL 100% 제어 + 컴파일 타임 검증 | 복잡한 통계·정산·대용량 리포트 쿼리가 많은 팀 |
 | **Kotlin JDSL** | 없음 (런타임 Kotlin DSL) | KSP/코드 생성 없이 순수 Kotlin 문법으로 JPA 쿼리 작성 | 빌드 단순성을 중시하는 Kotlin 팀 |
 
 ---
