@@ -1,99 +1,63 @@
 ---
-title: "Setting Up a Local K8s Cluster with kind"
-description: "A hands-on guide to building a multi-node Kubernetes cluster locally using kind and deploying a Spring Boot application"
-pubDate: "2026-03-08T09:00:00+09:00"
+title: "Kubernetes, EKS & GitOps Practical Guide Part 2: Local Cluster Setup and App Deployment with kind"
+description: "Spin up a multi-node kind Kubernetes cluster (1 Control Plane + 2 Workers) on Docker, build and load a Spring Boot multi-stage image, and diagnose ImagePullBackOff and CrashLoopBackOff."
+pubDate: "2026-03-07T10:00:00+09:00"
+updatedDate: "2026-12-17T04:34:00+09:00"
 lang: en
-tags: ["Kubernetes", "kind", "Docker", "DevOps", "Spring Boot"]
+tags: ["Kubernetes", "kind", "Docker", "Spring Boot", "DevOps", "GitOps"]
 heroImage: "../../../assets/KindLocalK8sCluster.png"
 ---
 
 ## Introduction
 
-To study or practice Kubernetes, you need a cluster.
-There are three main options:
+Learning Kubernetes directly on AWS EKS burns control-plane charges (~$73/month) and NAT Gateway fees before you deploy your first app.
+**kind (Kubernetes IN Docker)** runs multi-node Kubernetes clusters inside local Docker containers in under a minute at zero cost.
 
-| Tool | Strengths | Drawbacks |
-|------|-----------|-----------|
-| **EKS/GKE** | Production-grade | Costs money (EKS alone is $0.10/hr) |
-| **minikube** | Easy to install | Single node only, no multi-node practice |
-| **kind** | Multi-node, lightweight, fast | Not meant for production |
+In this lab, we put the `Deployment`, `Service`, routing, and probe concepts from the [previous post](/en/blog/kubernetes-basics-guide) into practice and troubleshoot real Spring Boot startup failures (`ImagePullBackOff` and `CrashLoopBackOff`).
 
-kind (Kubernetes IN Docker) creates K8s nodes inside Docker containers.
-Each Docker container becomes a K8s node, so you can spin up a cluster with 1 control plane + 2 worker nodes locally in just a few minutes.
-
-After using it for a while, these are the standout benefits:
-
-- **Fast**: Creating a cluster takes just 1-2 minutes
-- **Lightweight**: Uses Docker containers instead of VMs
-- **Multi-node**: Add as many worker nodes as you want
-- **Reproducible**: A single config file recreates the same cluster every time
-
-This post walks through the entire process of building a local cluster with kind, then building and deploying a Spring Boot application to it.
-
-> This is the first post in the **Local K8s Practice** series.
-> - **This post**: Setting Up a Local K8s Cluster with kind
-> - **Part 2**: Building a GitOps Pipeline with ArgoCD on kind
-> - **Part 3**: K8s Log Monitoring with Loki + Grafana
+- Part 1 — [Kubernetes Fundamentals and Deployment Strategies](/en/blog/kubernetes-basics-guide)
+- <strong>Part 2 — Local Cluster Setup and App Deployment with kind (this post)</strong>
+- Part 3 — [Local GitOps Pipeline with kind and ArgoCD](/en/blog/kind-argocd-gitops-pipeline)
+- Part 4 — [Kubernetes Observability with Grafana Alloy, Loki, and Prometheus](/en/blog/kind-loki-grafana-log-monitoring)
+- Part 5 — [Production AWS EKS Setup (Terraform, Pod Identity, Karpenter)](/en/blog/eks-production-setup-guide)
+- Part 6 — [Production EKS GitOps CI/CD (GitHub Actions OIDC, ECR, ArgoCD)](/en/blog/eks-argocd-gitops-pipeline-guide)
 
 ---
 
-## Prerequisites
+## TL;DR
 
-### Docker Runtime
+- <strong>`kind` spins up a 1 Control Plane + 2 Worker cluster on local Docker for free</strong> — `extraPortMappings` binds host ports `80` and `443` straight to cluster ingress.
+- <strong>Load locally built images via `kind load docker-image` with explicit version tags and `imagePullPolicy: IfNotPresent`</strong> — `:latest` defaults to `Always` and triggers `ImagePullBackOff`.
+- <strong>Package Spring Boot with a multi-stage Dockerfile, non-root user, and `-XX:MaxRAMPercentage=75.0`</strong> — keeps runtime images small and memory behavior predictable.
+- <strong>Exclude unused Redis/Kafka auto-configurations in lightweight local profiles</strong> — diagnose `CrashLoopBackOff` immediately with `kubectl describe pod` and `kubectl logs --previous`.
+- <strong>Keep this cluster running</strong> — Parts 3 (ArgoCD GitOps) and 4 (Grafana Alloy observability) build directly on top of it.
 
-kind runs on top of Docker, so you need a Docker runtime.
-Docker Desktop, Colima, or Orbstack all work.
-This guide uses **Orbstack**.
+---
 
-Orbstack is a macOS-only Docker runtime that is lighter and faster than Docker Desktop.
-If you have not tried it yet, you can install it from [orbstack.dev](https://orbstack.dev).
+## 1. Prerequisites and Multi-Node Cluster Creation
 
-Verify that Docker is working:
-
-```bash
-docker version
-```
-
-If both `Client` and `Server` information are displayed, you are good to go.
-
-### Installing kind, kubectl, and helm
-
-On macOS, you can install all three with brew:
+Install Docker (OrbStack or Docker Desktop) plus the three core CLIs:
 
 ```bash
 brew install kind kubectl helm
 ```
 
-Verify the installed versions:
+- **OrbStack** uses noticeably less RAM than Docker Desktop when running multi-node kind clusters on macOS.
 
-```bash
-kind version
-# kind v0.27.0 go1.24.1 darwin/arm64
-
-kubectl version --client
-# Client Version: v1.32.3
-
-helm version
-# version.BuildInfo{Version:"v3.17.1", ...}
-```
-
-> **Note**: The kind, kubectl, and helm versions may differ depending on when you run this.
-> Minor version differences should not cause any issues.
-
----
-
-## Creating a kind Cluster
-
-### Writing the Cluster Config File
-
-kind uses a YAML config file to define the cluster structure.
-Create a `kind-config.yaml` file in your project root:
+### 1.1 Cluster Configuration (`kind-config.yaml`)
 
 ```yaml
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+name: local-dev
 nodes:
   - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
     extraPortMappings:
       - containerPort: 80
         hostPort: 80
@@ -105,432 +69,122 @@ nodes:
   - role: worker
 ```
 
-Here is what each setting does:
-
-| Setting | Description |
-|---------|-------------|
-| `nodes` | Cluster node layout. 1 control-plane + 2 workers |
-| `extraPortMappings` | Maps host ports to container ports. Opens ports 80/443 for Ingress |
-
-A quick note on why `extraPortMappings` is needed:
-kind clusters run inside Docker containers.
-To access services inside the cluster from your local machine, you need to open ports.
-When you install the Nginx Ingress Controller later, traffic will come in on ports 80/443.
-Without this mapping, `localhost:80` will not reach the cluster.
-
-### Creating the Cluster
-
 ```bash
-kind create cluster --name marketplace --config kind-config.yaml
+kind create cluster --config kind-config.yaml
+kubectl get nodes -o wide
 ```
 
-You should see output like this:
-
-```
-Creating cluster "marketplace" ...
- ✓ Ensuring node image (kindest/node:v1.32.2) 🖼
- ✓ Preparing nodes 📦 📦 📦
- ✓ Writing configuration 📜
- ✓ Starting control-plane 🕹️
- ✓ Installing CNI 🔌
- ✓ Installing StorageClass 💾
- ✓ Joining worker nodes 🚜
-Set kubectl context to "kind-marketplace"
-You can now use your cluster with:
-
-kubectl cluster-info --context kind-marketplace
-
-Have a nice day! 👋
-```
-
-Notice the last line -- the kubectl context has been automatically set to `kind-marketplace`.
-No need to switch contexts manually.
-
-### Verifying the Cluster
-
-Check the node status:
-
-```bash
-kubectl get nodes
-```
-
-```
-NAME                        STATUS   ROLES           AGE   VERSION
-marketplace-control-plane   Ready    control-plane   75s   v1.32.2
-marketplace-worker          Ready    <none>          54s   v1.32.2
-marketplace-worker2         Ready    <none>          54s   v1.32.2
-```
-
-All 3 nodes should be in `Ready` status.
-
-You can also verify using Docker containers:
-
-```bash
-docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
-```
-
-```
-NAMES                        IMAGE                  STATUS
-marketplace-control-plane    kindest/node:v1.32.2   Up 2 minutes
-marketplace-worker           kindest/node:v1.32.2   Up 2 minutes
-marketplace-worker2          kindest/node:v1.32.2   Up 2 minutes
-```
-
-Three Docker containers, three K8s nodes.
-This is the core idea behind kind -- Docker container = K8s node.
+- Confirm all three nodes (`control-plane`, `worker`, `worker2`) report `Ready`.
 
 ---
 
-## Installing the Nginx Ingress Controller
+## 2. Local Ingress Routing Setup
 
-To route external traffic into the cluster, you need an Ingress Controller.
-kind officially supports the Nginx Ingress Controller and provides a kind-specific manifest.
-
-### Installation
+Route host requests on `localhost:80` and `443` to internal cluster services:
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
-```
-
-What makes this manifest different from the standard Nginx Ingress?
-It is configured to use `hostPort`, which connects to the 80/443 ports opened earlier via `extraPortMappings`.
-
-### Verifying the Installation
-
-Wait for the Ingress Controller Pod to become ready:
-
-```bash
+kubectl apply -f https://kind.sigs.k8s.io/examples/ingress/deploy-ingress-nginx.yaml
 kubectl wait --namespace ingress-nginx \
   --for=condition=ready pod \
   --selector=app.kubernetes.io/component=controller \
-  --timeout=90s
+  --timeout=120s
 ```
 
-```
-pod/ingress-nginx-controller-xxxxx condition met
-```
-
-To check the Pod status directly:
-
-```bash
-kubectl get pods -n ingress-nginx
-```
-
-```
-NAME                                        READY   STATUS      RESTARTS   AGE
-ingress-nginx-admission-create-xxxxx        0/1     Completed   0          60s
-ingress-nginx-admission-patch-xxxxx         0/1     Completed   0          60s
-ingress-nginx-controller-xxxxx              1/1     Running     0          60s
-```
-
-The `ingress-nginx-controller` Pod should be `Running`.
-The `admission-create` and `admission-patch` Pods are one-time setup Jobs, so `Completed` is expected.
+- The `ingress-ready=true` node label schedules the controller onto the control-plane node mapped to host ports `80`/`443`.
+- In production EKS (Part 5), replace local ingress with the **AWS Load Balancer Controller (ALB)** or **Gateway API**.
 
 ---
 
-## Building the marketplace Image
+## 3. Building and Loading the Spring Boot Image
 
-Now prepare the application image for deployment.
-This guide uses an existing Spring Boot multi-module project (marketplace).
-
-### Writing the Dockerfile
-
-Use a multi-stage build to separate the build image from the runtime image, keeping the final image small.
+### 3.1 Multi-Stage Dockerfile
 
 ```dockerfile
-# Stage 1: Build
-FROM gradle:8.5-jdk17 AS builder
+FROM eclipse-temurin:21-jdk-alpine AS builder
 WORKDIR /app
-COPY . .
-RUN gradle :module-api:bootJar -x test --no-daemon
+COPY gradlew settings.gradle.kts build.gradle.kts ./
+COPY gradle gradle
+RUN ./gradlew dependencies --no-daemon
+COPY src src
+RUN ./gradlew bootJar --no-daemon -x test
 
-# Stage 2: Runtime
-FROM eclipse-temurin:17-jre
+FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-
-# Security: run as a non-root user
-RUN groupadd -r appuser && useradd -r -g appuser appuser
-
-COPY --from=builder /app/module-api/build/libs/*.jar app.jar
-
-RUN chown appuser:appuser app.jar
-USER appuser
-
-ENTRYPOINT ["java", "-jar", "app.jar"]
+RUN addgroup -S app && adduser -S app -G app
+COPY --from=builder /app/build/libs/*.jar app.jar
+USER app
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 ```
 
-Here is what each stage does:
+- Running as a non-root `app` user satisfies baseline pod security standards.
+- `-XX:MaxRAMPercentage=75.0` reserves 25% of the pod memory limit for Metaspace, direct buffers, and OS overhead.
 
-| Stage | Base Image | Purpose |
-|-------|-----------|---------|
-| builder | `gradle:8.5-jdk17` | Builds the bootJar with Gradle. Heavy image with JDK + Gradle |
-| runtime | `eclipse-temurin:17-jre` | Copies only the JAR and runs it. Lightweight image with just JRE |
-
-Why use multi-stage builds?
-A single-stage build includes the JDK, Gradle, and source code in the final image.
-Multi-stage keeps only the JRE + JAR, significantly reducing image size.
-
-The `USER appuser` line is also important.
-Running containers as root creates security vulnerabilities.
-In production, always run as a non-root user.
-
-### Building the Image
-
-Build from the project root:
+### 3.2 Building and Loading into kind
 
 ```bash
-docker build -t marketplace:v1 .
+docker build -t marketplace:0.1.0 .
+kind load docker-image marketplace:0.1.0 --name local-dev
 ```
 
-After the build completes, verify the image:
-
-```bash
-docker images marketplace
-```
-
-```
-REPOSITORY    TAG       IMAGE ID       CREATED          SIZE
-marketplace   v1        abc123def456   10 seconds ago   280MB
-```
+- Avoid `:latest` tags in kind; Kubernetes sets `imagePullPolicy: Always` for `:latest` and fails trying to reach Docker Hub (`ImagePullBackOff`). Always pair explicit tags (`0.1.0`) with `imagePullPolicy: IfNotPresent`.
 
 ---
 
-## Loading the Image into kind
+## 4. Troubleshooting `CrashLoopBackOff`
 
-Normally, to use an image in a K8s cluster, you need to push it to a registry like Docker Hub.
-But kind provides a feature to **copy local images directly to the cluster nodes**.
+When deploying a Spring Boot app locally without backing Redis or Kafka pods yet, Spring Boot auto-configuration can crash startup immediately.
+
+```mermaid
+flowchart LR
+    P["Pod: CrashLoopBackOff"] --> D["kubectl describe pod<br/>(Exit Code & OOMKilled)"]
+    D --> L["kubectl logs --previous<br/>(First Crash Stack Trace)"]
+    L --> F["Exclude Unused Auto-Config<br/>or Start Backing Service"]
+```
 
 ```bash
-kind load docker-image marketplace:v1 --name marketplace
+kubectl describe pod <pod-name> -n marketplace
+kubectl logs <pod-name> -n marketplace --previous
 ```
 
-```
-Image: "marketplace:v1" with ID "sha256:abc123..." not yet present on node "marketplace-worker2", loading...
-Image: "marketplace:v1" with ID "sha256:abc123..." not yet present on node "marketplace-worker", loading...
-Image: "marketplace:v1" with ID "sha256:abc123..." not yet present on node "marketplace-control-plane", loading...
-```
-
-This command simply copies the image from your local Docker into each kind cluster node (Docker container).
-It skips the registry entirely, making it fast and convenient.
-
-### Setting imagePullPolicy
-
-There is one thing to watch out for when using images loaded via `kind load`.
-By default, Kubernetes tries to pull images from a registry.
-To use a locally loaded image, you must set `imagePullPolicy: Never`.
-
-In your Helm values.yaml or Deployment manifest:
-
-```yaml
-# values.yaml
-image:
-  repository: marketplace
-  tag: v1
-  pullPolicy: Never  # Use local image, do not pull from registry
-```
-
-Or directly in the Deployment:
-
-```yaml
-containers:
-  - name: marketplace
-    image: marketplace:v1
-    imagePullPolicy: Never
-```
-
-If you do not set `imagePullPolicy` to `Never`, the Pod will end up in `ErrImagePull` status.
-This is one of the most common mistakes when using local images with kind.
-
-> **Tip**: `imagePullPolicy` has three options:
-> - `Always`: Always pull from the registry (default when the tag is `latest`)
-> - `IfNotPresent`: Pull only if not available locally (default for specific tags)
-> - `Never`: Never use the registry. Use local images only
-
-In a kind environment, `IfNotPresent` also works, but explicitly using `Never` makes your intent clearer.
-
----
-
-## Troubleshooting: Redis/Kafka Auto-Config Issues
-
-After deploying the image, the Pod fell into `CrashLoopBackOff`.
-Here is the actual problem and how it was resolved.
-
-### v1: CrashLoopBackOff
-
-After deployment, checking the Pod status:
-
-```bash
-kubectl get pods
-```
-
-```
-NAME                           READY   STATUS             RESTARTS   AGE
-marketplace-xxxxx-yyyyy        0/1    CrashLoopBackOff    3          2m
-```
-
-Checking the logs:
-
-```bash
-kubectl logs marketplace-xxxxx-yyyyy
-```
-
-```
-***************************
-APPLICATION FAILED TO START
-***************************
-
-Description:
-
-Failed to configure a DataSource: 'url' is required...
-
-Action:
-
-Consider the following:
-	If you want an embedded database (H2, HSQL or Derby), please put it on the classpath.
-	If you have database settings to be applied to a particular profile, ...
-```
-
-This is a database-related error, but looking more closely, there was also a Redis connection failure:
-
-```
-org.springframework.data.redis.RedisConnectionFailureException:
-Unable to connect to Redis
-```
-
-### Root Cause
-
-This is caused by Spring Boot's **auto-configuration**.
-When `spring-boot-starter-data-redis` is on the classpath,
-Spring Boot automatically tries to connect to Redis.
-
-It does not matter whether the active profile is `local` or `prod`.
-As long as the dependency is on the classpath, auto-configuration kicks in.
-
-In a local K8s environment without a Redis server, the connection naturally fails and the app crashes.
-
-### v2: Excluding Redis Auto-Config
-
-Exclude the Redis auto-configuration in `application.yml`:
+- If logs show `Unable to connect to Redis` or `Kafka broker not available`, exclude unused starters in a dedicated local K8s profile (`application-k8s-local.yml`):
 
 ```yaml
 spring:
   autoconfigure:
     exclude:
       - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
-      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
-```
-
-Rebuild and redeploy:
-
-```bash
-docker build -t marketplace:v2 .
-kind load docker-image marketplace:v2 --name marketplace
-```
-
-After updating the Deployment image tag to `v2` and redeploying...
-this time it crashes with a **Kafka** connection failure:
-
-```
-org.apache.kafka.common.KafkaException:
-Failed to construct kafka consumer
-```
-
-Same principle. If `spring-kafka` is on the classpath, Kafka auto-configuration activates too.
-
-### v3: Excluding Kafka Auto-Config as Well
-
-Add the Kafka auto-configuration exclusion:
-
-```yaml
-spring:
-  autoconfigure:
-    exclude:
-      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
-      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
       - org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration
 ```
 
-Alternatively, exclude directly in `@SpringBootApplication`:
-
-```java
-@SpringBootApplication(exclude = {
-    RedisAutoConfiguration.class,
-    RedisReactiveAutoConfiguration.class,
-    KafkaAutoConfiguration.class
-})
-public class MarketplaceApplication {
-    public static void main(String[] args) {
-        SpringApplication.run(MarketplaceApplication.class, args);
-    }
-}
-```
-
-Rebuild and redeploy:
-
-```bash
-docker build -t marketplace:v3 .
-kind load docker-image marketplace:v3 --name marketplace
-```
-
-This time the app starts successfully:
-
-```bash
-kubectl get pods
-```
-
-```
-NAME                           READY   STATUS    RESTARTS   AGE
-marketplace-xxxxx-yyyyy        1/1     Running   0          30s
-```
-
-### Key Takeaway
-
-The core lesson here is that **Spring Boot auto-configuration is classpath-based, not profile-based**.
-
-```
-spring-boot-starter-data-redis is on the classpath
-  → RedisAutoConfiguration activates
-    → Attempts to connect to Redis
-      → No Redis in local K8s
-        → App fails to start
-```
-
-Even if a given profile does not use Redis, having the dependency on the classpath triggers auto-configuration.
-There are two ways to fix this:
-
-1. **Exclude explicitly**: Use `@SpringBootApplication(exclude = ...)` or `spring.autoconfigure.exclude`
-2. **Separate dependencies by profile**: Restructure your Gradle configuration so each module only includes the dependencies it needs
-
-In practice, the common approach is to exclude in a profile-specific config file (`application-local.yml`)
-while keeping auto-configuration active for the production profile.
+- Rebuild with an incremented tag (`0.1.1`) and re-load via `kind load docker-image` to keep rollouts cleanly traceable.
 
 ---
 
-## Summary
+## Recap
 
-Here is a recap of what this post covered:
+Running a multi-node `kind` cluster lets you test real Kubernetes behavior locally without AWS charges:
 
-| Step | Description |
-|------|-------------|
-| Prerequisites | Install Docker (Orbstack), kind, kubectl, helm |
-| Cluster creation | Configure control-plane 1 + worker 2 with kind config |
-| Ingress setup | Install the kind-specific Nginx Ingress Controller |
-| Image build | Build the Spring Boot app with a multi-stage Dockerfile |
-| Image loading | Transfer the image to the cluster without a registry using `kind load` |
-| Troubleshooting | Fix startup issues by excluding Redis/Kafka auto-config |
+- **Cluster setup (§1–§2)**: 1 Control Plane + 2 Workers with host `80`/`443` port mappings and a local ingress controller.
+- **Image hygiene (§3)**: multi-stage JRE image, non-root user, `MaxRAMPercentage=75.0`, explicit version tags, and `imagePullPolicy: IfNotPresent`.
+- **Diagnostics (§4)**: pair `kubectl describe pod` and `kubectl logs --previous` to isolate `CrashLoopBackOff` root causes rapidly.
 
-You now have a multi-node K8s environment locally that resembles a production setup.
-Unlike EKS, it costs nothing and can be created or destroyed whenever you need it -- ideal for hands-on practice.
+Next in [Part 3](/en/blog/kind-argocd-gitops-pipeline), we replace manual `kubectl apply` commands with an **ArgoCD + Helm GitOps pipeline** running inside this cluster.
 
-To delete the cluster when you are done:
+---
 
-```bash
-kind delete cluster --name marketplace
-```
+## Appendix
 
-That single command cleanly removes the cluster.
-Since it is Docker container-based, nothing is left behind.
+### Quick kind Command Reference
 
-In the next post, we will install **ArgoCD** on this cluster
-and build a GitOps-based automated deployment pipeline.
-The goal: push to Git and have it automatically deployed to K8s.
+| Goal | Command |
+|------|---------|
+| List clusters | `kind get clusters` |
+| Load local image | `kind load docker-image <image>:<tag> --name <cluster>` |
+| Switch context | `kubectl config use-context kind-<cluster>` |
+| Delete cluster | `kind delete cluster --name <cluster>` |
+
+### Official References
+
+- [kind Documentation](https://kind.sigs.k8s.io/)
+- [Kubernetes Application Debugging](https://kubernetes.io/docs/tasks/debug/debug-application/)
