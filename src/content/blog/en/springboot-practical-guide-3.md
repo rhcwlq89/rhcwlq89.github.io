@@ -2,45 +2,39 @@
 title: "Spring Boot Practical Guide Part 3: Event-Driven Architecture"
 description: "Building a production-grade event pipeline with Spring Boot 4, Apache Kafka 4.0 (KRaft), Transactional Outbox (SKIP LOCKED), idempotent consumers, @RetryableTopic DLT, and AWS/Datadog alternatives"
 pubDate: "2026-01-25T12:00:00+09:00"
+updatedDate: "2026-12-17T03:25:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kafka", "Event-Driven", "Outbox", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide3.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 2: Caching Strategy](/en/blog/springboot-practical-guide-2) | **Part 3: Event-Driven** | [Part 4: Resilience Patterns](/en/blog/springboot-practical-guide-4) |
+As backend systems grow, synchronous request-response chains create tight coupling, long tail latency, and cascading outages. <strong>Event-Driven Architecture (EDA)</strong> breaks that coupling—but dropping a broker into your architecture is only half the story.
+
+Without solving <strong>dual writes</strong>, unacknowledged async publishes, duplicate deliveries, and poison-pill retry loops, an event pipeline fails silently. This guide walks through a production-ready <strong>Spring Boot 4 + Apache Kafka 4.0 (KRaft)</strong> event system.
+
+See the [previous post](/en/blog/springboot-practical-guide-2) for caching strategies with Redis and Valkey.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- <strong>Part 3 — Event-Driven Architecture (this post)</strong>
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-As backend systems grow, synchronous request-response chains create tight coupling, long tail latency, and cascading outages. **Event-Driven Architecture (EDA)** breaks that coupling—but dropping a broker into your architecture is only half the story.
-
-Without solving **dual writes**, unacknowledged async publishes, duplicate deliveries, and poison-pill retry loops, an event pipeline fails silently. This guide walks through a production-ready **Spring Boot 4 + Apache Kafka 4.0 (KRaft)** event system.
-
-**Topics covered in Part 3:**
-- Why synchronous fan-out breaks down and how to design evolvable events (Schema Registry)
-- Dual-write failure modes and Transactional Outbox (`FOR UPDATE SKIP LOCKED` vs. Debezium CDC)
-- Race-free idempotent consumers under At-least-once delivery
-- Apache Kafka 4.0 (KRaft, ZooKeeper removed) fundamentals and `@RetryableTopic` DLT handling
-- Self-hosted Kafka vs. Amazon MSK, Confluent Cloud, AWS SQS/SNS, and Datadog observability
-
-### Table of Contents
-
-- [1. Event-Driven Architecture (EDA)](#1-event-driven-architecture-eda)
-- [2. Message Brokers and Messaging Models](#2-message-brokers-and-messaging-models)
-- [3. Event Design and Schema Evolution](#3-event-design-and-schema-evolution)
-- [4. Reliability in Event Publishing and the Outbox Pattern](#4-reliability-in-event-publishing-and-the-outbox-pattern)
-- [5. Implementing the Outbox Pattern (Polling vs. CDC)](#5-implementing-the-outbox-pattern-polling-vs-cdc)
-- [6. Duplicate Delivery and Idempotent Consumers](#6-duplicate-delivery-and-idempotent-consumers)
-- [7. Apache Kafka 4.0 (KRaft) Fundamentals](#7-apache-kafka-40-kraft-fundamentals)
-- [8. Spring Boot 4 Kafka Setup, DLT (`@RetryableTopic`), and Poison Pill Defense](#8-spring-boot-4-kafka-setup-dlt-retryabletopic-and-poison-pill-defense)
-- [9. End-to-End Flow and Cloud / Managed Alternatives](#9-end-to-end-flow-and-cloud--managed-alternatives)
-- [10. FAQ (Interview Prep)](#10-faq-interview-prep)
-- [Summary](#summary)
+- <strong>Keep only core state changes synchronous and offload side effects to events</strong> — moving emails, push notifications, and analytics to a message broker cuts API latency and stops cascading failures.
+- <strong>Solve dual writes with the Transactional Outbox pattern</strong> — insert events in the same database transaction as business rows, and mark them processed only after awaiting broker acknowledgment.
+- <strong>Pair at-least-once delivery with idempotent consumers</strong> — preemptively insert the event ID into a primary-key table inside the consumer's transaction instead of checking `existsById`.
+- <strong>Apache Kafka 4.0 removes ZooKeeper and runs exclusively on KRaft</strong> — partition by aggregate ID for per-entity ordering, and isolate poison pills with `@RetryableTopic` and dead-letter topics.
+- <strong>Match operational complexity to team size</strong> — consider Amazon MSK or Confluent Cloud for streaming with replay, and AWS SQS + SNS for lightweight async decoupling.
 
 ---
 
@@ -48,39 +42,32 @@ Without solving **dual writes**, unacknowledged async publishes, duplicate deliv
 
 ### 1.1 Limits of Synchronous Direct Calls
 
-```
-OrderService directly calls every downstream service:
-
-[OrderService]
-     │
-     ├──▶ [InventoryService].decreaseStock()    (50ms)
-     ├──▶ [PaymentService].processPayment()     (200ms)
-     ├──▶ [EmailService].sendConfirmation()     (500ms)
-     ├──▶ [NotificationService].sendPush()      (300ms)
-     └──▶ [AnalyticsService].recordOrder()      (100ms)
-
-Total latency: 1,150ms (an EmailService outage fails the order itself)
+```mermaid
+flowchart LR
+    Order["OrderService<br/>Total: 1,150ms"] --> Inv["InventoryService (50ms)"]
+    Order --> Pay["PaymentService (200ms)"]
+    Order --> Mail["EmailService (500ms)"]
+    Order --> Push["NotificationService (300ms)"]
+    Order --> Stat["AnalyticsService (100ms)"]
 ```
 
 | Problem | Impact |
 |---------|--------|
-| **Tight coupling** | `OrderService` depends on the API and uptime of 5 downstream services |
-| **High latency** | Users wait for non-critical work (email, push, analytics) |
-| **Cascading failure** | A slow mail provider triggers checkout timeouts |
-| **Hard to extend** | Every new side effect requires editing order creation code |
+| <strong>Tight coupling</strong> | `OrderService` depends on the API and uptime of 5 downstream services |
+| <strong>High latency</strong> | Users wait for non-critical work (email, push, analytics) |
+| <strong>Cascading failure</strong> | A slow mail provider triggers checkout timeouts |
+| <strong>Hard to extend</strong> | Every new side effect requires editing order creation code |
 
 ### 1.2 Event-Driven Approach
 
-Complete the core state transition synchronously, then publish the fact **`OrderCreated`** so interested services react asynchronously:
+Complete the core state transition synchronously, then publish the fact <strong>`OrderCreated`</strong> so interested services react asynchronously:
 
-```
-[OrderService]
-     │
-     └──▶ Publish "OrderCreated" (DB + Outbox write ~50ms)
-              │
-              ├──▶ [EmailService]        Send confirmation email
-              ├──▶ [NotificationService] Send push notification
-              └──▶ [AnalyticsService]    Aggregate order metrics
+```mermaid
+flowchart LR
+    Order["OrderService<br/>(DB + Outbox ~50ms)"] --> Event(("OrderCreated"))
+    Event --> Mail[EmailService<br/>Confirmation email]
+    Event --> Push[NotificationService<br/>Push notification]
+    Event --> Stat[AnalyticsService<br/>Order analytics]
 ```
 
 ---
@@ -159,22 +146,13 @@ Case 2: Kafka publishes + DB rolls back   → Phantom event triggers downstream 
 
 Write the event into an **`outbox_events` table inside the exact same DB transaction** as the business entity, then relay pending rows to Kafka asynchronously:
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                   Single DB Transaction (Atomic)                 │
-│                                                                  │
-│   ┌─────────────────┐         ┌──────────────────────┐          │
-│   │   orders table  │         │  outbox_events table │          │
-│   │  INSERT order   │         │  INSERT OrderCreated │          │
-│   └─────────────────┘         └──────────────────────┘          │
-└─────────────────────────────────────────────────────────────────┘
-                                           │
-                           (Relay: Polling or Debezium CDC)
-                                           │
-                                           ▼
-                                ┌─────────────────────┐
-                                │    Kafka 4.0 Topic  │
-                                └─────────────────────┘
+```mermaid
+flowchart TB
+    subgraph TX["Single DB Transaction (Atomic)"]
+        O["orders table<br/>INSERT order"]
+        OB["outbox_events table<br/>INSERT OrderCreated"]
+    end
+    OB -->|Relay: Polling or Debezium CDC| K["Kafka 4.0 Topic"]
 ```
 
 Outbox guarantees **At-least-once** publishing. Pair it with an **idempotent consumer** (Section 6) to handle duplicates safely.
@@ -382,16 +360,17 @@ services:
 
 ### 7.2 Topic, Partition, Offset, and Ordering
 
-```
-Topic: marketplace.order.created (3 partitions)
-
-[Producer]
-    ├── key=order-123 ──▶ Partition 0: [offset 0] [offset 1]
-    ├── key=order-456 ──▶ Partition 1: [offset 0] [offset 1]
-    └── key=order-789 ──▶ Partition 2: [offset 0] [offset 1]
-
-[Consumer Group: email-service]     → 1 consumer per partition (parallelism)
-[Consumer Group: analytics-service] → independent offsets on the same topic
+```mermaid
+flowchart LR
+    P[Producer] -->|key=order-123| P0["Partition 0<br/>offset 0, 1"]
+    P -->|key=order-456| P1["Partition 1<br/>offset 0, 1"]
+    P -->|key=order-789| P2["Partition 2<br/>offset 0, 1"]
+    P0 --> CG1["Consumer Group: email-service<br/>(1 consumer per partition)"]
+    P1 --> CG1
+    P2 --> CG1
+    P0 --> CG2["Consumer Group: analytics-service<br/>(independent offsets)"]
+    P1 --> CG2
+    P2 --> CG2
 ```
 
 Kafka guarantees ordering **within a single partition**, not across a whole topic. Passing `orderId` as the record key routes every lifecycle event for that order to the same partition.
@@ -492,24 +471,13 @@ class OrderEventConsumer(
 
 ### 9.1 End-to-End Architecture Flow
 
-```
-1. POST /api/v1/orders
-         │
-         ▼
-2. OrderService.createOrder()  [Single DB Transaction]
-   ├── INSERT orders
-   └── INSERT outbox_events (event_id, status='PENDING')
-         │
-         ▼
-3. OutboxPublisher (FOR UPDATE SKIP LOCKED) or Debezium CDC
-   ├── Publish to Kafka 4.0 (KRaft) + await broker ACK
-   └── Mark status = 'PROCESSED'
-         │
-         ▼
-4. Kafka Consumers (email-service, notification-service, analytics-service)
-   ├── Preemptive PK INSERT into processed_events (idempotency)
-   ├── Transient error → @RetryableTopic (non-blocking exponential backoff)
-   └── Exhausted retries → .dlt isolation + alert
+```mermaid
+flowchart TB
+    API["1. POST /api/v1/orders"] --> TX["2. OrderService.createOrder()<br/>Single DB TX: INSERT orders + INSERT outbox_events"]
+    TX --> Relay["3. OutboxPublisher (FOR UPDATE SKIP LOCKED)<br/>or Debezium CDC → Kafka 4.0 + await broker ACK"]
+    Relay --> Cons["4. Kafka Consumers (email / notification / analytics)<br/>Preemptive PK INSERT into processed_events"]
+    Cons -->|Transient error| Retry["@RetryableTopic non-blocking exponential backoff"]
+    Retry -->|Exhausted| DLT[".dlt isolation + alert"]
 ```
 
 ### 9.2 In Production: Self-Hosted Open Source vs. Cloud & Managed Alternatives
