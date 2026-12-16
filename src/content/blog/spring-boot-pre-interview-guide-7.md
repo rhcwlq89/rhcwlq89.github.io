@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 7편: Advanced Patterns — Spring Boot 4 · Kotlin 2.3 · Events · Async · 멀티 모듈"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 사전과제 차별화를 만드는 고급 패턴. @TransactionalEventListener로 도메인과 부가 기능 분리, @Async + CompletableFuture로 응답 시간 단축, 파일 업로드 검증, URI 버저닝, 계층형·Hexagonal·CQRS 비교, 멀티 모듈 Option A(DIP) vs Option B(간소화) — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 7편."
 pubDate: 2026-01-21T10:00:00+09:00
-updatedDate: 2026-12-15T00:15:00+09:00
+updatedDate: 2026-12-17T03:05:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -40,7 +40,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide7.png"
 - <strong>비동기 처리</strong> — `@Async`는 같은 클래스 내 self-invocation에서 동기로 실행되므로 반드시 별도 Bean에서 호출하고, `AsyncUncaughtExceptionHandler`를 반드시 설정한다.
 - <strong>파일 처리</strong> — 확장자·MIME·크기 검증 후 UUID 기반 파일명으로 저장하고, `normalize()`로 경로 traversal을 방어한다.
 - <strong>API 버저닝</strong> — URI 방식(`/api/v1/...`)이 가장 명확하고 캐싱·테스트·문서화 모두 친화적이다.
-- <strong>멀티 모듈</strong> — Option A(의존 역전 원칙)·Option B(간소화) 중 하나로 일관되게 적용하고, domain → infra 의존은 어떤 옵션을 선택해도 금지다.
+- <strong>멀티 모듈</strong> — Option A(의존 역전 원칙)와 Option B(간소화) 중 하나로 일관되게 적용하고, `domain`이 `infra`에 의존하는 구조는 어떤 옵션에서도 금지한다.
 
 ---
 
@@ -48,9 +48,11 @@ heroImage: "../../assets/SpringBootPreInterviewGuide7.png"
 
 ### 1.1 Spring Events 기본
 
-<strong>이벤트 기반 아키텍처</strong>는 도메인 로직과 알림·로깅 같은 부가 기능 사이의 결합도를 낮추는 패턴이다. 주문 생성 서비스가 알림 서비스를 직접 호출하면 두 클래스가 강하게 결합된다. 이벤트를 사이에 두면 OrderService는 "주문이 생성됐다"는 사실만 발행하고, 그 이후 일은 리스너가 담당한다.
+<strong>이벤트 기반 아키텍처</strong>는 도메인 로직과 알림·로깅 같은 부가 기능 사이의 결합도를 낮추는 패턴이다. 주문 생성 서비스가 알림 서비스를 직접 호출하면 두 클래스가 강하게 묶인다. 이벤트를 사이에 두면 `OrderService`는 "주문이 생성됐다"는 사실만 발행하고, 그 이후 일은 리스너가 담당한다.
 
-> <strong>참고</strong>: Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(kotlin-spring·kotlin-jpa plugin 등) 자체는 1편 1.1절에서 다뤘다. 7편은 그 위에서 도는 Advanced Patterns 영역에 집중한다. Kotlin 2.x 시리즈는 백워드 호환이라 같은 코드가 2.0~2.3 모두 작동한다.
+> <strong>참고</strong>:
+> Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(`kotlin-spring`, `kotlin-jpa` 플러그인)은 1편 1.1절에서 다뤘다.
+> 7편은 그 위에서 동작하는 Advanced Patterns 영역에 집중하며, Kotlin 2.0~2.3 모두 같은 코드가 작동한다.
 
 ```kotlin
 // 이벤트 정의
@@ -101,7 +103,7 @@ class OrderEventListener(
 
 ### 1.2 @TransactionalEventListener
 
-`@EventListener`는 트랜잭션 내부에서 실행된다. 리스너에서 예외가 발생하면 주문 저장까지 롤백된다. 알림은 주문 저장이 확정된 후에만 발송하는 것이 맞다. 이 문제를 `@TransactionalEventListener`가 해결한다.
+`@EventListener`는 발행자 트랜잭션 안에서 바로 실행한다. 리스너가 예외를 던지면 주문 저장까지 함께 롤백한다. 알림은 주문 저장을 확정한 뒤에만 보내는 편이 맞으며, 이 문제를 `@TransactionalEventListener`가 해결한다.
 
 ```kotlin
 @Component
@@ -126,7 +128,7 @@ class OrderEventListener(
 }
 ```
 
-아래 다이어그램은 `AFTER_COMMIT` 흐름을 보여준다. `publishEvent`는 트랜잭션 안에서 호출되지만 리스너는 커밋 완료 후 실행된다.
+아래 다이어그램은 `AFTER_COMMIT` 흐름을 보여준다. `publishEvent`는 트랜잭션 안에서 호출하지만 리스너는 커밋을 마친 뒤에 실행한다.
 
 ```mermaid
 sequenceDiagram
@@ -156,8 +158,8 @@ sequenceDiagram
 | `BEFORE_COMMIT` | 커밋 직전 | 추가 검증 |
 
 > <strong>실무 함정 2가지 — `REQUIRES_NEW`와 이벤트 유실</strong>:
-> - <strong>리스너 안 DB 쓰기</strong>: `AFTER_COMMIT` 시점에는 원래 트랜잭션이 이미 종료됐다. 리스너에서 DB를 수정하려면 `@Transactional(propagation = Propagation.REQUIRES_NEW)`를 붙여야 커밋된다.
-> - <strong>이벤트 유실과 Transactional Outbox</strong>: 인메모리 Spring Events는 커밋 직후 서버가 죽거나 외부 API가 실패하면 유실된다.
+> - <strong>리스너 안 DB 쓰기</strong>: `AFTER_COMMIT` 시점에는 원래 트랜잭션이 이미 끝난 상태다. 리스너에서 DB를 수정하려면 `@Transactional(propagation = Propagation.REQUIRES_NEW)`를 붙여 새 트랜잭션으로 커밋해야 한다.
+> - <strong>이벤트 유실과 Transactional Outbox</strong>: 인메모리 Spring Events는 커밋 직후 서버가 죽거나 외부 API가 실패하면 이벤트를 잃는다.
 >   결제·정산처럼 반드시 전달해야 하는 이벤트는 같은 트랜잭션으로 Outbox 테이블에 기록하는 <strong>Transactional Outbox 패턴</strong>으로 확장한다.
 
 ### 1.3 비동기 이벤트 처리
@@ -196,7 +198,7 @@ class OrderEventListener(
 <summary><strong>이벤트 사용 시 주의점</strong></summary>
 
 1. <strong>트랜잭션 경계 주의</strong> — `@EventListener`는 같은 트랜잭션 내에서 실행되어 리스너 예외 시 전체 롤백.
-2. <strong>순환 참조 주의</strong> — A → 이벤트 발행 → B 리스너 → A 호출 → 무한 루프.
+2. <strong>순환 참조 주의</strong> — A가 이벤트를 발행해 B 리스너가 다시 A를 호출하면 무한 루프에 빠진다.
 3. <strong>테스트 어려움</strong> — 이벤트 발행/구독 검증 필요. Boot 4의 `@MockitoSpyBean`이나 테스트용 리스너 활용.
 4. <strong>디버깅 어려움</strong> — 흐름 추적이 어려우므로 로깅을 충실히 남길 것.
 
@@ -274,7 +276,7 @@ class NotificationService(
 
 ### 2.3 CompletableFuture 활용
 
-여러 독립 조회를 순차 실행하면 응답 시간이 합산된다. `CompletableFuture.supplyAsync`로 병렬 실행하면 가장 느린 작업 하나의 시간만 든다.
+독립한 여러 조회를 순차 실행하면 각 작업의 응답 시간을 모두 합한 만큼 걸린다. `CompletableFuture.supplyAsync`로 병렬 실행하면 가장 느린 작업 하나의 시간만 든다.
 
 ```kotlin
 @Service
@@ -327,17 +329,17 @@ class ProductAggregationService(
 | 트랜잭션 필수 | 동기 | 트랜잭션 전파 어려움 |
 | 여러 작업 병렬 실행 | 비동기 | 처리 시간 단축 |
 
-<strong>과제에서</strong>: 알림 발송 등 응답에 필요 없는 작업을 비동기로 처리하면 좋은 평가를 받을 수 있다.
+<strong>과제에서</strong>: 알림 발송이나 로그 적재처럼 응답에 필요 없는 작업을 비동기로 분리하면 좋은 평가를 받는다.
 
 </details>
 
 <details>
 <summary><strong>@Async 사용 시 주의점</strong></summary>
 
-1. <strong>같은 클래스 내 호출 불가</strong> — 프록시 기반이므로 self-invocation 시 동기로 실행. 다른 Bean에서 호출해야 한다.
-2. <strong>트랜잭션 전파 안됨</strong> — `@Async` 메서드는 별도 스레드에서 실행. 새로운 트랜잭션이 필요하면 `@Transactional`을 추가한다.
-3. <strong>예외 처리</strong> — void 반환 시 예외가 무시될 수 있음. `AsyncUncaughtExceptionHandler` 설정이 필수다.
-4. <strong>스레드풀 고갈</strong> — 큐 용량과 최대 스레드 수를 적절히 설정하고 모니터링이 필요하다.
+1. <strong>같은 클래스 내 호출 불가</strong> — 프록시 기반이므로 self-invocation 시 동기로 실행한다. 다른 Bean에서 호출해야 한다.
+2. <strong>트랜잭션 전파 안됨</strong> — `@Async` 메서드는 별도 스레드에서 실행한다. 새 트랜잭션이 필요하면 `@Transactional`을 추가한다.
+3. <strong>예외 처리</strong> — void 반환 시 예외를 놓치기 쉽다. `AsyncUncaughtExceptionHandler` 설정이 필수다.
+4. <strong>스레드풀 고갈</strong> — 트래픽 피크에 맞춰 큐 용량과 최대 스레드 수를 산정하고 모니터링한다.
 
 </details>
 
@@ -457,7 +459,7 @@ fun loadAsResource(filename: String): Resource {
 
 ### 3.3 외부 저장소(S3) 사용
 
-로컬 파일 시스템은 서버가 여러 대가 되면 파일을 공유하기 어렵다. S3는 확장성과 내구성이 높고 CDN과도 쉽게 연동된다. 과제에서 S3 연동 또는 인터페이스 추상화를 보여주면 가점이다.
+로컬 파일 시스템은 서버가 여러 대가 되면 파일을 공유하기 어렵다. S3는 확장성과 내구성이 높고 CDN과도 손쉽게 연동한다. 과제에서 S3 연동 또는 인터페이스 추상화를 보여주면 가점이다.
 
 ```kotlin
 // build.gradle.kts — AWS SDK v2 BOM으로 버전 일괄 관리
@@ -644,7 +646,7 @@ class ProductVersionedController {
 
 ### 5.1 계층형 아키텍처 (기본)
 
-<strong>계층형 아키텍처</strong>는 Controller → Service → Repository → Domain 네 계층으로 책임을 나누는 패턴이다. 대부분의 과제에서 사용하는 기본 구조다.
+<strong>계층형 아키텍처</strong>는 Controller, Service, Repository, Domain 네 계층으로 책임을 나누는 패턴이다. 대부분의 과제에서 쓰는 기본 구조다.
 
 ```mermaid
 flowchart TB
@@ -820,7 +822,7 @@ class OrderQueryService(
 
 ### 6.1 멀티 모듈이란?
 
-<strong>멀티 모듈</strong>은 하나의 Gradle 프로젝트를 여러 서브 모듈로 분리해 관심사를 나누고 의존성을 명확히 강제하는 구조다. 의존성이 코드 레벨이 아닌 빌드 시스템 레벨에서 강제된다는 점이 단일 모듈과 다르다.
+<strong>멀티 모듈</strong>은 하나의 Gradle 프로젝트를 여러 서브 모듈로 분리해 관심사를 나누고 의존성을 명확히 강제하는 구조다. 의존 규칙을 코드 컨벤션이 아니라 빌드 시스템이 강제한다는 점이 단일 모듈과 다르다.
 
 ```
 marketplace/
@@ -844,7 +846,7 @@ marketplace/
 <details>
 <summary><strong>어떤 옵션을 선택할까?</strong></summary>
 
-<strong>Option A 선택 시점</strong>: 클린 아키텍처 요구가 명시된 경우, 외부 연동(결제, 알림 등)이 많아 테스트 격리가 중요한 경우, 도메인 로직을 인프라 기술과 완전히 분리하고 싶은 경우.
+<strong>Option A 선택 시점</strong>: 클린 아키텍처 요구가 명시한 경우, 결제·알림 같은 외부 연동이 많아 테스트 격리가 중요한 경우, 도메인 로직을 인프라 기술과 완전히 분리하고 싶은 경우.
 
 <strong>Option B 선택 시점</strong>: 실용적이고 간단한 구조를 원하는 경우, JPA/QueryDSL을 도메인 계층에서 직접 활용하고 싶은 경우, Repository 래핑 레이어가 단순 위임만 하는 경우.
 
@@ -910,7 +912,7 @@ subprojects {
 }
 ```
 
-#### marketplace-common (공통 모듈)
+<strong>marketplace-common (공통 모듈)</strong>
 
 ```kotlin
 // marketplace-common/build.gradle.kts
@@ -930,7 +932,7 @@ marketplace-common/
         └── DateUtils.kt
 ```
 
-#### marketplace-domain (도메인 모듈)
+<strong>marketplace-domain (도메인 모듈)</strong>
 
 ```kotlin
 // marketplace-domain/build.gradle.kts
@@ -999,7 +1001,7 @@ Service는 api 모듈에 위치하고, Repository는 infra 모듈의 JpaReposito
 
 </details>
 
-#### marketplace-infra (인프라 모듈)
+<strong>marketplace-infra (인프라 모듈)</strong>
 
 QueryDSL은 2편·4편과 동일하게 <strong>OpenFeign QueryDSL 7.x + KSP</strong> 패턴을 따른다.
 
@@ -1074,7 +1076,7 @@ QueryDSL Custom Repository 패턴을 사용하면 복잡한 동적 쿼리도 Jpa
 
 </details>
 
-#### marketplace-api (API 모듈)
+<strong>marketplace-api (API 모듈)</strong>
 
 5편에서 oauth2-resource-server 패턴을 채택했으므로 멀티 모듈에서도 동일하게 적용한다. JJWT 직접 구현 대신 `spring-boot-starter-oauth2-resource-server` 한 줄로 대체한다.
 
@@ -1173,9 +1175,9 @@ Service가 api 모듈에 있으므로 도메인별 패키지로 구성하여 응
 
 ### 6.4 모듈 간 의존성 규칙
 
-두 옵션 모두 domain → infra 의존은 금지다. 이것이 멀티 모듈 설계의 핵심 규칙이다.
+두 옵션 모두 `domain` 모듈이 `infra` 모듈에 의존하는 구조는 금지한다. 이것이 멀티 모듈 설계의 핵심 규칙이다.
 
-#### Option A (정석) — 의존성 역전 적용
+<strong>Option A (정석) — 의존성 역전 적용</strong>
 
 ```mermaid
 flowchart TB
@@ -1191,9 +1193,9 @@ flowchart TB
     Infra --> Common
 ```
 
-<strong>핵심</strong>: domain → infra 의존 없음. 화살표는 항상 도메인을 향한다.
+<strong>핵심</strong>: `domain`은 `infra`에 의존하지 않으며, 의존 화살표는 항상 도메인을 향한다.
 
-#### Option B (간소화) — 실용적 접근
+<strong>Option B (간소화) — 실용적 접근</strong>
 
 ```mermaid
 flowchart TB
@@ -1213,7 +1215,7 @@ flowchart TB
 
 ### 6.5 Repository 구현 패턴
 
-#### Option A: 인터페이스/구현 분리 (DIP)
+<strong>Option A: 인터페이스/구현 분리 (DIP)</strong>
 
 ```kotlin
 // marketplace-domain/src/.../ProductRepository.kt (인터페이스)
@@ -1250,7 +1252,7 @@ interface ProductJpaRepository : JpaRepository<Product, Long> {
 }
 ```
 
-#### Option B: QueryDSL Custom Repository 패턴
+<strong>Option B: QueryDSL Custom Repository 패턴</strong>
 
 JpaRepository에 QueryDSL을 통합하는 Spring Data 표준 패턴이다.
 
@@ -1458,14 +1460,14 @@ ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 
 ## 정리
 
-- <strong>이벤트 기반 아키텍처</strong> — `@TransactionalEventListener(AFTER_COMMIT)`으로 알림·로깅을 도메인 로직에서 분리하면 결합도가 낮아지고 테스트가 독립적이 된다.
-- <strong>비동기 처리</strong> — `@Async` + `AsyncUncaughtExceptionHandler` 세트로 설정해야 예외가 조용히 사라지지 않는다. self-invocation 금지를 반드시 기억할 것.
-- <strong>파일 처리</strong> — 검증(크기·확장자·MIME)과 경로 traversal 방어(`normalize()`)는 항상 한 세트다. UUID 파일명으로 덮어쓰기 충돌을 방지한다.
+- <strong>이벤트 기반 아키텍처</strong> — `@TransactionalEventListener(AFTER_COMMIT)`으로 알림·로깅을 도메인 로직에서 분리하면 결합도를 낮추고 테스트를 독립적으로 유지한다.
+- <strong>비동기 처리</strong> — `@Async`와 `AsyncUncaughtExceptionHandler`를 함께 설정해야 예외가 조용히 사라지지 않는다. self-invocation 금지를 반드시 기억한다.
+- <strong>파일 처리</strong> — 검증(크기·확장자·MIME)과 경로 traversal 방어(`normalize()`)는 항상 한 세트다. UUID 파일명으로 덮어쓰기 충돌을 막는다.
 - <strong>API 버저닝</strong> — URI 방식이 명확하고 캐싱·테스트 친화적이다. 버저닝 전략은 첫 배포 전에 결정하고 README에 이유를 남긴다.
-- <strong>멀티 모듈</strong> — Option A(DIP)/Option B(간소화) 중 하나를 일관되게 적용한다. 두 옵션을 섞으면 의존성 방향이 무너진다.
+- <strong>멀티 모듈</strong> — Option A(DIP)와 Option B(간소화) 중 하나를 일관되게 적용한다. 두 옵션을 섞으면 의존성 방향이 무너진다.
 
 시리즈 7편을 마쳤다. 1편의 Core Application Layer부터 7편의 Advanced Patterns까지, 과제 평가자가 보는 주요 영역을 모두 다뤘다.
-다음 단계는 [종합 과제 사양서](/blog/spring-boot-pre-interview-assignment)다. 1~7편에서 다룬 내용을 실제 프로젝트에 적용하면서, 어떤 패턴을 선택했고 왜 선택했는지 README에 명확하게 남기는 것이 최고의 마무리가 된다.
+다음 단계는 [종합 과제 사양서](/blog/spring-boot-pre-interview-assignment)다. 1~7편에서 다룬 내용을 실제 프로젝트에 적용하면서 어떤 패턴을 왜 선택했는지 README에 명확하게 남기면 가장 탄탄하게 마무리한다.
 
 ---
 
@@ -1476,7 +1478,7 @@ ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
 <details>
 <summary><strong>차별화 포인트 5가지</strong></summary>
 
-1. <strong>이벤트 활용</strong> — 주문 완료 → 알림 발송을 이벤트로 분리. `@TransactionalEventListener(AFTER_COMMIT)` 사용.
+1. <strong>이벤트 활용</strong> — 주문 완료 후 알림 발송을 이벤트로 분리하고 `@TransactionalEventListener(AFTER_COMMIT)`을 적용한다.
 2. <strong>비동기 처리</strong> — 이메일/SMS 발송을 `@Async`로 처리. 스레드풀 설정 포함.
 3. <strong>인터페이스 추상화</strong> — 외부 연동(결제, 알림)을 인터페이스로 추상화. 테스트 시 Mock 구현체 사용.
 4. <strong>멀티 모듈 적용</strong> — api / domain / infra / common 분리. 의존성 역전으로 테스트 용이성 확보. README에 모듈 구조 다이어그램 포함.

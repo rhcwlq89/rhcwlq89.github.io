@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 7: Advanced Patterns — Spring Boot 4 · Kotlin 2.3 · Events · Async · Multi-module"
 description: "On Spring Boot 4 with Kotlin 2.3, the patterns that make your assignment stand out. Domain-and-side-effect separation via @TransactionalEventListener, async fan-out with @Async + CompletableFuture, file upload validation, URI versioning, layered vs Hexagonal vs CQRS, and multi-module Option A (DIP) vs Option B (pragmatic) — written without Lombok, using Kotlin primary constructors and val/var."
 pubDate: "2026-01-21T10:00:00+09:00"
-updatedDate: "2026-12-15T00:15:00+09:00"
+updatedDate: "2026-12-17T03:05:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Event", "Async", "Architecture", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide7.png"
@@ -34,7 +34,7 @@ See the [previous post](/en/blog/spring-boot-pre-interview-guide-6) for DevOps &
 - <strong>Async processing</strong> — `@Async` is proxy-based, so self-invocation always runs synchronously; always call from a different bean. `AsyncUncaughtExceptionHandler` is mandatory to catch silent failures.
 - <strong>File handling</strong> — Validate extension, MIME type, and size before saving. Use UUID-based filenames and `normalize()` to defend against path traversal.
 - <strong>API versioning</strong> — URI versioning (`/api/v1/...`) is the clearest choice and the most cache-friendly, test-friendly, and documentation-friendly.
-- <strong>Multi-module</strong> — Pick Option A (Dependency Inversion Principle) or Option B (pragmatic) and stay consistent. Mixing them breaks dependency direction. In either option, domain → infra dependency is always forbidden.
+- <strong>Multi-module</strong> — Pick Option A (Dependency Inversion Principle) or Option B (pragmatic) and stay consistent. Mixing them breaks dependency direction, and `domain` must never depend on `infra` under either option.
 
 ---
 
@@ -189,7 +189,7 @@ class OrderEventListener(
 <summary><strong>Cautions When Using Events</strong></summary>
 
 1. <strong>Transaction boundary</strong> — `@EventListener` runs in the same transaction; listener exceptions cause a full rollback.
-2. <strong>Circular references</strong> — A → publish event → B listener → call A → infinite loop.
+2. <strong>Circular references</strong> — If A publishes an event whose listener B calls back into A, it creates an infinite loop.
 3. <strong>Testing challenges</strong> — Event publishing/subscribing needs verification. Use Boot 4's `@MockitoSpyBean` or test listeners.
 4. <strong>Debugging difficulty</strong> — Flow tracing is harder with events. Ensure thorough logging.
 
@@ -634,7 +634,7 @@ class ProductVersionedController {
 
 ### 5.1 Layered Architecture (Default)
 
-<strong>Layered architecture</strong> divides responsibilities across four layers: Controller → Service → Repository → Domain. This is the default structure used in most assignments.
+<strong>Layered architecture</strong> divides responsibilities across four layers: Controller, Service, Repository, and Domain. This is the default structure used in most assignments.
 
 ```mermaid
 flowchart TB
@@ -900,7 +900,7 @@ subprojects {
 }
 ```
 
-#### marketplace-common (Common Module)
+<strong>marketplace-common (Common Module)</strong>
 
 ```kotlin
 // marketplace-common/build.gradle.kts
@@ -920,7 +920,7 @@ marketplace-common/
         └── DateUtils.kt
 ```
 
-#### marketplace-domain (Domain Module)
+<strong>marketplace-domain (Domain Module)</strong>
 
 ```kotlin
 // marketplace-domain/build.gradle.kts
@@ -989,7 +989,7 @@ Services live in the api module, and Repositories directly use JpaRepository fro
 
 </details>
 
-#### marketplace-infra (Infrastructure Module)
+<strong>marketplace-infra (Infrastructure Module)</strong>
 
 QueryDSL follows the <strong>OpenFeign QueryDSL 7.x + KSP</strong> pattern from Parts 2 and 4.
 
@@ -1064,7 +1064,7 @@ Using the QueryDSL Custom Repository pattern integrates complex dynamic queries 
 
 </details>
 
-#### marketplace-api (API Module)
+<strong>marketplace-api (API Module)</strong>
 
 Part 5 adopted the `oauth2-resource-server` pattern for JWT, so multi-module follows the same approach — replace three JJWT dependencies with a single `spring-boot-starter-oauth2-resource-server` dependency.
 
@@ -1163,9 +1163,9 @@ Since Services are in the api module, organizing by domain package keeps cohesio
 
 ### 6.4 Module Dependency Rules
 
-In both options, domain → infra dependency is forbidden. This is the core rule of multi-module design.
+In both options, `domain` must never depend on `infra`. This is the core rule of multi-module design.
 
-#### Option A (Canonical) — Dependency Inversion Applied
+<strong>Option A (Canonical) — Dependency Inversion Applied</strong>
 
 ```mermaid
 flowchart TB
@@ -1181,9 +1181,9 @@ flowchart TB
     Infra --> Common
 ```
 
-<strong>Key point</strong>: No domain → infra dependency. Arrows always point toward the domain.
+<strong>Key point</strong>: `domain` never depends on `infra`; dependency arrows always point toward the domain.
 
-#### Option B (Simplified) — Pragmatic Approach
+<strong>Option B (Simplified) — Pragmatic Approach</strong>
 
 ```mermaid
 flowchart TB
@@ -1203,7 +1203,7 @@ flowchart TB
 
 ### 6.5 Repository Implementation Patterns
 
-#### Option A: Interface/Implementation Separation (DIP)
+<strong>Option A: Interface/Implementation Separation (DIP)</strong>
 
 ```kotlin
 // marketplace-domain/src/.../ProductRepository.kt (interface)
@@ -1240,7 +1240,7 @@ interface ProductJpaRepository : JpaRepository<Product, Long> {
 }
 ```
 
-#### Option B: QueryDSL Custom Repository Pattern
+<strong>Option B: QueryDSL Custom Repository Pattern</strong>
 
 A Spring Data standard pattern that integrates QueryDSL with JpaRepository.
 
@@ -1465,7 +1465,7 @@ This concludes Part 7 and the series. From the Core Application Layer in Part 1 
 <details>
 <summary><strong>Five Differentiators</strong></summary>
 
-1. <strong>Leverage events</strong> — Separate order completion → notification sending into events. Use `@TransactionalEventListener(AFTER_COMMIT)`.
+1. <strong>Leverage events</strong> — Separate post-order notification sending into events using `@TransactionalEventListener(AFTER_COMMIT)`.
 2. <strong>Async processing</strong> — Process email/SMS sending with `@Async`. Include thread pool configuration.
 3. <strong>Interface abstraction</strong> — Abstract external integrations (payments, notifications) with interfaces. Use mock implementations for testing.
 4. <strong>Apply multi-module</strong> — Separate into api / domain / infra / common. Ensure testability through dependency inversion. Include a module structure diagram in the README.
