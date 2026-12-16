@@ -66,12 +66,23 @@ Terminology-heavy reference material (glossary tables, acronym lists, external l
 The most common readability failure is wall-of-text prose. Enforce the following when drafting and when editing:
 
 - **Korean sentence length cap: ~200 characters.** If a sentence crosses this, split into 2–3 short sentences and strip filler ("~에 대해서", "~라는 점에서", "~할 수 있다는 점").
+- **Active voice by default in Korean.** Convert passive/translationese to active mechanically (`되다 → 하다`, `되지 않는다 → 하지 않는다`, `포함된다 → 포함한다`) while preserving the original verb stem. Use passive only when there is genuinely no actor.
+- **Remove vague filler words in Korean.** Replace or drop `등`, `관련`, `적절히`, `필요 시` with concrete examples or direct phrasing.
+- **No `→` step chains in prose.** Express multi-step flows as numbered lists; reserve `→` for compact table cells or Mermaid diagrams.
+- **Consistent terminology per post.** Pick one canonical spelling per post and use it everywhere (e.g., `QueryDSL`, `compose.yaml`, `디렉터리`).
+- **Max heading depth is H3 (`###`).** Do not use H4 (`####`); use `<strong>...</strong>` lead-in labels or a table instead.
 - **At most 3 consecutive prose paragraphs.** After 3, break the rhythm with a table, list, diagram, callout, or `<details>` block.
 - **Comparisons of 3+ items always use a table.** Never render a comparison as a sequence of `<strong>Label</strong>: description` paragraphs.
 - **Bullet format**: prefer `- <strong>Core phrase</strong> — one-line elaboration.` over multi-sentence bullets. Each bullet should be scannable in about 2 seconds.
 - **Lead with the definition.** When introducing a term or acronym, open with a one-sentence definition (`**X = Y**` or `<strong>X는 …</strong>이다`) before elaborating. Do not bury the definition at the end of a paragraph.
 - **TL;DR stays acronym-free.** Acronyms and jargon must not appear in the TL;DR, because it precedes every definition in the post. Spell the concept out in plain words or rephrase around it; reserve the acronym (and its first-use definition) for the body. See the TL;DR note in the skeleton above.
 - **No `<strong>Label</strong>:` walls.** If you find yourself writing 4+ back-to-back `<strong>Label</strong>: body.` paragraphs, that's a signal — convert the block into a table or a tight bullet list instead.
+- **Target reading density (5–7 min per post).** Keep renewed and new posts crisp (~250–500 lines) by folding long CLI/config recipes into `<details>` and cross-linking existing deep-dive posts instead of duplicating them.
+
+### Code & CLI Blocks
+
+- **Self-documenting code, zero inline comments.** Do not put `//`, `#`, or `/* */` comments inside code blocks; express intent through naming, structure, and bullets below the block.
+- **Copy-pasteable CLI blocks.** Keep `bash`/`sh` blocks free of `#` comments (shebang `#!/usr/bin/env bash` is the only exception). Put option explanations and expected outputs in short bullets immediately below the block, and format replaceable values with angle brackets (`<instance-id>`, `<bucket-name>`).
 
 ### Bold Formatting
 
@@ -92,7 +103,7 @@ The most common readability failure is wall-of-text prose. Enforce the following
 ### Callouts & Notes
 
 - **Do NOT use GFM alert syntax** (`> [!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!IMPORTANT]`, `[!CAUTION]`). Astro's default Markdown parser doesn't implement this GitHub extension, so the tag leaks as literal text.
-- Use plain blockquote with a bold label: `> <strong>참고</strong>: body` / `> <strong>Note</strong>: body`. Match the label to the content's tone — typical labels include `참고 / Note`, `주의 / Caution`, `핵심 / Key`, `결론 / Bottom line`.
+- Use plain blockquote with a bold label: `> <strong>참고</strong>: body` / `> <strong>Note</strong>: body`. Match the label to the content's tone — typical labels include `참고 / Note`, `주의 / Caution`, `핵심 / Key`, `결론 / Bottom line`. Put one sentence per line inside callouts for readability.
 
 ### Diagrams
 
@@ -116,6 +127,15 @@ Use `<details><summary>…</summary>…</details>` to keep the main flow short w
 - Recap ends with a next-post teaser paragraph that names the topic of the next post and previews what the reader will learn or build.
 - Part 2+ links back to the previous post in the intro.
 
+### Renewal & Archival Process
+
+- **Renew in place vs. Archive (Deprecate):**
+  - Durable infrastructure and backend guides (AWS, Spring, DB, Docker, Kubernetes, Terraform) → renew in place, refresh technical baselines, and set `updatedDate`.
+  - Fast-churning snapshots (early AI coding agent setups, top-N plugin lists whose ecosystem shifted) → keep the URL intact to avoid 404s, add `Archived` to `tags` (which automatically renders the `ARCHIVED` badge and dimmed treatment on the hero image via `HeroImage.astro`), place a `> <strong>아카이브 안내 (Deprecated)</strong>:` / `> <strong>Archive Notice (Deprecated)</strong>:` banner at the top linking to the newer replacement post, and write a fresh post instead.
+- **Hero image audit on every renewal:** Always inspect the existing hero image visually before editing a post. Regenerate any cover that is off-topic, reuses another series's cover, uses flat/outdated clip art, or breaks the dark-navy tech-infographic poster tone (`3:2`). Visually inspect every newly generated image for spelling accuracy before converting to PNG.
+- **Commit cadence:** Commit and push each renewed or newly authored post individually (KO + EN + hero image together) after passing all self-checks and `npm run check:links`.
+- **Workspace skill:** Reusable step-by-step execution procedure lives in `.agents/skills/blog-renew/SKILL.md`.
+
 ### Pre-publish Self-check
 
 Run these before committing a new or edited post. Expect all of these to come back clean (or the TL;DR to be present) before pushing.
@@ -124,24 +144,33 @@ Run these before committing a new or edited post. Expect all of these to come ba
 FILE=src/content/blog/<slug>.md
 
 # 1. Bold parser bug — closing ** followed by a Korean particle
-rg '\)\*\*[가-힣]' "$FILE"
+rg '\*\*[^*]*[\)\"'\''\]]\*\*[가-힣]' "$FILE"
 
 # 2. GFM alert leakage
 rg '\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]' "$FILE"
 
-# 3. ASCII box art leaking into text code blocks (diagrams should be Mermaid)
-awk '/^```text/{t=1; next} /^```/{t=0} t && /[┌└│─┐┘]/{print NR": "$0}' "$FILE"
+# 3. H4 headings (max depth is H3)
+rg '^#### ' "$FILE"
 
-# 4. Overlong Korean sentences (>200 chars) — candidates for splitting
-awk 'length > 200 {print NR": "length" chars"}' "$FILE"
+# 4. ASCII box art leaking into text/plain code blocks (diagrams should be Mermaid)
+awk '/^```(text|plain)?$/{t=1; next} /^```/{t=0} t && /[┌└│─┐┘▼▲]/{print NR": "$0}' "$FILE"
 
-# 5. Structural sanity — TL;DR section present
+# 5. Inline comments inside bash/shell code blocks (exclude shebang)
+awk '/^```(bash|sh|shell)$/{t=1; next} /^```/{t=0} t && /^[[:space:]]*#[^!]/{print NR": "$0}' "$FILE"
+
+# 6. Overlong Korean sentences (>200 chars, excluding tables and images)
+awk 'length > 200 && !/^[[:space:]]*\|/ && !/^!\[/ {print NR": "length" chars"}' "$FILE"
+
+# 7. Stray → arrows in Korean prose (tables and Mermaid only)
+awk '/^```/{c=!c; next} !c && !/^[[:space:]]*\|/ && /→/{print NR": "$0}' "$FILE"
+
+# 8. Structural sanity — TL;DR section present
 rg -q '^## TL;DR' "$FILE" || echo "MISSING: TL;DR section"
 
-# 6. Stray § in KO posts — should be 'N.M절' instead (KO file only)
+# 9. Stray § in KO posts — should be 'N.M절' instead (KO file only)
 rg '§[0-9]' "$FILE"
 
-# 7. Glossary coverage — every acronym/jargon term in the body should be in the appendix glossary
+# 10. Glossary coverage — every acronym/jargon term in the body should be in the appendix glossary
 #    (or defined inline at first appearance). Run this Python check to spot missing ones.
 python3 <<'PY'
 import re
@@ -170,8 +199,8 @@ else:
     print("Glossary coverage: OK")
 PY
 
-# 8. Internal links resolve to real routes (repo-wide, not per-FILE).
-#    Catches the EN /blog/en/ vs /en/blog/ path-swap bug and typo'd slugs.
+# 11. Internal links resolve to real routes (repo-wide, not per-FILE).
+#    Catches the EN /blog/en/ vs /en/blog/ path-swap bug, future pubDate, and typo'd slugs.
 npm run check:links
 ```
 
