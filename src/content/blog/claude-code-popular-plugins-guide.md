@@ -2,9 +2,21 @@
 title: "Claude Code 인기 플러그인 10선: 기능·장점·단점 완전 분석"
 description: "Claude Code를 강력하게 확장하는 인기 플러그인 10개를 엄선해 각각의 핵심 기능, 인기 이유, 그리고 실제 사용 시 주의해야 할 단점까지 정리했습니다."
 pubDate: 2026-03-05T10:00:00+09:00
-tags: ["Claude Code", "Plugin", "MCP", "AI", "개발도구", "생산성"]
+updatedDate: 2026-12-17T03:25:00+09:00
+tags:
+  - Claude Code
+  - Plugin
+  - MCP
+  - AI
+  - 개발도구
+  - 생산성
+  - Archived
 heroImage: "../../assets/TOP10ClaudeCodePlugins.png"
 ---
+
+> <strong>아카이브 안내 (Deprecated)</strong>:
+> 이 글은 2026년 3월 초 기준의 Claude Code 플러그인·MCP 생태계 기록입니다.
+> 최신 Claude Code 플러그인·MCP·IDE 연동 구조는 [Claude Code 200% 활용하기 (2) — 플러그인, MCP, IDE 연동](/blog/claude-code-advanced-guide-2)을 참고하세요.
 
 ## 들어가며
 

@@ -1,11 +1,16 @@
 ---
 title: "Top 10 Claude Code Plugins: Features, Strengths & Weaknesses Fully Analyzed"
 description: "We handpicked 10 popular plugins that supercharge Claude Code, breaking down each one's core features, why developers love them, and the real-world drawbacks to watch out for."
-pubDate: 2026-03-05T10:00:00+09:00
+pubDate: "2026-03-05T10:00:00+09:00"
+updatedDate: "2026-12-17T03:25:00+09:00"
 lang: en
-tags: ["Claude Code", "Plugin", "MCP", "AI", "DevTools", "Productivity"]
+tags: ["Claude Code", "Plugin", "MCP", "AI", "DevTools", "Productivity", "Archived"]
 heroImage: "../../../assets/TOP10ClaudeCodePlugins.png"
 ---
+
+> <strong>Archive Notice (Deprecated)</strong>:
+> This post is an archived snapshot of the Claude Code plugin and MCP ecosystem from early March 2026.
+> For updated plugin, MCP, and IDE integration patterns, see [Getting 200% Out of Claude Code (2) — Plugins, MCP, and IDE Integration](/en/blog/claude-code-advanced-guide-2).
 
 ## Introduction
 
