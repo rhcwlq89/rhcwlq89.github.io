@@ -2,36 +2,37 @@
 title: "Spring Boot Practical Guide Part 8: Production Verification (Testcontainers, Fault Injection, ArchUnit & k6)"
 description: "Moving beyond H2 and mocks with Spring Boot 4 @ServiceConnection Testcontainers (MySQL 8.4, Valkey, Kafka 4.0), WireMock fault injection, ArchUnit guardrails, k6 SLO gates, and Testcontainers Cloud/Datadog CI/AWS FIS"
 pubDate: "2026-01-25T17:00:00+09:00"
+updatedDate: "2026-12-17T03:50:00+09:00"
 lang: en
 tags: ["Spring Boot", "Testcontainers", "Testing", "WireMock", "ArchUnit", "k6", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide8.png"
----
-
-## Series Navigation
-
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 7: Logging Strategy](/en/blog/springboot-practical-guide-7) | **Part 8: Production Verification** | [Part 9: Virtual Threads & Tuning](/en/blog/springboot-practical-guide-9) |
-
 ---
 
 ## Introduction
 
 Parts 1 through 7 covered concurrency control, caching, Kafka Outbox, Resilience4j, database optimization, and observability. Yet unit tests built only on H2 and mocks leave massive blind spots: InnoDB `FOR UPDATE SKIP LOCKED` behavior, Redis Lua scripts, Kafka serialization, HTTP socket timeouts, and accidental module boundary leaks.
 
-This guide builds a four-layer verification suite for **Spring Boot 4** using **Testcontainers (`@ServiceConnection`), WireMock fault injection, ArchUnit, and k6 SLO gates**.
+This guide builds a four-layer verification suite for <strong>Spring Boot 4</strong> using <strong>Testcontainers (`@ServiceConnection`), WireMock fault injection, ArchUnit, and k6 SLO gates</strong>. See the [previous post](/en/blog/springboot-practical-guide-7) for structured logging pipelines.
 
-### Table of Contents
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- <strong>Part 8 — Production Verification (Testcontainers, Chaos, Load Testing) (this post)</strong>
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
-- [1. Why H2 and Mocks Alone Miss Production Failures](#1-why-h2-and-mocks-alone-miss-production-failures)
-- [2. Testcontainers + Spring Boot 4 `@ServiceConnection`](#2-testcontainers--spring-boot-4-serviceconnection)
-- [3. Real Concurrency & Kafka Outbox Integration Tests](#3-real-concurrency--kafka-outbox-integration-tests)
-- [4. WireMock Fault-Injection Testing](#4-wiremock-fault-injection-testing)
-- [5. Automating Architecture Boundaries with ArchUnit](#5-automating-architecture-boundaries-with-archunit)
-- [6. k6 SLO Regression Gates in CI](#6-k6-slo-regression-gates-in-ci)
-- [7. In Production: Local Docker CI vs. Cloud Verification Platforms](#7-in-production-local-docker-ci-vs-cloud-verification-platforms)
-- [8. FAQ (Interview Prep)](#8-faq-interview-prep)
-- [Summary](#summary)
+---
+
+## TL;DR
+
+- <strong>Keep pure domain logic in unit tests and test real boundaries with Testcontainers</strong> — MySQL 8.4 locking, Valkey Lua scripts, and Kafka serialization bugs only surface against real containers.
+- <strong>Use singleton `@TestConfiguration` containers with `@ServiceConnection`</strong> — boot each container once per suite while letting Spring Boot 4 wire connection properties automatically.
+- <strong>Replace `Thread.sleep` with `Awaitility` in async Outbox tests</strong> — poll until assertions pass to eliminate flaky CI failures.
+- <strong>Automate fault injection and architectural boundaries</strong> — verify Resilience4j over real sockets with WireMock and guard module dependencies with ArchUnit.
+- <strong>Enforce latency and error budgets in CI with k6 `thresholds`</strong> — catch performance regressions before release and scale out with Testcontainers Cloud or AWS FIS when needed.
 
 ---
 
@@ -143,7 +144,7 @@ class OrderConcurrencyIntegrationTest(
 }
 ```
 
-For async Outbox → Kafka → Idempotent Consumer assertions, replace flaky `Thread.sleep` calls with **Awaitility**:
+For async Outbox, Kafka, and Idempotent Consumer assertions, replace flaky `Thread.sleep` calls with <strong>Awaitility</strong>:
 
 ```kotlin
 await()
