@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 4편: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1·페이지네이션·캐싱·QueryDSL"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 N+1 문제를 잡는 세 가지 도구(Fetch Join·@EntityGraph·@BatchSize)의 트레이드오프, Page/Slice/Cursor 중 언제 무엇을 쓸지, Caffeine과 Redis 중 어떤 캐시를 고를지, QueryDSL 동적 쿼리와 Projection 적용 기준까지 — 성능 최적화 영역에서 가점과 감점이 갈리는 포인트만 평가자 시점으로 정리했다."
 pubDate: 2026-01-15T10:00:00+09:00
-updatedDate: 2026-12-14T23:55:00+09:00
+updatedDate: 2026-12-17T02:50:00+09:00
 tags:
   - Spring Boot
   - JPA
@@ -54,7 +54,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide4.png"
 
 ### 1.1 N+1 발생 흐름
 
-> <strong>참고</strong>: Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(kotlin-spring·kotlin-jpa plugin 등) 자체는 [1편 1.1절](/blog/spring-boot-pre-interview-guide-1)에서 다뤘다. 4편은 그 위에서 도는 Performance 영역에 집중한다. Kotlin 2.x 시리즈는 백워드 호환이라 같은 코드가 2.0~2.3 모두 작동한다.
+> <strong>참고</strong>:
+> Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(`kotlin-spring`, `kotlin-jpa` 플러그인)은 [1편 1.1절](/blog/spring-boot-pre-interview-guide-1)에서 다뤘다.
+> 4편은 그 위에서 동작하는 Performance 영역에 집중한다. Kotlin 2.x 시리즈는 하위 호환이므로 2.0~2.3 모두 같은 코드가 동작한다.
 
 <strong>N+1 문제는 1번의 쿼리로 N개의 레코드를 가져온 뒤, 각 레코드의 연관 데이터를 조회하기 위해 N번의 추가 쿼리가 발생하는 현상이다.</strong>
 
@@ -127,8 +129,9 @@ fun findAll(): List<Order>
 ```
 
 > <strong>실무 필수 설정 — OSIV(`spring.jpa.open-in-view: false`)</strong>:
-> Spring Boot 기본값은 `open-in-view: true`다. 이 상태에서는 컨트롤러·JSON 직렬화·외부 API 호출이 끝날 때까지 DB 커넥션을 쥐고 있어 트래픽이 몰리면 커넥션 풀(HikariCP)이 고갈된다.
-> `application.yml`에 `spring.jpa.open-in-view: false`를 명시하고, `@Transactional(readOnly = true)` 서비스 계층 안에서 DTO 변환까지 끝내야 LAZY 누락을 개발 중에 즉시 잡아낸다.
+> Spring Boot 기본값은 `open-in-view: true`다.
+> 이 상태에서는 컨트롤러, JSON 직렬화, 외부 API 호출이 끝날 때까지 DB 커넥션을 쥐고 있어 트래픽이 몰리면 HikariCP 커넥션 풀이 바닥난다.
+> `application.yml`에 `spring.jpa.open-in-view: false`를 명시하고 `@Transactional(readOnly = true)` 서비스 계층 안에서 DTO 변환까지 끝내야 LAZY 누락을 개발 중에 바로 잡는다.
 
 ---
 
@@ -159,7 +162,7 @@ interface OrderRepository : JpaRepository<Order, Long> {
 
 <strong>@EntityGraph는 JPQL 없이 어노테이션으로 연관관계의 fetch 전략을 메서드 단위로 오버라이드하는 방법이다.</strong>
 
-Fetch Join과 동일한 JOIN 전략을 사용하지만, JPQL을 직접 작성하지 않아도 된다. 중첩 연관관계도 attributePaths 배열로 선언한다.
+Fetch Join과 동일한 JOIN 전략을 쓰지만 JPQL을 직접 작성하지 않아도 동작한다. 중첩 연관관계도 `attributePaths` 배열로 선언한다.
 
 ```kotlin
 interface OrderRepository : JpaRepository<Order, Long> {
@@ -394,7 +397,7 @@ class ProductService(
 ```
 
 > <strong>실무 주의 3가지</strong>:
-> - <strong>첫 페이지 `COUNT(*)` 차단</strong>: `cursor == null`일 때 `findAll(Pageable)`을 부르면 반환 타입이 `Page<T>`라 불필요한 `COUNT(*)`가 실행된다. `List<T>` 반환 메서드를 따로 둬야 Cursor의 이점이 산다.
+> - <strong>첫 페이지 `COUNT(*)` 차단</strong>: `cursor == null`일 때 `findAll(Pageable)`을 부르면 반환 타입이 `Page<T>`라 불필요한 `COUNT(*)`를 실행한다. `List<T>` 반환 메서드를 따로 둬야 Cursor의 이점이 산다.
 > - <strong>`size` 상한 강제</strong>: 클라이언트가 `size=100000`을 보내도 OOM이 나지 않도록 `size.coerceIn(1, 100)`으로 방어한다.
 > - <strong>복합 정렬 커서</strong>: 정렬 기준이 `createdAt`처럼 중복 가능한 컬럼이면 `(createdAt, id)` 복합 커서(tie-breaker)를 써야 경계 누락·중복을 막는다.
 
@@ -411,11 +414,13 @@ data class CursorResponse<T>(
 
 </details>
 
-> <strong>과제 권장</strong>: 기본적으로 Offset(Page)을 사용한다. README에 "대용량이면 Cursor 방식으로 전환 가능하며, 트레이드오프는 ~"를 한 문단 써두면 가산점이 된다.
+> <strong>과제 권장</strong>:
+> 기본으로 Offset(`Page`)을 쓴다.
+> README에 대용량 환경에서 Cursor로 전환하는 기준과 트레이드오프를 한 문단 적어두면 가산점을 얻는다.
 
 ### 3.4 참고: COUNT 쿼리 최적화
 
-Page를 쓸 때 COUNT 쿼리도 함께 실행된다. JOIN이 많은 복잡한 조회에서는 COUNT 쿼리도 느려진다. 이때는 countQuery를 분리한다.
+`Page`를 쓰면 COUNT 쿼리도 함께 실행한다. JOIN이 많은 복잡한 조회에서는 COUNT 쿼리도 느려지므로 `countQuery`를 분리한다.
 
 ```kotlin
 @Query(
@@ -425,7 +430,9 @@ Page를 쓸 때 COUNT 쿼리도 함께 실행된다. JOIN이 많은 복잡한 �
 fun findByStatus(@Param("status") status: ProductStatus, pageable: Pageable): Page<Product>
 ```
 
-> <strong>참고</strong>: 과제 규모에서는 이 수준의 최적화가 필요한 경우가 드물다. 구조 자체를 알고 코드에 적용해두면 "의도적으로 설계했다"는 신호가 된다.
+> <strong>참고</strong>:
+> 과제 규모에서는 이 수준의 최적화가 필요한 경우가 드물다.
+> 구조 자체를 이해하고 코드에 적용해 두면 의도적으로 설계했다는 신호를 준다.
 
 ---
 
@@ -666,7 +673,9 @@ flowchart TD
 | 용량 | 서버 JVM 메모리 제한 | 별도 서버로 확장 가능 |
 | 복잡도 | 간단 | Redis 인프라 필요 |
 
-> <strong>과제 권장</strong>: 단일 서버라면 Caffeine이 충분하다. Docker Compose에 Redis 컨테이너를 추가해서 Redis 캐시를 연결하면 "분산 환경도 고려했다"는 가산점이 된다.
+> <strong>과제 권장</strong>:
+> 단일 서버라면 Caffeine으로 충분하다.
+> Docker Compose에 Redis 컨테이너를 추가해 분산 캐시를 연결하면 분산 환경까지 고려했다는 가산점을 얻는다.
 
 ### 4.5 참고: 캐시 무효화 전략
 
@@ -674,14 +683,14 @@ flowchart TD
 
 <strong>Cache-Aside (Lazy Loading)</strong> — Spring Cache 기본 동작 방식
 
-1. 조회 시 캐시에서 먼저 확인
-2. 캐시 미스 → DB 조회 후 캐시에 저장
-3. 수정/삭제 시 `@CacheEvict`로 해당 키 제거
+1. 조회 시 캐시를 먼저 확인한다.
+2. 캐시에 없으면 DB를 조회해 결과를 캐시에 저장한다.
+3. 수정·삭제 시 `@CacheEvict`로 해당 키를 지운다.
 
 <strong>Write-Through</strong> — 쓰기 시 캐시와 DB 동시 갱신
 
-1. `@CachePut`으로 항상 실행 후 캐시 갱신
-2. 조회는 캐시에서 바로 반환
+1. `@CachePut`으로 메서드를 실행하고 캐시를 함께 갱신한다.
+2. 조회는 캐시에서 바로 반환한다.
 
 > <strong>실전 캐싱 함정 3가지</strong>:
 > - <strong>Cache Stampede (Thundering Herd)</strong>: 인기 상품 캐시가 만료되는 순간 수백 요청이 동시에 DB로 쏟아진다. 로컬 캐시는 `@Cacheable(sync = true)`로 스레드 1개만 DB를 조회하게 막고, 분산 환경은 분산 락이나 조기 갱신(PER)을 검토한다.
@@ -697,7 +706,7 @@ flowchart TD
 
 <strong>Projection은 전체 Entity 대신 필요한 필드만 선택해서 조회하는 방법이다.</strong>
 
-목록 조회에서 전체 Entity를 반환하면 사용하지 않는 컬럼도 SELECT에 포함된다. Projection을 쓰면 DB 전송량과 메모리 사용이 줄어든다.
+목록 조회에서 전체 Entity를 반환하면 쓰지 않는 컬럼까지 SELECT에 포함한다. Projection을 쓰면 DB 전송량과 메모리 사용량을 줄인다.
 
 두 가지 방식이 있다. Interface Projection은 인터페이스를 정의하면 Hibernate가 프록시를 생성한다.
 
@@ -806,7 +815,7 @@ class ProductQueryRepository(
 
 조건 메서드가 null을 반환하면 QueryDSL이 해당 WHERE 절을 자동으로 제외한다. 이게 "동적 쿼리가 쉽다"는 이유다.
 
-QueryDSL 도입이 맞는 시점은 "검색 조건이 2개 이상이고, 선택적으로 적용된다"이다. 단순 CRUD는 Spring Data JPA가 더 간결하다.
+QueryDSL 도입이 맞는 시점은 선택적 검색 조건이 2개 이상일 때다. 단순 CRUD는 Spring Data JPA가 더 간결하다.
 
 | 방식 | 타입 안전 | 동적 쿼리 | 사용 시점 |
 |------|---------|---------|---------|
@@ -818,7 +827,7 @@ QueryDSL 도입이 맞는 시점은 "검색 조건이 2개 이상이고, 선택�
 
 <strong>인덱스는 WHERE·JOIN·ORDER BY에 자주 쓰이는 컬럼에 대한 DB 검색 최적화 구조다.</strong>
 
-JPA에서는 Entity `@Table` 어노테이션에 `@Index`를 선언하면 DDL 자동 생성 시 인덱스가 포함된다. "이 컬럼에 인덱스가 필요하다"는 의도를 코드 레벨에서 드러내는 방식이다.
+JPA에서는 Entity `@Table` 어노테이션에 `@Index`를 선언하면 DDL 자동 생성 시 인덱스를 함께 만든다. "이 컬럼에 인덱스가 필요하다"는 의도를 코드 레벨에서 드러내는 방식이다.
 
 ```kotlin
 @Entity
@@ -828,7 +837,6 @@ JPA에서는 Entity `@Table` 어노테이션에 `@Index`를 선언하면 DDL 자
     Index(name = "idx_product_name", columnList = "name")
 ])
 class Product {
-    // ...
 }
 ```
 
@@ -836,44 +844,45 @@ class Product {
 <summary>인덱스 설계 기준</summary>
 
 <strong>인덱스가 필요한 경우</strong>:
-- WHERE 절에 자주 사용되는 컬럼
-- JOIN 조건에 사용되는 컬럼 (FK)
-- ORDER BY에 사용되는 컬럼
-- 카디널리티가 높은 컬럼 (고유값이 많은)
+- WHERE 절에 자주 쓰는 컬럼
+- JOIN 조건에 쓰는 컬럼 (FK)
+- ORDER BY에 쓰는 컬럼
+- 카디널리티가 높은 컬럼 (고유값이 많은 컬럼)
 
 <strong>인덱스 주의사항</strong>:
-- INSERT/UPDATE/DELETE 성능을 저하시킨다 (인덱스 갱신 비용)
-- 복합 인덱스는 컬럼 순서가 중요하다 (왼쪽부터 사용)
-- 과도한 인덱스는 오히려 성능 저하 원인이 된다
+- 인덱스 갱신 비용 때문에 INSERT·UPDATE·DELETE 성능을 떨어뜨린다
+- 복합 인덱스는 왼쪽 컬럼 순서부터 탄다
+- 과도한 인덱스는 오히려 전체 성능을 저하한다
 
 </details>
 
 > <strong>주의 — `name.contains()`와 B-Tree 인덱스 모순</strong>:
-> 5.2절의 `product.name.contains(keyword)`는 SQL에서 `LIKE '%keyword%'`로 번역된다. 앞쪽 와일드카드(`%`)가 붙으면 위 `idx_product_name` B-Tree 인덱스를 <strong>전혀 타지 않고 Full Table Scan</strong>이 발생한다.
-> 접두사 검색(`startsWith` → `LIKE 'keyword%'`)만 B-Tree 인덱스를 탄다. 중간 일치 검색이 필수라면 MySQL `FULLTEXT`(ngram) 인덱스나 검색엔진을 검토한다.
+> 5.2절의 `product.name.contains(keyword)`는 SQL `LIKE '%keyword%'`로 변환한다.
+> 앞쪽 와일드카드(`%`)가 붙으면 `idx_product_name` B-Tree 인덱스를 <strong>전혀 타지 않고 Full Table Scan</strong>을 일으킨다.
+> 접두사 검색(`startsWith`, 즉 `LIKE 'keyword%'`)만 B-Tree 인덱스를 탄다. 중간 일치 검색이 필수라면 MySQL `FULLTEXT`(ngram) 인덱스나 검색엔진을 검토한다.
 > 복합 인덱스 컬럼 순서와 실행 계획 분석은 [RDB 인덱스·조인 전략 가이드](/blog/rdb-index-join-strategy-guide)에서 자세히 다룬다.
 
 ---
 
 ## 정리
 
-- <strong>LAZY 전역 + @BatchSize 100</strong> — 모든 연관관계를 LAZY로 선언하고 `default_batch_fetch_size: 100`을 전역 설정하면 N+1을 안전하게 잡는 기본 방어선이 된다.
-- <strong>페이징 분기는 전체 개수 필요 여부로</strong> — 전체 개수가 필요하면 Page, 다음 존재 여부만 필요하면 Slice, 대용량 무한 스크롤이면 Cursor다.
-- <strong>캐시는 서버 수로 시작한다</strong> — 단일 서버면 Caffeine, 멀티 서버면 Redis. 과제에서 Docker Compose에 Redis를 추가하면 가산점이다.
-- <strong>목록 조회에는 Projection을 기본으로 쓴다</strong> — 수정이 필요 없는 목록에서 Entity 대신 DTO Projection을 쓰면 쿼리 컬럼 수와 메모리 사용이 줄어든다.
+- <strong>LAZY 전역 + `@BatchSize` 100</strong> — 모든 연관관계를 LAZY로 선언하고 `default_batch_fetch_size: 100`을 전역 설정해 N+1 기본 방어선을 세운다.
+- <strong>페이징 분기는 전체 개수 필요 여부로</strong> — 전체 개수가 필요하면 Page, 다음 존재 여부만 필요하면 Slice, 대용량 무한 스크롤이면 Cursor를 고른다.
+- <strong>캐시는 서버 수로 시작한다</strong> — 단일 서버면 Caffeine, 멀티 서버면 Redis를 쓴다. 과제에서 Docker Compose에 Redis를 추가하면 가산점을 얻는다.
+- <strong>목록 조회에는 Projection을 기본으로 쓴다</strong> — 수정이 필요 없는 목록에서 Entity 대신 DTO Projection을 쓰면 쿼리 컬럼 수와 메모리 사용량을 줄인다.
 - <strong>복잡한 동적 검색에만 QueryDSL을 쓴다</strong> — 단순 CRUD는 Spring Data JPA가 더 간결하다. 선택적 검색 조건이 2개 이상일 때 QueryDSL이 명확한 이점을 준다.
 
 ### 체크리스트
 
 | 항목 | 확인 |
 |------|------|
-| 모든 연관관계가 `FetchType.LAZY`로 설정되어 있는가? | ⬜ |
-| `@ManyToOne`·`@OneToOne`에 명시적 `LAZY` 선언이 있는가? | ⬜ |
-| `default_batch_fetch_size` 전역 설정과 `open-in-view: false`가 적용되어 있는가? | ⬜ |
-| 페이지네이션이 필요한 API에 `Pageable`이 적용되어 있는가? | ⬜ |
-| 자주 조회되는 데이터에 캐싱이 적용되어 있는가? | ⬜ |
+| 모든 연관관계에 `FetchType.LAZY`를 설정했는가? | ⬜ |
+| `@ManyToOne`·`@OneToOne`에 명시적 `LAZY`를 선언했는가? | ⬜ |
+| `default_batch_fetch_size` 전역 설정과 `open-in-view: false`를 적용했는가? | ⬜ |
+| 페이지네이션이 필요한 API에 `Pageable`을 적용했는가? | ⬜ |
+| 자주 조회하는 데이터에 캐싱을 적용했는가? | ⬜ |
 | 목록 조회 시 필요한 필드만 Projection으로 가져오는가? | ⬜ |
-| 복잡한 동적 쿼리에 QueryDSL이 사용되었는가? | ⬜ |
+| 복잡한 동적 쿼리에 QueryDSL을 썼는가? | ⬜ |
 
 5편 Security & Authentication에서는 Spring Security 필터 체인, JWT 발급·검증, 비밀번호 암호화를 다룬다. 인증·인가 분기 설계와 감점 패턴 4종도 함께 정리한다.
 
@@ -890,11 +899,11 @@ class Product {
 
 2. <strong>무분별한 컬렉션 Fetch Join</strong> — 컬렉션을 Fetch Join한 상태에서 페이징하면 메모리 페이징이 발생한다. 컬렉션이 2개 이상이면 `MultipleBagFetchException`이 터진다.
 
-3. <strong>COUNT 쿼리 무시</strong> — Page를 쓰면 COUNT 쿼리도 실행된다. JOIN이 복잡한 조회라면 COUNT 쿼리도 같이 느려진다. countQuery 분리 또는 Slice 전환을 고려한다.
+3. <strong>COUNT 쿼리 무시</strong> — `Page`를 쓰면 COUNT 쿼리도 함께 실행한다. JOIN이 복잡한 조회라면 COUNT 쿼리도 같이 느려지므로 `countQuery` 분리나 `Slice` 전환을 고려한다.
 
-4. <strong>캐시 키 충돌</strong> — 서로 다른 메서드에서 같은 캐시명 + 같은 키를 쓰면 의도하지 않은 데이터가 반환된다. 메서드별로 고유한 캐시명이나 키 prefix를 설계한다.
+4. <strong>캐시 키 충돌</strong> — 서로 다른 메서드에서 같은 캐시명과 같은 키를 쓰면 엉뚱한 데이터를 반환한다. 메서드별로 고유한 캐시명이나 키 prefix를 설계한다.
 
-5. <strong>목록 조회에서 Entity 반환</strong> — 전체 Entity 대신 DTO Projection으로 바꾸면 SELECT 컬럼 수와 DB 전송량이 줄어든다. 수정이 필요 없는 조회에서는 Projection이 기본 옵션이다.
+5. <strong>목록 조회에서 Entity 반환</strong> — 전체 Entity 대신 DTO Projection으로 바꾸면 SELECT 컬럼 수와 DB 전송량을 줄인다. 수정이 필요 없는 조회에서는 Projection이 기본 옵션이다.
 
 </details>
 

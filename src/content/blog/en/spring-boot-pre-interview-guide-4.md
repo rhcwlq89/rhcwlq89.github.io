@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 4: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1, Pagination, Caching, QueryDSL"
 description: "On Spring Boot 4 with Kotlin 2.3, learn the trade-offs between the three N+1 solutions (Fetch Join, @EntityGraph, @BatchSize), when to choose Page vs Slice vs Cursor, how to decide between Caffeine and Redis, and when QueryDSL and Projection actually earn their keep — the performance optimization checkpoints that separate passing assignments from standout ones, from an evaluator's perspective."
 pubDate: "2026-01-15T10:00:00+09:00"
-updatedDate: "2026-12-14T23:55:00+09:00"
+updatedDate: "2026-12-17T02:50:00+09:00"
 lang: en
 tags: ["Spring Boot", "Performance", "JPA", "Cache", "Interview", "Practical Guide", "Kotlin"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide4.png"
@@ -665,9 +665,9 @@ Getting caching right means designing invalidation alongside the caching policy.
 
 <strong>Cache-Aside (Lazy Loading)</strong> — how Spring Cache works by default
 
-1. On read: check cache first.
-2. Cache miss → query DB, store result in cache.
-3. On write/delete: `@CacheEvict` removes the relevant entry.
+1. On read, check the cache first.
+2. On a cache miss, query the DB and store the result in the cache.
+3. On write or delete, remove the entry with `@CacheEvict`.
 
 <strong>Write-Through</strong> — keeps cache and DB in sync on every write
 
@@ -840,7 +840,7 @@ class Product {
 
 > <strong>Caution — `name.contains()` bypasses B-Tree indexes</strong>:
 > `product.name.contains(keyword)` in §5.2 compiles to `LIKE '%keyword%'`. A leading wildcard (`%`) <strong>completely bypasses `idx_product_name` and triggers a Full Table Scan</strong>.
-> Only prefix searches (`startsWith` → `LIKE 'keyword%'`) use B-Tree indexes. For substring search, evaluate MySQL `FULLTEXT` (ngram) indexes or a search engine. For composite index ordering and execution plans, see [RDB Index & Join Strategy Guide](/en/blog/rdb-index-join-strategy-guide).
+> Only prefix searches (`startsWith`, compiling to `LIKE 'keyword%'`) use B-Tree indexes. For substring search, evaluate MySQL `FULLTEXT` (ngram) indexes or a search engine. For composite index ordering and execution plans, see [RDB Index & Join Strategy Guide](/en/blog/rdb-index-join-strategy-guide).
 
 ---
 
