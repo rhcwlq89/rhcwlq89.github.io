@@ -2,44 +2,37 @@
 title: "Spring Boot Practical Guide Part 2: Caching Strategy with Redis & Valkey"
 description: "A production Spring Boot 4 caching guide covering Cache-Aside DTOs, after-commit invalidation, Stampede/Penetration/Avalanche defense, Valkey, AWS ElastiCache, CloudFront, and Datadog"
 pubDate: "2026-01-25T11:00:00+09:00"
+updatedDate: "2026-12-17T03:20:00+09:00"
 lang: en
 tags: ["Spring Boot", "Cache", "Redis", "Valkey", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide2.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 1: Concurrency Control](/en/blog/springboot-practical-guide-1) | **Part 2: Caching Strategy** | [Part 3: Event-Driven](/en/blog/springboot-practical-guide-3) |
+Caching can multiply throughput overnight, but adding it without discipline introduces stale data and memory outages that are harder to debug than slow SQL. This guide explains <strong>when to introduce caching</strong> and <strong>how to implement it safely on Spring Boot 4 with Redis or Valkey</strong>.
+
+See the [previous post](/en/blog/springboot-practical-guide-1) for concurrency control and atomic inventory updates.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- <strong>Part 2 — Caching Strategies and Redis / Valkey (this post)</strong>
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-Caching can multiply throughput overnight, but adding it without discipline introduces stale data and memory outages that are harder to debug than slow SQL. This guide explains **when to introduce caching** and **how to implement it safely on Spring Boot 4 with Redis or Valkey**.
-
-**What Part 2 covers:**
-- Deciding when caching is actually warranted and rolling it out in stages
-- Choosing caching strategies by data volatility and access pattern
-- Cache-Aside with DTOs and safe `AFTER_COMMIT` invalidation
-- Production-safe defenses against Stampede, Penetration, Avalanche, and Hot Keys
-- Moving to Valkey after Redis's license change, plus AWS ElastiCache, CloudFront, and Datadog in production
-
-### Table of Contents
-
-- [1. What Is Caching?](#1-what-is-caching)
-- [2. When to Introduce Caching](#2-when-to-introduce-caching)
-- [3. Choosing a Strategy by Data Characteristics](#3-choosing-a-strategy-by-data-characteristics)
-- [4. Cache-Aside Pattern (Lazy Loading)](#4-cache-aside-pattern-lazy-loading)
-- [5. Cache Consistency Issues](#5-cache-consistency-issues)
-- [6. Other Caching Patterns and Eviction Policies](#6-other-caching-patterns-and-eviction-policies)
-- [7. Cache Invalidation Strategies](#7-cache-invalidation-strategies)
-- [8. Classic Cache Failure Modes and Fixes](#8-classic-cache-failure-modes-and-fixes)
-- [9. Local vs. Distributed Cache, Valkey, and Cloud Alternatives](#9-local-vs-distributed-cache-valkey-and-cloud-alternatives)
-- [10. Real-World Spring Boot 4 Configuration](#10-real-world-spring-boot-4-configuration)
-- [11. FAQ (Frequently Asked Questions)](#11-faq-frequently-asked-questions)
-- [Summary](#summary)
+- <strong>Measure bottlenecks before adding a cache</strong> — optimize indexes and SQL first, and cache only read-heavy data that tolerates bounded staleness.
+- <strong>Cache dedicated DTOs and evict after commit</strong> — enable `transactionAware()` or use `AFTER_COMMIT` listeners so rolled-back transactions never corrupt cached state.
+- <strong>Defend all four classic failure modes in code</strong> — Lua owner-token locks for stampedes, short empty-value caching for penetration, second-granularity jitter for avalanches, and L1+L2 caching for hot keys.
+- <strong>Never run `KEYS *` in production and always configure fallback</strong> — use `SCAN` or a dirty-key set, and wire `CacheErrorHandler` so Redis/Valkey outages fall back to the database instead of returning 500s.
+- <strong>Weigh Valkey and managed services for production</strong> — AWS ElastiCache for Valkey, CloudFront edge caching, and Datadog dashboards cut operational overhead.
 
 ---
 
@@ -49,19 +42,11 @@ Caching stores frequently accessed data in fast memory to cut latency and offloa
 
 ### 1.1 Latency Comparison
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Typical Read Latency                                        │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  Database:          ~10ms   (Network + Disk / Buffer Pool)   │
-│  Redis / Valkey:    ~1ms    (Network + Memory)              │
-│  Local (Caffeine):  ~0.01ms (In-process JVM Heap)           │
-│                                                             │
-│  ※ Local cache skips network hops (~100x faster than L2)    │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+| Store | Typical Latency | Primary Cost |
+|-------|----------------|--------------|
+| <strong>Database</strong> | ~10ms | Network + disk / buffer pool I/O |
+| <strong>Redis / Valkey</strong> | ~1ms | Network + memory |
+| <strong>Local Cache (Caffeine)</strong> | ~0.01ms | In-process JVM heap (no network hop, ~100x faster than L2) |
 
 ### 1.2 Impact Example
 
@@ -114,43 +99,17 @@ Marketplace examples:
 
 ### 2.3 Decision Flow
 
-```
-                        Start
-                          │
-                          ▼
-                  ┌───────────────┐
-                  │ Is latency    │
-                  │ too slow?     │
-                  └───────────────┘
-                     │         │
-                   YES        NO
-                     │         │
-                     ▼         ▼
-              ┌──────────┐   No cache needed
-              │ Is DB the│   (avoid premature optimization)
-              │ cause?   │
-              └──────────┘
-                 │    │
-               YES   NO
-                 │    │
-                 ▼    ▼
-          ┌──────────┐  Fix other bottleneck
-          │ Can SQL/ │  (network, external API)
-          │ index fix│
-          └──────────┘
-             │    │
-           YES   NO
-             │    │
-             ▼    ▼
-        Tune SQL/   ┌──────────┐
-        indexes     │ Read:Write│
-        first       │ > 10:1?   │
-                    └──────────┘
-                       │    │
-                     YES   NO
-                       │    │
-                       ▼    ▼
-                  Add cache  Scale DB / shard
+```mermaid
+flowchart TD
+    Start([Start]) --> Q1{Is latency too slow?}
+    Q1 -->|No| NoCache[No cache needed<br/>Avoid premature optimization]
+    Q1 -->|Yes| Q2{Is DB the bottleneck?}
+    Q2 -->|No| Other[Fix other bottleneck<br/>Network or external API]
+    Q2 -->|Yes| Q3{Can SQL or indexes fix it?}
+    Q3 -->|Yes| Tune[Tune SQL and indexes first]
+    Q3 -->|No| Q4{"Read:Write > 10:1?"}
+    Q4 -->|Yes| AddCache[Introduce caching]
+    Q4 -->|No| ScaleDB[Scale DB or shard]
 ```
 
 ### 2.4 Staged Rollout Strategy
@@ -268,31 +227,40 @@ Because the database and cache are separate systems, concurrent reads and writes
 
 ### 5.1 Case 1: Read-During-Write Race
 
-```
-[Request A: Update Price]         [Request B: Read Product]
-         │                              │
-         ├─ DB update (1000 → 2000)     │
-         │                              ├─ Cache HIT (1000) ← stale
-         ├─ Evict cache                 │
-         │                              └─ Returns 1000
-         └─ Done
+```mermaid
+sequenceDiagram
+    participant A as Request A (Update Price)
+    participant DB as DB
+    participant Cache as Cache
+    participant B as Request B (Read Product)
+
+    A->>DB: UPDATE price 1000 → 2000
+    B->>Cache: GET product (HIT: stale 1000)
+    A->>Cache: DEL product
+    Note over B: Returns 1000
 ```
 
 ### 5.2 Case 2: Concurrent Cache-Fill Race
 
-```
-[Request A: Read]                  [Request B: Read]
-    │                                  │
-    ├─ Cache MISS                      ├─ Cache MISS
-    ├─ DB Read (1000)                  ├─ DB Read (1000)
-    │                                  │
-    │   ← Admin updates DB to 2000 + evicts cache →
-    │                                  │
-    │                                  ├─ Cache SET (1000) ← stale value written!
-    ├─ Cache SET (1000)                │
+```mermaid
+sequenceDiagram
+    participant A as Request A (Read)
+    participant B as Request B (Read)
+    participant Admin as Admin (Update)
+    participant DB as DB
+    participant Cache as Cache
 
-Result: DB holds 2000 while cache serves 1000 until TTL expires
+    A->>Cache: GET (MISS)
+    B->>Cache: GET (MISS)
+    A->>DB: SELECT (1000)
+    B->>DB: SELECT (1000)
+    Admin->>DB: UPDATE price = 2000
+    Admin->>Cache: DEL product
+    B->>Cache: SET 1000 (Stale overwrite)
+    A->>Cache: SET 1000
 ```
+
+As a result, the DB holds `2000` while the cache serves `1000` until TTL expires.
 
 ### 5.3 Mitigation and `AFTER_COMMIT` Delayed Double Delete
 

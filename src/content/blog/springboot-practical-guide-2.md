@@ -2,43 +2,43 @@
 title: "스프링부트 실무 가이드 2편: 캐싱 전략과 Redis · Valkey 활용"
 description: "Spring Boot 4 기준으로 Cache-Aside DTO 캐싱, 커밋 후 무효화, Stampede·Penetration·Avalanche 방어, Valkey/ElastiCache·CloudFront·Datadog 실무 전략까지 정리하는 캐싱 완벽 가이드"
 pubDate: 2026-01-25T11:00:00+09:00
-tags: ["Spring Boot", "Cache", "Redis", "Valkey", "Backend", "실무가이드", "캐싱"]
+updatedDate: 2026-12-17T03:20:00+09:00
+tags:
+  - Spring Boot
+  - Cache
+  - Redis
+  - Valkey
+  - Backend
+  - 실무가이드
+  - 캐싱
 heroImage: "../../assets/SpringBootPracticalGuide2.png"
----
-
-## 시리즈 네비게이션
-
-| 이전 | 현재 | 다음 |
-|:---:|:---:|:---:|
-| [1편: 동시성 제어](/blog/springboot-practical-guide-1) | **2편: 캐싱 전략** | [3편: 이벤트 드리븐](/blog/springboot-practical-guide-3) |
-
 ---
 
 ## 서론
 
-캐시는 성능을 극적으로 끌어올리는 강력한 도구지만, 설계 없이 붙이면 데이터 불일치와 메모리 장애라는 더 큰 복잡성을 끌어안게 된다. 이번 편에서는 **언제 캐시를 도입해야 하는지**, 그리고 **Spring Boot 4 + Redis / Valkey 환경에서 장애 없이 구현하는 방법**을 정리한다.
+캐시는 성능을 크게 끌어올리는 도구지만, 설계 없이 붙이면 데이터 불일치와 메모리 장애라는 더 큰 복잡성을 떠안는다. 이번 편에서는 <strong>언제 캐시를 도입해야 하는지</strong>와 <strong>Spring Boot 4 + Redis · Valkey 환경에서 장애 없이 구현하는 방법</strong>을 정리한다.
 
-**2편에서 다루는 내용:**
-- 캐시 도입 시점 판단 기준과 단계별 도입 전략
-- 데이터 특성별 캐싱 전략 선택
-- Cache-Aside 패턴과 DTO 캐싱, 커밋 이후(`AFTER_COMMIT`) 안전한 무효화
-- 캐시 장애 패턴(Stampede, Penetration, Avalanche, Hot Key)과 버그 없는 방어 코드
-- Redis 라이선스 변화 이후 Valkey 전환과 AWS ElastiCache · CloudFront · Datadog 실무 운영
+[이전 글](/blog/springboot-practical-guide-1)에서 동시성 제어와 원자적 업데이트를 다뤘다.
 
-### 목차
+- 1편 — [동시성 제어와 재고 관리](/blog/springboot-practical-guide-1)
+- <strong>2편 — 캐싱 전략과 Redis · Valkey 활용 (이 글)</strong>
+- 3편 — [이벤트 드리븐 아키텍처](/blog/springboot-practical-guide-3)
+- 4편 — [Resilience 패턴과 장애 격리](/blog/springboot-practical-guide-4)
+- 5편 — [데이터베이스 최적화와 쿼리 전략](/blog/springboot-practical-guide-5)
+- 6편 — [옵저버빌리티 (Metrics · Traces · Health)](/blog/springboot-practical-guide-6)
+- 7편 — [구조화된 로깅과 파이프라인](/blog/springboot-practical-guide-7)
+- 8편 — [실무 검증 전략 (Testcontainers · 장애 주입 · 부하 테스트)](/blog/springboot-practical-guide-8)
+- 9편 — [Virtual Threads와 Spring Boot 4 동시성 실무](/blog/springboot-practical-guide-9)
 
-- [1. 캐시란 무엇인가?](#1-캐시란-무엇인가)
-- [2. 캐시 도입 시점](#2-캐시-도입-시점)
-- [3. 데이터 특성별 전략 선택](#3-데이터-특성별-전략-선택)
-- [4. Cache-Aside 패턴 (Lazy Loading)](#4-cache-aside-패턴-lazy-loading)
-- [5. 캐시 데이터 불일치 문제](#5-캐시-데이터-불일치-문제)
-- [6. 기타 캐싱 패턴과 퇴거 정책](#6-기타-캐싱-패턴과-퇴거-정책)
-- [7. 캐시 무효화 전략](#7-캐시-무효화-전략)
-- [8. 캐시 문제와 해결책](#8-캐시-문제와-해결책)
-- [9. 로컬 캐시 vs 분산 캐시, 그리고 Valkey · 클라우드 대안](#9-로컬-캐시-vs-분산-캐시-그리고-valkey--클라우드-대안)
-- [10. 실제 프로젝트 적용 사례 (Spring Boot 4)](#10-실제-프로젝트-적용-사례-spring-boot-4)
-- [11. FAQ (자주 묻는 질문)](#11-faq-자주-묻는-질문)
-- [정리](#정리)
+---
+
+## TL;DR
+
+- <strong>캐시는 병목을 측정한 뒤에 도입한다</strong> — 인덱스·쿼리 튜닝이 먼저이며, 읽기 비중이 압도적으로 높은 조회성 데이터만 대상으로 잡는다.
+- <strong>엔티티 대신 전용 DTO를 캐싱하고 커밋 뒤에 무효화한다</strong> — `transactionAware()`나 `AFTER_COMMIT` 이벤트 리스너로 롤백 시 캐시 오염을 막는다.
+- <strong>캐시 장애 4종을 코드 레벨에서 방어한다</strong> — 스탬피드는 Lua 소유 토큰 분산 락, 관통은 짧은 빈 값 캐싱, 눈사태는 초 단위 수명 분산(Jitter), 핫 키는 로컬+분산 다단계 캐시로 막는다.
+- <strong>운영 Redis·Valkey에서는 `KEYS *`를 금지하고 장애 fallback을 건다</strong> — `SCAN`이나 변경 ID 전용 Set을 쓰고, `CacheErrorHandler`로 캐시 서버가 죽어도 DB 조회로 이어지게 만든다.
+- <strong>신규 구축에서는 Valkey와 클라우드 매니지드를 함께 검토한다</strong> — AWS ElastiCache for Valkey, CloudFront 엣지 캐시, Datadog 대시보드로 운영 부담을 줄인다.
 
 ---
 
@@ -48,19 +48,11 @@ heroImage: "../../assets/SpringBootPracticalGuide2.png"
 
 ### 1.1 응답 시간 비교
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  저장소별 응답 시간                                           │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  DB 조회:          ~10ms   (네트워크 + 디스크 I/O)           │
-│  Redis/Valkey 조회: ~1ms    (네트워크 + 메모리)              │
-│  로컬 캐시(Caffeine): ~0.01ms (JVM 힙 메모리)               │
-│                                                             │
-│  ※ 로컬 캐시는 네트워크를 타지 않아 분산 캐시보다 약 100배 빠름 │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+| 저장소 | 평균 응답 시간 | 주요 비용 요소 |
+|--------|--------------|---------------|
+| <strong>DB 조회</strong> | ~10ms | 네트워크 + 디스크·버퍼 풀 I/O |
+| <strong>Redis / Valkey</strong> | ~1ms | 네트워크 + 메모리 |
+| <strong>로컬 캐시 (Caffeine)</strong> | ~0.01ms | JVM 힙 메모리 (네트워크 홉 없음, 분산 캐시 대비 ~100배 빠름) |
 
 ### 1.2 캐시 효과 계산
 
@@ -126,43 +118,17 @@ QPS 1,000, DB 조회 10ms 가정:
 
 ### 2.3 도입 판단 플로우
 
-```
-                        시작
-                          │
-                          ▼
-                  ┌───────────────┐
-                  │ 응답 시간이    │
-                  │ 느린가?       │
-                  └───────────────┘
-                     │         │
-                   YES        NO
-                     │         │
-                     ▼         ▼
-              ┌──────────┐   캐시 불필요
-              │ 원인이   │   (섣부른 최적화 금지)
-              │ DB인가?  │
-              └──────────┘
-                 │    │
-               YES   NO
-                 │    │
-                 ▼    ▼
-          ┌──────────┐  다른 병목 해결
-          │ 쿼리 최적화│  (네트워크, 외부 API)
-          │ 가능한가?  │
-          └──────────┘
-             │    │
-           YES   NO
-             │    │
-             ▼    ▼
-       인덱스/쿼리  ┌──────────┐
-       튜닝 먼저    │ 읽기:쓰기 │
-                   │ > 10:1?  │
-                   └──────────┘
-                      │    │
-                    YES   NO
-                      │    │
-                      ▼    ▼
-                 캐시 도입  DB 스케일업/샤딩 검토
+```mermaid
+flowchart TD
+    Start([시작]) --> Q1{응답 시간이 느린가?}
+    Q1 -->|아니오| NoCache[캐시 불필요<br/>섣부른 최적화 금지]
+    Q1 -->|예| Q2{원인이 DB인가?}
+    Q2 -->|아니오| Other[다른 병목 해결<br/>네트워크·외부 API]
+    Q2 -->|예| Q3{쿼리·인덱스 최적화 가능한가?}
+    Q3 -->|예| Tune[인덱스·쿼리 튜닝 먼저]
+    Q3 -->|아니오| Q4{"읽기:쓰기 > 10:1?"}
+    Q4 -->|예| AddCache[캐시 도입]
+    Q4 -->|아니오| ScaleDB[DB 스케일업·샤딩 검토]
 ```
 
 ### 2.4 도입 전 체크리스트
@@ -204,7 +170,7 @@ QPS 1,000, DB 조회 10ms 가정:
 |------------|------|----------|-----|
 | **거의 안 변함** | 카테고리, 약관, 설정 | Read-Through + Refresh-Ahead | 1시간~1일 |
 | **가끔 변함** | 상품 정보, 프로필 | Cache-Aside + 커밋 후 명시적 무효화 | 5~30분 |
-| **자주 변함** | 재고, 결제 상태 | 캐시 안 함 (필요 시 10~30초 이하) | - |
+| <strong>자주 변함</strong> | 재고, 결제 상태 | 캐시 안 함 (불가피하면 10~30초 이하) | 없음 |
 | **쓰기가 많음** | 조회수, 좋아요 | Write-Behind (비동기 배치 반영) | N/A |
 | **계산 비용 높음** | 통계, 랭킹, 집계 | Cache-Aside + 긴 TTL / 배치 워밍 | 5분~1시간 |
 
@@ -325,14 +291,17 @@ Cache-Aside 구조에서는 DB와 캐시가 별도 저장소이므로 경쟁 조
 
 ### 5.1 케이스 1: 쓰기 후 읽기 경쟁
 
-```
-[요청 A: 상품 가격 수정]          [요청 B: 상품 조회]
-         │                              │
-         ├─ DB 업데이트 (1000 → 2000)   │
-         │                              ├─ 캐시 조회 (HIT: 1000) ← 오래된 값
-         ├─ 캐시 삭제                   │
-         │                              └─ 응답: 1000원
-         └─ 완료
+```mermaid
+sequenceDiagram
+    participant A as 요청 A (가격 수정)
+    participant DB as DB
+    participant Cache as Cache
+    participant B as 요청 B (상품 조회)
+
+    A->>DB: UPDATE price 1000 → 2000
+    B->>Cache: GET product (HIT: 1000 오래된 값)
+    A->>Cache: DEL product
+    Note over B: 응답 1000원 반환
 ```
 
 DB 업데이트와 캐시 삭제 사이의 짧은 구간에 들어온 요청이 옛날 값을 읽는다.
@@ -341,33 +310,39 @@ DB 업데이트와 캐시 삭제 사이의 짧은 구간에 들어온 요청이 
 
 두 읽기 요청이 동시에 Cache Miss를 겪고, 그 사이에 쓰기 요청이 DB 수정과 캐시 삭제를 끝내는 상황이다.
 
-```
-[요청 A: 조회]                      [요청 B: 조회]
-    │                                  │
-    ├─ 캐시 MISS                       ├─ 캐시 MISS
-    ├─ DB 조회 (1000원)                ├─ DB 조회 (1000원)
-    │                                  │
-    │   ← 관리자: 가격 2000원으로 수정 + 캐시 삭제 →
-    │                                  │
-    │                                  ├─ 캐시에 1000원 저장 ← 삭제된 캐시에 옛날 값 기록!
-    ├─ 캐시에 1000원 저장               │
+```mermaid
+sequenceDiagram
+    participant A as 요청 A (조회)
+    participant B as 요청 B (조회)
+    participant Admin as 관리자 (수정)
+    participant DB as DB
+    participant Cache as Cache
 
-결과: DB는 2000원인데 TTL 만료 전까지 캐시는 1000원 유지
+    A->>Cache: GET (MISS)
+    B->>Cache: GET (MISS)
+    A->>DB: SELECT (1000원)
+    B->>DB: SELECT (1000원)
+    Admin->>DB: UPDATE price = 2000원
+    Admin->>Cache: DEL product
+    B->>Cache: SET 1000원 (오래된 값 덮어쓰기)
+    A->>Cache: SET 1000원
 ```
+
+결과적으로 DB는 2000원인데 TTL이 만료할 때까지 캐시는 1000원을 유지한다.
 
 ### 5.3 해결 방법과 `AFTER_COMMIT` 지연 삭제
 
 | 방법 | 설명 | 적합한 상황 |
 |------|------|------------|
-| **짧은 TTL** | 불일치 창을 30초~5분으로 제한 | 대부분의 경우 (1순위 권장) |
-| **커밋 후 무효화** | `AFTER_COMMIT` 이벤트로 삭제 | 트랜잭션 롤백 시 오삭제 방지 |
-| **지연 이중 삭제** | 커밋 후 삭제 + 500ms 뒤 재삭제 | 케이스 2 경쟁 조건 완화 |
-| **분산 락** | 캐시 갱신 시 락 획득 | 강한 일관성 필요 시 |
-| **버전 키** | `product:1:v5` 형태로 키 교체 | 무중단 일괄 전환 필요 시 |
+| <strong>짧은 TTL</strong> | 불일치 창을 30초~5분으로 제한 | 대부분의 경우 (1순위 권장) |
+| <strong>커밋 후 무효화</strong> | `AFTER_COMMIT` 이벤트로 삭제 | 트랜잭션 롤백 시 오삭제 방지 |
+| <strong>지연 이중 삭제</strong> | 커밋 후 삭제 + 500ms 뒤 재삭제 | 케이스 2 경쟁 조건 완화 |
+| <strong>분산 락</strong> | 캐시 갱신 시 락 획득 | 강한 일관성이 필수인 구간 |
+| <strong>버전 키</strong> | `product:1:v5` 형태로 키 교체 | 무중단 일괄 전환 구간 |
 
-> **실무 주의 — `@Transactional` 내부에서 바로 캐시를 삭제하면 안 된다**
->
-> 트랜잭션 메서드 본문에서 직접 `redisTemplate.delete()`나 지연 삭제 타이머를 걸면, DB 커밋이 아직 끝나지 않았거나 예외로 롤백된 경우에도 캐시가 삭제한다. 반드시 **`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`**에서 커밋 확정 후 무효화를 실행한다.
+> <strong>실무 주의 — `@Transactional` 내부에서 바로 캐시를 삭제하지 않는다</strong>:
+> 트랜잭션 메서드 본문에서 직접 `redisTemplate.delete()`나 지연 삭제 타이머를 걸면 DB 커밋 전이나 롤백 시에도 캐시를 지워 불일치를 만든다.
+> 반드시 <strong>`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`</strong>에서 커밋 확정 후 무효화를 실행한다.
 
 ```kotlin
 data class ProductUpdatedEvent(val productId: Long)
@@ -437,7 +412,9 @@ fun createProduct(request: CreateProductRequest): ProductResponse {
 }
 ```
 
-`@CachePut`은 기본 AOP 순서상 **트랜잭션 커밋 전**에 캐시를 갱신한다. 커밋 단계에서 제약조건 위반 등으로 롤백이 나면 DB에는 없고 캐시에만 데이터가 남는다. 그래서 운영에서는 `RedisCacheManagerBuilder.transactionAware()`를 켜거나, 수정 시 `@CachePut`보다 **커밋 후 `@CacheEvict`**를 더 자주 선택한다.
+`@CachePut`은 기본 AOP 순서상 <strong>트랜잭션 커밋 전</strong>에 캐시를 갱신한다. 커밋 단계에서 제약조건 위반으로 롤백하면 DB에는 없고 캐시에만 데이터가 남는다.
+
+그래서 운영에서는 `RedisCacheManagerBuilder.transactionAware()`를 켜거나, 수정 시 `@CachePut` 대신 <strong>커밋 후 `@CacheEvict`</strong>를 선택한다.
 
 | 방식 | 동작 | DB 롤백 시 |
 |------|------|-----------|
@@ -572,15 +549,16 @@ fun evictProductAndRanking(id: Long) {}
 
 ### 8.1 Cache Stampede (Thundering Herd)
 
-**문제**: 인기 키의 TTL이 만료하는 순간 수많은 요청이 동시에 DB를 두드린다.
+<strong>문제</strong>: 인기 키의 TTL이 만료하는 순간 수많은 요청이 동시에 DB를 두드린다.
 
-```
-TTL 만료 시점
-     │
-     ├── Request 1 → Cache Miss → DB 조회
-     ├── Request 2 → Cache Miss → DB 조회  ← DB 부하 급증
-     ├── Request 3 → Cache Miss → DB 조회
-     └── ...
+```mermaid
+flowchart LR
+    TTL["인기 키 TTL 만료"] --> R1["Request 1 (Cache Miss)"]
+    TTL --> R2["Request 2 (Cache Miss)"]
+    TTL --> R3["Request N (Cache Miss)"]
+    R1 --> DB[("DB 부하 급증")]
+    R2 --> DB
+    R3 --> DB
 ```
 
 **해결책: 소유 토큰 검증 + 최대 재시도 제한을 둔 분산 락**
@@ -652,7 +630,7 @@ class StampedeSafeProductCacheService(
 
 ### 8.2 Cache Penetration
 
-**문제**: 존재하지 않는 ID(`id = -1`, 무작위 UUID 등)로 반복 조회하면 매번 Cache Miss가 나 DB로 직행한다.
+<strong>문제</strong>: 존재하지 않는 ID(`id = -1`이나 무작위 UUID)로 반복 조회하면 매번 Cache Miss가 나 DB로 직행한다.
 
 **해결책 1 — 짧은 TTL의 Null(Empty) 캐싱:**
 
@@ -908,7 +886,7 @@ class CategoryService(
 
 ### Q1. 캐시 도입 전 무엇을 먼저 해야 하는가?
 
-현재 병목을 측정한다. APM(Datadog, Pinpoint 등)이나 슬로우 쿼리 로그로 원인을 파악한 뒤, 인덱스·쿼리 튜닝으로 해결할 수 있는지 먼저 검토한다.
+현재 병목을 측정한다. Datadog·Pinpoint 같은 APM이나 슬로우 쿼리 로그로 원인을 파악한 뒤, 인덱스·쿼리 튜닝으로 해결할 수 있는지 먼저 검토한다.
 
 ### Q2. Entity를 캐싱하면 왜 안 되는가?
 
@@ -925,12 +903,14 @@ class CategoryService(
 
 세 겹의 안전망을 둔다.
 1. 짧은 TTL(최종 자동 복구 안전망)
-2. 커밋 후(`AFTER_COMMIT`) 삭제 + 필요 시 지연 이중 삭제
+2. 커밋 후(`AFTER_COMMIT`) 삭제와 경합이 큰 인기 상품 대상 지연 이중 삭제
 3. `CacheErrorHandler` 로깅 + 알람으로 무효화 실패 조기 감지
 
 ### Q5. `@Cacheable`을 쓸 때 Redis가 죽으면 서비스 전체가 500 에러를 뱉는가?
 
-기본 설정에서는 예외가 그대로 전파해 500 에러가 난다. 10.2절처럼 **`CachingConfigurer.errorHandler()`**를 구현해 예외를 삼키고 경고 로그만 남기면, 자동으로 원본 메서드(DB 조회)로 fallback한다. (단, DB로 트래픽이 몰릴 수 있으므로 4편의 Circuit Breaker / Rate Limiter와 함께 조합한다.)
+기본 설정에서는 예외가 그대로 전파해 500 에러를 낸다. 10.2절처럼 <strong>`CachingConfigurer.errorHandler()`</strong>로 예외를 삼키고 경고 로그만 남기면 원본 메서드(DB 조회)로 자동 fallback한다.
+
+단, 캐시 장애 중 DB로 트래픽이 몰릴 수 있으므로 4편의 Circuit Breaker·Rate Limiter와 함께 조합한다.
 
 ### Q6. 재고 같은 실시간 데이터도 캐싱해야 하는가?
 
