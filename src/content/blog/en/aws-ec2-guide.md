@@ -1,2475 +1,571 @@
 ---
 title: "AWS EC2 Guide"
-description: "A complete guide from EC2 instance basics to production operations"
+description: "Production engineering guide to AWS EC2: architecture, 2026 instance generations, EBS storage and backups, networking, Auto Scaling, IMDSv2 and SSM security, cost optimization, and troubleshooting."
 pubDate: "2026-02-02T10:00:00+09:00"
+updatedDate: "2026-12-17T04:10:00+09:00"
 lang: en
-tags: ["AWS", "EC2", "Cloud", "Infrastructure"]
+tags: ["AWS", "EC2", "EBS", "Auto Scaling", "Cloud", "Infrastructure", "DevOps"]
 heroImage: "../../../assets/AWS_EC2_GUIDE/AwsEc2Guide.png"
 ---
 
 ## Introduction
 
-AWS EC2 (Elastic Compute Cloud) is AWS's core compute service.
-It allows you to create and manage virtual servers in the cloud,
-and you can provision thousands of servers within minutes as needed.
+AWS EC2 (Elastic Compute Cloud) is the foundation of compute on AWS.
+Even when teams adopt container platforms such as EKS or ECS, worker nodes, stateful workloads, and batch runners still depend on EC2 underneath.
 
-This article covers everything from EC2 fundamentals to instance selection, storage, networking,
-security, cost optimization, and production operations best practices.
+In production, the difference between predictable operations and recurring incidents comes down to a handful of decisions: choosing the right instance generation and processor, automating storage and backups, eliminating public IPv4 exposure and SSH port 22, and pairing Auto Scaling with right-sized purchasing options.
+
+This guide covers EC2 fundamentals through production operations using 2026 standards.
+For deep dives on private subnet design and VPC routing, continue with [AWS Private EC2 Deployment Guide Part 1](/en/blog/aws-private-ec2-guide-1) and [AWS VPC & Edge Routing Guide Part 0](/en/blog/aws-vpc-edge-routing-guide-0).
 
 ---
 
-## EC2 Basic Architecture
+## TL;DR
 
-### EC2 Components
+- <strong>Default to latest-generation Graviton4 instances</strong> — for ARM64-compatible workloads, `m8g`, `c8g`, and `r8g` deliver 20–40% better price-performance than comparable x86 types.
+- <strong>Standardize on `gp3` volumes with region-level default encryption</strong> — `gp3` costs roughly 20% less per GB than `gp2` while decoupling IOPS and throughput from volume size.
+- <strong>Replace SSH port 22 with AWS Systems Manager (SSM) Session Manager</strong> — remove public IPv4 charges, static SSH keys, and bastion exposure in one move.
+- <strong>Enforce token-based Instance Metadata Service v2 (IMDSv2)</strong> — block SSRF credential theft structurally across every Launch Template and running instance.
+- <strong>Right-size first, then layer Compute Savings Plans and Spot instances</strong> — pair Launch Templates with Multi-AZ Auto Scaling Groups for automatic recovery.
 
-An EC2 instance is composed of the following components.
+---
+
+## 1. EC2 Architecture and Global Infrastructure
+
+### 1.1 EC2 Components and Lifecycle
+
+Every EC2 instance combines compute capacity (vCPU and memory) with an OS image (AMI), network interface (ENI), Security Group, block storage (EBS), and IAM Instance Profile.
 
 ![EC2_Instance.png](../../../assets/AWS_EC2_GUIDE/EC2_Instance.png)
 
+An instance moves through six states from launch to deletion. Knowing when billing stops prevents silent cost leaks.
 
-### Instance Lifecycle
-
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> running
+    running --> stopping
+    stopping --> stopped
+    stopped --> pending
+    running --> shutting_down
+    stopped --> shutting_down
+    shutting_down --> terminated
+    terminated --> [*]
 ```
-pending → running ⇄ stopping → stopped
-                 ↓
-            shutting-down → terminated
-```
 
-| State | Description | Billing |
-|------|------|------|
-| `pending` | Preparing to start the instance | X |
-| `running` | Running | O |
-| `stopping` | Stopping in progress | X |
-| `stopped` | Stopped (only EBS is billed) | △ |
-| `shutting-down` | Terminating | X |
-| `terminated` | Completely deleted | X |
+| State | Meaning | Compute Billing | EBS & Elastic IP Billing |
+|-------|---------|-----------------|--------------------------|
+| `pending` | Launching instance | None | Starts |
+| `running` | Active and running | Billed | Billed |
+| `stopping` | Shutting down | None | Billed |
+| `stopped` | Stopped (EBS preserved) | None | EBS and allocated Elastic IPs still billed |
+| `shutting-down` | Terminating permanently | None | Releasing |
+| `terminated` | Permanently deleted | None | Depends on `DeleteOnTermination` |
 
-> **Important**: In the `stopped` state, there is no instance cost, but **EBS volume costs** continue to accrue.
+> <strong>Caution</strong>:
+> Stopping an instance pauses compute charges, but attached EBS volumes and allocated Elastic IPs continue incurring charges.
+> Data on Instance Store volumes and auto-assigned public IPv4 addresses are lost when an instance stops.
 
----
+### 1.2 Regions and Availability Zones (AZ)
 
-## Region & Availability Zone
-
-### AWS Global Infrastructure
+AWS organizes global infrastructure into geographically separate **Regions**, each composed of isolated **Availability Zones (AZs)** with independent power, cooling, and networking.
+The Seoul Region (`ap-northeast-2`), for example, operates four AZs.
 
 ![AWS_Global_Infrastructure.png](../../../assets/AWS_EC2_GUIDE/AWS_Global_Infrastructure.png)
 
+Select a Region using four criteria:
 
-### Region
+- **Latency**: place workloads close to primary users (for example, `ap-northeast-2` for Korea).
+- **Compliance and data residency**: satisfy legal requirements for keeping personal or financial data in-country.
+- **Service and hardware availability**: newest GPU accelerators and preview features often launch in `us-east-1` first.
+- **Regional pricing**: identical instance types typically cost 10–20% more in Seoul than in `us-east-1`.
 
-A Region is a geographically separated AWS infrastructure area.
-
-| Region Code | Location | Characteristics |
-|-----------|------|------|
-| `ap-northeast-2` | Seoul | Default for Korean services |
-| `ap-northeast-1` | Tokyo | Asia Pacific hub |
-| `us-east-1` | Virginia | First AWS region, most services available |
-| `eu-west-1` | Ireland | European hub |
-
-**Region Selection Criteria**:
-```
-1. Latency
-   → Choose a region close to your users
-   → For Korean users, use ap-northeast-2
-
-2. Compliance
-   → Verify data sovereignty requirements
-   → Financial institutions may require domestic data storage
-
-3. Service Availability
-   → Some services are only available in certain regions
-   → us-east-1 is always first to launch new services
-
-4. Cost
-   → Pricing varies by region
-   → Generally, us-east-1 is the cheapest
-```
-
-### Availability Zone (AZ)
-
-An AZ is a group of physically separated data centers within a Region.
-
-```
-Seoul Region (ap-northeast-2) AZs:
-├── ap-northeast-2a
-├── ap-northeast-2b
-├── ap-northeast-2c
-└── ap-northeast-2d
-```
-
-**AZ Characteristics**:
-- Each AZ has independent power, cooling, and networking
-- Latency between AZs: less than 1ms
-- An AZ failure does not affect other AZs
-- Data transfer costs apply between AZs within the same region
-
-**AZ ID vs AZ Name**:
-```bash
-# AZ Names may map differently per account
-# Account A's ap-northeast-2a ≠ Account B's ap-northeast-2a
-
-# AZ ID represents the physical location (consistent across accounts)
-aws ec2 describe-availability-zones \
-  --query 'AvailabilityZones[*].[ZoneName,ZoneId]' \
-  --output table
-
-# Example output:
-# ap-northeast-2a  |  apne2-az1
-# ap-northeast-2b  |  apne2-az2
-# ap-northeast-2c  |  apne2-az3
-```
-
-### Multi-AZ Architecture
-
-**Multi-AZ deployment for high availability**:
+Run production workloads across at least two AZs so Load Balancers and Auto Scaling Groups automatically shift traffic if a single AZ degrades.
 
 ![Region.png](../../../assets/AWS_EC2_GUIDE/Region.png)
 
-**Multi-AZ Design Principles**:
-```
-1. Distribute resources across at least 2 AZs
-2. Distribute traffic with load balancers
-3. Deploy evenly across AZs with Auto Scaling
-4. Configure databases with Multi-AZ as well
-5. Automatic failover during AZ failures
-```
-
-### Cross-Region Architecture
-
-**Multi-Region for global services**:
+Logical AZ names (`ap-northeast-2a`) map to different physical facilities across AWS accounts.
+When aligning physical AZs across accounts, always verify the **AZ ID** (`apne2-az1`).
 
 ```bash
-# Cross-region VPC peering
-aws ec2 create-vpc-peering-connection \
-  --vpc-id vpc-seoul \
-  --peer-vpc-id vpc-tokyo \
-  --peer-region ap-northeast-1
-
-# Copy AMI to another region
-aws ec2 copy-image \
-  --source-region ap-northeast-2 \
-  --source-image-id ami-xxx \
-  --region ap-northeast-1 \
-  --name "my-ami-tokyo"
-
-# Copy snapshot to another region (for DR)
-aws ec2 copy-snapshot \
-  --source-region ap-northeast-2 \
-  --source-snapshot-id snap-xxx \
-  --destination-region ap-northeast-1
-```
-
----
-
-## AMI (Amazon Machine Image)
-
-### What is an AMI?
-
-An AMI is a template that contains all the information needed to launch an instance.
-
-```
-AMI = OS + Software + Configuration + Permission information
-```
-
-### AMI Types
-
-| Type | Description | Examples |
-|------|------|------|
-| **AWS Provided** | Official images managed by AWS | Amazon Linux 2023, Ubuntu |
-| **Marketplace** | Images provided by vendors | WordPress, Jenkins |
-| **Community** | Images shared by the community | Various open source |
-| **Custom** | Self-created images | Custom-configured servers |
-
-### Amazon Linux vs Ubuntu
-
-Here we compare the two most commonly used options in production.
-
-**Amazon Linux 2023**
-```
-Advantages:
-- Optimized integration with AWS services
-- Includes AWS CLI and SSM Agent by default
-- Long-term support (LTS)
-- AWS-optimized kernel
-
-Disadvantages:
-- RHEL/CentOS-based, learning curve if familiar with Ubuntu
-- Some packages may not be available in yum/dnf
-```
-
-> **What is yum/dnf?**
-> These are package managers used in RHEL/CentOS/Amazon Linux distributions.
-> They serve the same role as Ubuntu's `apt`, managing software installation/updates/removal.
-> - `yum`: Legacy package manager (used up to Amazon Linux 2)
-> - `dnf`: Next-generation package manager (default from Amazon Linux 2023)
-> - Example: `sudo dnf install nginx`, `sudo yum update`
-
-**Ubuntu**
-```
-Advantages:
-- Rich community and documentation
-- Latest package support
-- Familiar to developers
-- Easy software installation with apt package manager
-
-Disadvantages:
-- AWS optimization is less than Amazon Linux
-- Additional configuration needed for some AWS features
-```
-
-> **What is apt?**
-> A package manager used in Debian/Ubuntu distributions.
-> - Example: `sudo apt install nginx`, `sudo apt update`
-
-### Creating Custom AMIs
-
-Create custom AMIs to speed up deployments.
-
-```bash
-# 1. Create AMI from existing instance
-aws ec2 create-image \
-  --instance-id i-0123456789abcdef0 \
-  --name "my-app-v1.0.0" \
-  --description "Production ready app server" \
-  --no-reboot
-
-# 2. List AMIs
-aws ec2 describe-images \
-  --owners self \
-  --query 'Images[*].[ImageId,Name,CreationDate]' \
+aws ec2 describe-availability-zones \
+  --region ap-northeast-2 \
+  --query "AvailabilityZones[].{Name:ZoneName,Id:ZoneId,State:State}" \
   --output table
 ```
 
-**AMI Creation Best Practices**:
-- Include version info in the name (e.g., `my-app-v1.0.0-2024-01-15`)
-- Clean up unnecessary logs and cache before creation
-- Be careful about filesystem consistency when using `--no-reboot`
-- Regularly delete old AMIs
+- `--region`: target Region code.
+- The returned `ZoneId` values (`apne2-az1` through `apne2-az4`) identify the exact same physical AZ across all AWS accounts.
+
+> <strong>Note</strong>:
+> Cross-AZ traffic within the same Region incurs roughly $0.02/GB total (inbound + outbound).
+> High-volume distributed caches and Kafka brokers benefit from AZ-aware routing.
+
+### 1.3 AMI Selection and Operating System Baseline
+
+An AMI (Amazon Machine Image) bundles a root volume snapshot, launch permissions, and block device mappings.
+For new workloads, standardize on **Amazon Linux 2023 (AL2023)** or **Ubuntu 24.04 LTS**.
+
+| Criterion | Amazon Linux 2023 | Ubuntu 24.04 LTS |
+|-----------|-------------------|------------------|
+| Package manager | `dnf` (versioned deterministic repos) | `apt` |
+| Built-in AWS tooling | Tight SSM Agent, AWS CLI, CloudWatch integration | SSM Agent preinstalled, broad community packages |
+| Lifecycle & security | Deterministic upgrades, 5-year support | 5-year standard security support (10 years with ESM) |
+| Best fit | AWS-native API/batch hosts, container worker nodes | Broad open-source and ML library ecosystems |
+
+Amazon Linux 2 reaches end of life in June 2026; avoid it for all new deployments.
+When Auto Scaling requires fast scale-out, bake packages ahead of time into a **Golden AMI** with **Packer** or **EC2 Image Builder** instead of running heavy `User Data` scripts on every boot.
+
+```bash
+aws ec2 create-image \
+  --instance-id <instance-id> \
+  --name "app-golden-al2023-20260202" \
+  --description "Production Golden AMI" \
+  --no-reboot
+```
+
+- `--instance-id`: source instance ID.
+- `--no-reboot`: creates the image without restarting the instance; omit it when strict filesystem consistency matters.
 
 ---
 
-## EC2 Instance Types in Detail
+## 2. Instance Type Selection and 2026 Generations
 
-### Naming Convention
+### 2.1 Naming Convention and Attributes
 
-```
-[Family][Generation][Additional Attributes].[Size]
+Every EC2 instance type name encodes four pieces of information: family, generation, processor/feature attributes, and size.
 
-Example: m7g.2xlarge
-    │││  └── Size: 2xlarge
-    ││└── Additional Attribute: g (Graviton)
-    │└── Generation: 7
-    └── Family: m (General Purpose)
-```
-
-### Additional Attributes (Processor & Features)
-
-The characters after the generation number in the instance name indicate processor type and additional features.
-
-#### Processor Attributes
-
-| Attribute | Meaning | Description | Examples |
-|------|------|------|------|
-| **i** | Intel | Intel Xeon processors | m6i, c6i, r6i |
-| **a** | AMD | AMD EPYC processors (~10% cheaper than Intel) | m6a, c6a, r6a |
-| **g** | Graviton | AWS custom ARM processors (up to 40% cheaper) | m7g, c7g, r7g |
-
-```
-Price Comparison (same specs):
-┌─────────────────────────────────────────────────────┐
-│  m6i.large (Intel)   ████████████████████  $0.096  │
-│  m6a.large (AMD)     █████████████████     $0.086  │
-│  m7g.large (Graviton)████████████          $0.082  │
-└─────────────────────────────────────────────────────┘
-
-Selection Criteria:
-- Intel (i): Best compatibility, safe for legacy apps
-- AMD (a): Similar compatibility to Intel, cost savings
-- Graviton (g): Best price-performance, requires ARM compatibility
+```mermaid
+flowchart LR
+    F["m (Family: General Purpose)"] --> G["8 (Generation: Latest)"]
+    G --> A["g (Attribute: Graviton ARM64)"]
+    A --> S[".xlarge (Size: 4 vCPU, 16 GiB)"]
 ```
 
-#### Feature Attributes
+**Processor attributes**
 
-| Attribute | Meaning | Description | Examples |
-|------|------|------|------|
-| **d** | NVMe SSD | Includes local instance storage | m6id, c6id, r6id |
-| **n** | Network | Network optimized (up to 200 Gbps) | m5n, c5n, r5n |
-| **z** | High Frequency | High CPU clock (up to 4.5 GHz) | m5zn |
-| **e** | Extra Memory | Additional memory (2x standard) | r6i**e**n |
-| **flex** | Flexible | Mixed processor usage | m7i-flex |
+| Suffix | Processor | Characteristics |
+|--------|-----------|-----------------|
+| `g` | AWS Graviton (ARM64) | Graviton4 (`m8g`, `c8g`, `r8g`) leads on price-performance and energy efficiency |
+| `i` | Intel Xeon | Standard x86 baseline with AVX-512 and AMX acceleration (`m7i`, `m8i`) |
+| `a` | AMD EPYC | x86 compatibility at roughly 10% lower cost than comparable Intel (`m7a`, `c7a`) |
 
-#### Attribute Combination Examples
+**Feature attributes**
 
-```
-m6i.large      → M series, 6th gen, Intel
-m6a.large      → M series, 6th gen, AMD
-m7g.large      → M series, 7th gen, Graviton (ARM)
-m6id.large     → M series, 6th gen, Intel + NVMe SSD
-m5n.large      → M series, 5th gen, Network optimized
-m5zn.large     → M series, 5th gen, High frequency + Network
-c6in.large     → C series, 6th gen, Intel + Network optimized
-r6idn.large    → R series, 6th gen, Intel + NVMe + Network
-```
+| Suffix | Capability | Production Use |
+|--------|-----------|----------------|
+| `d` | Local NVMe Instance Store | Scratch space, high-speed caches, distributed storage nodes |
+| `n` | Enhanced network bandwidth | NAT gateways, proxies, high-throughput data pipelines |
+| `b` | Optimized EBS bandwidth | Storage-intensive databases and analytics |
+| `e` | Extra memory or storage | Large in-memory databases (`r6ie`, `i7ie`) |
+| `-flex` | Flexible compute (`m7i-flex`, `c7i-flex`) | ~5% cheaper for workloads that do not sustain 100% CPU continuously |
 
-#### Detailed Processor Comparison
+Attributes combine: `c7gn.4xlarge` means compute-optimized (`c`), 7th generation (`7`), Graviton3E (`g`), up to 200 Gbps enhanced networking (`n`), and 16 vCPUs (`4xlarge`).
 
-**Intel (i) Instances**:
-```
-Processor: Intel Xeon Scalable (Ice Lake, Sapphire Rapids)
-Advantages:
-- Widest software compatibility
-- AVX-512 instruction support (scientific computing, ML)
-- Stable and proven performance
+### 2.2 Workload Families and 2026 Recommended Generations
 
-Use Cases:
-- Legacy applications
-- Windows workloads
-- x86-only software
-- Cases where licenses are tied to specific processors
-```
+Newer generations deliver 15–30% more compute and network capacity at similar or lower hourly rates.
+Skip legacy families (`m5`, `c5`, `t2`) and start from 7th–8th generation options.
 
-**AMD (a) Instances**:
-```
-Processor: AMD EPYC (Milan, Genoa)
-Advantages:
-- About 10% cheaper than Intel
-- Higher core count (advantageous for large-scale parallel processing)
-- Compatible with most Linux workloads
+| Family | vCPU:Memory Ratio | 2026 Recommended Types | Primary Workloads |
+|--------|-------------------|------------------------|-------------------|
+| **M (General)** | 1 : 4 | `m8g`, `m7i-flex`, `m7i`, `m7a` | Web/API servers, microservices, small-to-medium DBs |
+| **C (Compute)** | 1 : 2 | `c8g`, `c7i-flex`, `c7i`, `c7a` | CPU-bound APIs, media encoding, game servers, batch |
+| **R / X (Memory)** | 1 : 8+ | `r8g`, `r7i`, `r7a`, `x2gd` | Redis/Valkey caches, in-memory analytics, large RDBMS |
+| **T (Burstable)** | Variable | `t4g`, `t3`, `t3a` | Dev/staging, low-traffic internal tools, light workers |
+| **I (Storage)** | Local NVMe | `i4i`, `i4g`, `i7ie` | Self-managed NoSQL, OpenSearch, Kafka brokers |
+| **G / P / Inf / Trn** | Accelerators | `g6`, `p5`, `inf2`, `trn2` | AI inference (`g6`, `inf2`), LLM training (`p5`, `trn2`) |
 
-Use Cases:
-- Cost-sensitive workloads
-- Containers/Microservices
-- Batch processing
-- Web servers
-
-Caveats:
-- Performance differences possible with some Intel-optimized libraries
-- Verify Windows licensing policies
-```
-
-**Graviton (g) Instances**:
-```
-Processor: AWS Graviton2/Graviton3 (ARM-based)
-Advantages:
-- Up to 40% lower cost
-- Up to 60% better energy efficiency
-- High performance/watt ratio
-- Designed by AWS, optimized for AWS environments
-
-Use Cases:
-- Container workloads (Docker, Kubernetes)
-- Web servers (Nginx, Apache)
-- Microservices
-- Open-source databases (MySQL, PostgreSQL)
-- Java, Python, Node.js applications
-
-Caveats:
-- Cannot run x86-only binaries
-- Some commercial software not supported
-- Docker images require ARM64 versions
-```
-
-#### Graviton Compatibility Verification
-
-```bash
-# 1. Check Docker image architecture
-docker manifest inspect nginx:latest | grep architecture
-# If "arm64" appears in the result, it's Graviton compatible
-
-# 2. Check package ARM support (Amazon Linux)
-dnf search <package-name> --forcearch aarch64
-
-# 3. Java applications
-# OpenJDK supports ARM64, Oracle JDK requires version verification
-java -version
-# If aarch64 is displayed, it's the ARM version
-
-# 4. Node.js
-# v16+ has full ARM64 support
-node -p "process.arch"
-# Verify arm64 output
-```
-
-#### Instance Type Selection Flow
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│             Instance Processor Selection Guide               │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  Is ARM64 (Graviton) compatible?                            │
-│       │                                                      │
-│       ├── Yes ──→ Choose Graviton (g) (best value)          │
-│       │           e.g., m7g, c7g, r7g                        │
-│       │                                                      │
-│       └── No ──→ Do you need Intel-specific features?       │
-│                       │                                      │
-│                       ├── Yes ──→ Choose Intel (i)           │
-│                       │           e.g., m6i, c6i, r6i        │
-│                       │                                      │
-│                       └── No ──→ Choose AMD (a) (cost saving)│
-│                                   e.g., m6a, c6a, r6a        │
-│                                                              │
-│  If additional features are needed:                          │
-│  ├── Fast local storage ──→ add d (e.g., m6id)              │
-│  ├── High-performance network ──→ add n (e.g., c5n)         │
-│  └── High CPU clock ──→ add z (e.g., m5zn)                  │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Detailed Analysis by Family
-
-#### M Series (General Purpose)
-
-```
-CPU : Memory = 1 : 4 ratio
-Example: m6i.large = 2 vCPU, 8 GiB Memory
-```
-
-| Instance | vCPU | Memory | Network | Price (Seoul, per hour) |
-|---------|------|--------|----------|-------------------|
-| m6i.large | 2 | 8 GiB | Up to 12.5 Gbps | ~$0.096 |
-| m6i.xlarge | 4 | 16 GiB | Up to 12.5 Gbps | ~$0.192 |
-| m6i.2xlarge | 8 | 32 GiB | Up to 12.5 Gbps | ~$0.384 |
-| m7g.large | 2 | 8 GiB | Up to 12.5 Gbps | ~$0.082 |
-
-**Use Cases**:
-- Web servers, API servers
-- Small to medium databases
-- Development/Test environments
-- Enterprise applications
-
-#### C Series (Compute Optimized)
-
-```
-CPU : Memory = 1 : 2 ratio
-Example: c6i.large = 2 vCPU, 4 GiB Memory
-High-performance Intel/AMD/Graviton processors
-```
-
-| Instance | vCPU | Memory | Characteristics |
-|---------|------|--------|------|
-| c6i.large | 2 | 4 GiB | Intel Ice Lake |
-| c6a.large | 2 | 4 GiB | AMD EPYC (cheaper) |
-| c7g.large | 2 | 4 GiB | Graviton3 (best value) |
-
-**Use Cases**:
-- Batch processing
-- Media transcoding
-- High-performance web servers
-- Scientific modeling
-- Game servers
-
-#### R Series (Memory Optimized)
-
-```
-CPU : Memory = 1 : 8 ratio
-Example: r6i.large = 2 vCPU, 16 GiB Memory
-```
-
-**Use Cases**:
-- In-memory databases (Redis, Memcached)
-- Real-time big data analytics
-- High-performance relational databases
-- In-memory caching
-
-#### T Series (Burstable)
-
-The T series operates on a **CPU credit** system.
+T-series instances (`t4g`, `t3`) accumulate CPU credits while idle and spend them during traffic bursts.
 
 ![EC2_T.png](../../../assets/AWS_EC2_GUIDE/EC2_T.png)
 
+> <strong>Caution</strong>:
+> `t4g` and `t3` default to **Unlimited mode**.
+> If CPU usage stays above baseline (for example, 20% on `t4g.medium`), depleted credits trigger surplus charges ($0.04–$0.05 per vCPU-hour) that exceed `m8g` or `c8g` costs.
+> Avoid T-series instances for production services running continuously above 30% CPU.
 
-| Instance | Baseline | Credits/Hour | Max Credits |
-|---------|-----------|------------|------------|
-| t3.micro | 10% | 6 | 144 |
-| t3.small | 20% | 12 | 288 |
-| t3.medium | 20% | 24 | 576 |
-| t3.large | 30% | 36 | 864 |
+```mermaid
+flowchart TD
+    Start["Analyze Workload Profile"] --> GPU{"Needs GPU or AI accelerator?"}
+    GPU -- Yes --> GPType["Inference: g6, inf2 / Training: p5, trn2"]
+    GPU -- No --> Burst{"Dev/staging or spiky low traffic?"}
+    Burst -- Yes --> TType["t4g (ARM64) or t3 (x86)"]
+    Burst -- No --> Bottleneck{"Primary bottleneck?"}
+    Bottleneck -- CPU compute --> CType["c8g, c7i-flex, c7a"]
+    Bottleneck -- Memory --> RType["r8g, r7i, r7a"]
+    Bottleneck -- Local NVMe IOPS --> IType["i4g, i4i, i7ie"]
+    Bottleneck -- Balanced API --> MType["m8g, m7i-flex, m7a"]
+```
 
-**Unlimited Mode**:
+### 2.3 Evaluating Graviton4 (ARM64) Migration
+
+Most JVM (Java/Kotlin), Node.js, Python, and Go services run on Graviton4 (`m8g`, `c8g`, `r8g`) without application code changes.
+Before switching, verify container image architectures and native binaries.
+
 ```bash
-# Change T instance to unlimited mode
-aws ec2 modify-instance-credit-specification \
-  --instance-credit-specification "InstanceId=i-xxx,CpuCredits=unlimited"
+docker manifest inspect <image-name>:<tag> | grep -E "architecture|os"
 ```
 
-> **Caution**: In Unlimited mode, additional charges apply when credits are exceeded
-
-**T Series Selection Criteria**:
-```
-Average CPU utilization < 20% → T series is suitable
-Average CPU utilization > 40% → M/C series is more efficient
-```
-
-#### I Series (Storage Optimized)
-
-Instances with local NVMe SSDs included.
-
-```
-i3.xlarge: 1 x 950 GB NVMe SSD
-i3.2xlarge: 1 x 1900 GB NVMe SSD
-i3.4xlarge: 2 x 1900 GB NVMe SSD
-```
-
-**Characteristics**:
-- Local storage **data is lost** when instance is stopped/terminated
-- Very fast I/O (hundreds of thousands of IOPS)
-- Lower latency than EBS
-
-**Use Cases**:
-- Elasticsearch, OpenSearch
-- Kafka
-- Cassandra, ScyllaDB
-- Log analytics systems
-
-#### G/P Series (GPU)
-
-| Series | GPU | Purpose |
-|-------|-----|------|
-| p4d | NVIDIA A100 | Large-scale ML training |
-| p3 | NVIDIA V100 | ML training |
-| g5 | NVIDIA A10G | Inference, graphics |
-| g4dn | NVIDIA T4 | Inference, small-scale training |
-| inf1 | AWS Inferentia | Inference only (low cost) |
-
-### Generational Changes
-
-Performance and cost efficiency improve with each newer generation.
-
-```
-m5 → m6i: ~15% performance improvement, similar price
-m6i → m7i: ~15% performance improvement, similar price
-
-Conclusion: 15% performance gain per generation at the same price
-      = Staying on old generations wastes 10-15% in costs annually
-```
-
-### Graviton (ARM) Instances
-
-AWS's custom-designed ARM processor with excellent price-performance.
-
-```
-Compared to Intel/AMD:
-- Up to 40% cheaper
-- Up to 60% better energy efficiency
-- Compatible with most Linux workloads
-```
-
-**Graviton Compatibility Check**:
-```bash
-# Check if Docker image supports ARM
-docker manifest inspect nginx:latest | grep architecture
-
-# If "arm64" appears in the result, it can run on Graviton
-```
-
-**Graviton Migration Checklist**:
-- [ ] Verify application supports ARM64
-- [ ] Verify dependency library ARM64 compatibility
-- [ ] Verify Docker image multi-arch support
-- [ ] Validate performance in test environment
-- [ ] Gradual migration (Canary deployment)
+- If the manifest lists `"architecture": "arm64"`, the image runs directly on Graviton.
+- Publish multi-architecture images via `docker buildx build --platform linux/amd64,linux/arm64`.
+- OpenJDK 17, 21, and 25 fully support ARM64; check only that JNI dependencies (such as `netty-tcnative` or image codecs) ship `linux-aarch_64` artifacts.
 
 ---
 
-## EBS (Elastic Block Store) in Detail
+## 3. EBS Storage and Backup Strategy
 
-EBS is **block storage** attached to EC2.
-It is used as root volumes and additional data volumes for instances.
+### 3.1 EBS vs. Instance Store and Volume Selection
 
-### EBS vs Instance Store
+EC2 provides two block storage tiers: persistent network-attached **EBS** volumes and physically attached ephemeral NVMe **Instance Store** volumes.
 
-| Category | EBS | Instance Store |
-|------|-----|----------------|
-| **Persistence** | Independent of instance | Deleted on instance termination |
-| **Size** | Up to 64TB | Fixed based on instance type |
-| **Performance** | Depends on volume type | Very fast (NVMe) |
-| **Snapshots** | Supported | Not supported |
-| **Cost** | Billed separately | Included in instance cost |
-| **Use Case** | Persistent data | Cache, temporary data |
+| Dimension | EBS (Elastic Block Store) | Instance Store |
+|-----------|---------------------------|----------------|
+| Persistence | Survives instance stop and replacement | Lost on stop, termination, or host failure |
+| Latency | Sub-millisecond to few ms over network | Direct physical NVMe, lowest latency and highest IOPS |
+| Snapshots & resize | Online resize and S3 snapshots | Not supported |
+| Billing | Separate GB, IOPS, and throughput charges | Included in `d`-suffix instance price |
 
-### EBS Volume Types in Detail
+Use **`gp3`** as the default for every root and general data volume.
+Legacy `gp2` ties performance to size (3 IOPS/GB), forcing teams to over-provision gigabytes just to get IOPS.
 
-| Type | Use Case | Max IOPS | Max Throughput | Price (GB/month) |
-|------|------|----------|------------|--------------|
-| **gp3** | General Purpose SSD | 16,000 | 1,000 MB/s | ~$0.08 |
-| **gp2** | General Purpose SSD (legacy) | 16,000 | 250 MB/s | ~$0.10 |
-| **io2** | High Performance SSD | 256,000 | 4,000 MB/s | ~$0.125 |
-| **io2 Block Express** | Ultra High Performance SSD | 256,000 | 4,000 MB/s | ~$0.125 |
-| **st1** | Throughput Optimized HDD | 500 | 500 MB/s | ~$0.045 |
-| **sc1** | Cold HDD | 250 | 250 MB/s | ~$0.025 |
+| Volume Type | Baseline | Max IOPS | Max Throughput | Approx. Price (Seoul) | Recommended Use |
+|-------------|----------|----------|----------------|-----------------------|-----------------|
+| **`gp3`** | 3,000 IOPS, 125 MB/s | 16,000 | 1,000 MB/s | ~$0.0912/GB-mo | Universal default (OS, web apps, most DBs) |
+| `gp2` | 3 IOPS/GB (min 100) | 16,000 | 250 MB/s | ~$0.114/GB-mo | Legacy (migrate to `gp3`) |
+| **`io2` Block Express** | Provisioned | 256,000 | 4,000 MB/s | ~$0.138/GB-mo + IOPS | High-throughput OLTP DBs needing 99.999% durability |
+| `st1` | Throughput HDD | 500 | 500 MB/s | ~$0.051/GB-mo | Sequential Kafka logs, big data streams |
+| `sc1` | Cold HDD | 250 | 250 MB/s | ~$0.018/GB-mo | Infrequently accessed archives |
 
-#### Volume Type Details
+Migrating `gp2` to `gp3` happens online with zero downtime, cuts storage cost by ~20%, and raises a 100 GB volume from 300 baseline IOPS to 3,000 IOPS.
 
-**gp3 (General Purpose SSD)**:
-```
-Baseline Performance:
-- IOPS: 3,000 (free)
-- Throughput: 125 MB/s (free)
+### 3.2 Online Resize, Encryption, and Mount Operations
 
-Additional Provisioning (extra cost):
-- IOPS: up to 16,000 (charged above 3,000)
-- Throughput: up to 1,000 MB/s (charged above 125)
-
-Use Cases:
-- Boot volumes
-- General workloads
-- Development/Test environments
-```
-
-**io2 (Provisioned IOPS SSD)**:
-```
-Characteristics:
-- Directly provision IOPS
-- 99.999% durability (gp3 is 99.8~99.9%)
-- Multi-Attach supported
-
-Performance:
-- IOPS: up to 500 IOPS per GB
-- Example: 100GB volume → up to 50,000 IOPS
-
-Use Cases:
-- High-performance databases (Oracle, SQL Server)
-- Latency-sensitive transactional workloads
-- I/O-intensive NoSQL databases
-```
-
-**st1 (Throughput Optimized HDD)**:
-```
-Characteristics:
-- Optimized for large sequential read/write
-- Cannot be used as boot volume
-
-Performance:
-- Baseline throughput: 40 MB/s per TB
-- Burst throughput: 250 MB/s per TB
-- Max throughput: 500 MB/s
-
-Use Cases:
-- Big data (Hadoop, Kafka)
-- Log processing
-- Data warehouses
-```
-
-**sc1 (Cold HDD)**:
-```
-Characteristics:
-- Cheapest option
-- Suitable for infrequent access
-- Cannot be used as boot volume
-
-Performance:
-- Baseline throughput: 12 MB/s per TB
-- Burst throughput: 80 MB/s per TB
-- Max throughput: 250 MB/s
-
-Use Cases:
-- Archive data
-- Infrequently accessed large data
-```
-
-### EBS Volume Selection Guide
-
-```
-┌────────────────────────────────────────────────────────────┐
-│                  EBS Volume Selection Flow                   │
-├────────────────────────────────────────────────────────────┤
-│                                                            │
-│  Is it a boot volume?                                      │
-│       │                                                    │
-│       ├── Yes → gp3 (default choice)                      │
-│       │                                                    │
-│       └── No → What is the data access pattern?           │
-│                    │                                       │
-│                    ├── Random I/O (DB) → IOPS needed?      │
-│                    │       │                               │
-│                    │       ├── ≤16,000 → gp3              │
-│                    │       └── >16,000 → io2              │
-│                    │                                       │
-│                    ├── Sequential I/O (Big Data)           │
-│                    │       │                               │
-│                    │       └── st1                         │
-│                    │                                       │
-│                    └── Infrequent access (Archive)         │
-│                            │                               │
-│                            └── sc1                         │
-│                                                            │
-└────────────────────────────────────────────────────────────┘
-```
-
-### EBS Volume Attachment and Management
+Increase EBS capacity, IOPS, or throughput online without stopping the instance, then grow the OS partition and filesystem.
 
 ```bash
-# Create EBS volume
-aws ec2 create-volume \
-  --volume-type gp3 \
-  --size 100 \
-  --iops 3000 \
-  --throughput 125 \
-  --availability-zone ap-northeast-2a \
-  --encrypted \
-  --tag-specifications 'ResourceType=volume,Tags=[{Key=Name,Value=my-data-volume}]'
-
-# Attach volume to EC2
-aws ec2 attach-volume \
-  --volume-id vol-xxx \
-  --instance-id i-xxx \
-  --device /dev/sdf
-
-# Mount the volume inside the instance
-# 1. Create filesystem (one-time only)
-sudo mkfs -t xfs /dev/xvdf
-
-# 2. Create mount point
-sudo mkdir /data
-
-# 3. Mount
-sudo mount /dev/xvdf /data
-
-# 4. Configure persistent mount (/etc/fstab)
-echo '/dev/xvdf /data xfs defaults,nofail 0 2' | sudo tee -a /etc/fstab
-```
-
-### EBS Volume Expansion
-
-You can change volume size and performance online (no downtime).
-
-```bash
-# Modify volume size and IOPS
 aws ec2 modify-volume \
-  --volume-id vol-xxx \
+  --volume-id <volume-id> \
+  --volume-type gp3 \
   --size 200 \
   --iops 6000 \
   --throughput 250
-
-# Check modification status
-aws ec2 describe-volumes-modifications \
-  --volume-ids vol-xxx
-
-# Extend partition inside the instance
-sudo growpart /dev/xvda 1
-
-# Extend filesystem
-sudo xfs_growfs /dev/xvda1    # XFS
-sudo resize2fs /dev/xvda1     # ext4
 ```
 
-**Volume Modification Limitations**:
-```
-- Can only modify once every 6 hours
-- Size can only increase (cannot shrink)
-- gp2 → gp3 type change is possible
-- io1 → io2 type change is possible
-```
-
-### EBS Multi-Attach
-
-Attach a single io2 volume to multiple EC2 instances simultaneously.
+- `--volume-id`: target EBS volume ID (`vol-...`).
+- Once volume state reaches `optimizing` or `completed`, expand the partition and filesystem inside the host.
 
 ```bash
-# Create volume with Multi-Attach enabled
-aws ec2 create-volume \
-  --volume-type io2 \
-  --size 100 \
-  --iops 50000 \
-  --multi-attach-enabled \
-  --availability-zone ap-northeast-2a
+sudo growpart /dev/nvme0n1 1
+sudo xfs_growfs -d /
 ```
 
-**Multi-Attach Limitations**:
-```
-- Only io2 volumes supported
-- Can only attach instances in the same AZ
-- Maximum 16 instances attached
-- Cluster-aware filesystem required (GFS2, OCFS2)
-- Risk of data corruption with regular filesystems
-```
+- Use `xfs_growfs` on Amazon Linux 2023 (XFS) and `sudo resize2fs /dev/nvme0n1p1` on Ubuntu (ext4).
+- AWS enforces a 6-hour cooldown between consecutive modifications on the same volume.
 
-### EBS Encryption
+Enable **EBS encryption by default** once per Region. Nitro hardware offloads encryption with negligible CPU overhead.
 
 ```bash
-# Enable default encryption (region-level)
-aws ec2 enable-ebs-encryption-by-default
-
-# Create encrypted volume
-aws ec2 create-volume \
-  --volume-type gp3 \
-  --size 100 \
-  --encrypted \
-  --kms-key-id alias/my-key \
-  --availability-zone ap-northeast-2a
-
-# Convert unencrypted volume to encrypted
-# 1. Create snapshot
-aws ec2 create-snapshot --volume-id vol-unencrypted-xxx
-
-# 2. Copy as encrypted snapshot
-aws ec2 copy-snapshot \
-  --source-region ap-northeast-2 \
-  --source-snapshot-id snap-xxx \
-  --encrypted \
-  --kms-key-id alias/my-key
-
-# 3. Create volume from encrypted snapshot
-aws ec2 create-volume \
-  --snapshot-id snap-encrypted-xxx \
-  --availability-zone ap-northeast-2a
+aws ec2 enable-ebs-encryption-by-default --region ap-northeast-2
 ```
 
-**Encryption Characteristics**:
-```
-- AES-256 encryption
-- Uses AWS managed keys or CMK (Customer Managed Key)
-- Encryption/decryption is handled on the EC2 host (no performance impact)
-- Snapshots of encrypted volumes are also encrypted
-- Can re-encrypt with a different key when copying snapshots across regions
-```
+- Every newly created volume and snapshot in the Region is automatically KMS-encrypted.
+- While `io2` supports **Multi-Attach**, standard `ext4` and `xfs` filesystems corrupt under concurrent writes; use a cluster-aware filesystem (such as GFS2) or **Amazon EFS** for shared POSIX storage.
 
-### gp3 vs gp2
+### 3.3 Snapshots, Recycle Bin, DLM, and AWS Backup
 
-**Why you should choose gp3**:
-```
-gp2: IOPS scales with volume size (3 IOPS/GB)
-     → 1TB volume = 3,000 IOPS
+EBS snapshots are stored incrementally in Amazon S3. Only changed blocks since the previous snapshot are stored, and deleting an older snapshot automatically preserves blocks still needed by newer ones.
 
-gp3: 3,000 IOPS provided by default regardless of size
-     → Even a 100GB volume gets 3,000 IOPS
+Automate backup retention and deletion protection using managed services rather than ad-hoc scripts.
 
-Conclusion: gp3 is cheaper and more flexible in most cases
-```
+| Service | Strength | Recommended Scope |
+|---------|----------|-------------------|
+| **Amazon DLM (Data Lifecycle Manager)** | Simple setup, no extra service fee | Single-account EC2 volume and AMI schedules |
+| **AWS Backup** | Unified EC2/RDS/DynamoDB/EFS policies, Vault Lock (WORM) | Multi-account, compliance, and ransomware-resilient production |
+| **EBS Recycle Bin** | Recovers accidentally deleted snapshots and AMIs within retention window | Mandatory in every production account |
+| **EBS Snapshots Archive** | Up to 75% cheaper long-term storage (24–72 hour restore) | Annual compliance and audit archives |
 
-**gp3 Configuration Example**:
-```bash
-aws ec2 create-volume \
-  --volume-type gp3 \
-  --size 100 \
-  --iops 3000 \
-  --throughput 125 \
-  --availability-zone ap-northeast-2a
-```
-
-### EBS-Optimized Instances
-
-EBS-optimized instances provide dedicated bandwidth for EBS.
-
-```
-Non-optimized: Network and EBS share bandwidth
-Optimized:     Dedicated bandwidth for EBS
-
-Latest generations (5th gen and above) are EBS-optimized by default
-```
-
----
-
-## Backup & Snapshot
-
-### EBS Snapshots in Detail
-
-EBS snapshots are **point-in-time copies** of EBS volumes.
-They are stored in S3 and use incremental backups for efficiency.
-
-#### Snapshot Operating Principle
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                  Incremental Snapshots                        │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  EBS Volume: [A][B][C][D][E][F][G][H]                       │
-│                                                              │
-│  Snapshot 1: [A][B][C][D][E][F][G][H]  ← Full copy          │
-│              (10GB stored)                                   │
-│                                                              │
-│  --- Blocks C, F modified ---                                │
-│                                                              │
-│  EBS Volume: [A][B][C'][D][E][F'][G][H]                     │
-│                                                              │
-│  Snapshot 2: [C'][F']  ← Only changed blocks stored          │
-│              (2GB stored, rest references Snapshot 1)         │
-│                                                              │
-│  Even if Snapshot 1 is deleted, Snapshot 2 retains full data │
-│  (Required blocks automatically move to Snapshot 2)          │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-#### Creating and Managing Snapshots
+<details>
+<summary>More detail: snapshot creation and cross-Region DR copy CLI examples</summary>
 
 ```bash
-# Create snapshot
 aws ec2 create-snapshot \
-  --volume-id vol-xxx \
-  --description "Daily backup $(date +%Y-%m-%d)" \
-  --tag-specifications 'ResourceType=snapshot,Tags=[{Key=Name,Value=my-app-backup},{Key=Environment,Value=production}]'
-
-# List snapshots
-aws ec2 describe-snapshots \
-  --owner-ids self \
-  --query 'Snapshots[*].[SnapshotId,VolumeId,StartTime,State,VolumeSize]' \
-  --output table
-
-# Check snapshot status
-aws ec2 describe-snapshots \
-  --snapshot-ids snap-xxx \
-  --query 'Snapshots[0].State'
-
-# Delete snapshot
-aws ec2 delete-snapshot --snapshot-id snap-xxx
+  --volume-id <volume-id> \
+  --description "pre-migration-backup" \
+  --tag-specifications "ResourceType=snapshot,Tags=[{Key=Env,Value=prod}]"
 ```
 
-#### Restoring Volumes from Snapshots
-
 ```bash
-# Restore to same AZ
-aws ec2 create-volume \
-  --snapshot-id snap-xxx \
-  --availability-zone ap-northeast-2a \
-  --volume-type gp3 \
-  --tag-specifications 'ResourceType=volume,Tags=[{Key=Name,Value=restored-volume}]'
-
-# Restore to different AZ
-aws ec2 create-volume \
-  --snapshot-id snap-xxx \
-  --availability-zone ap-northeast-2c \
-  --volume-type gp3
-
-# Restore with larger size
-aws ec2 create-volume \
-  --snapshot-id snap-xxx \
-  --size 200 \
-  --availability-zone ap-northeast-2a \
-  --volume-type gp3
-```
-
-#### Cross-Region Snapshot Copy
-
-Copy snapshots to other regions for DR (Disaster Recovery).
-
-```bash
-# Copy snapshot to another region
 aws ec2 copy-snapshot \
   --source-region ap-northeast-2 \
-  --source-snapshot-id snap-xxx \
-  --destination-region us-east-1 \
-  --description "DR copy from Seoul"
-
-# Copy with encryption (can use different KMS key)
-aws ec2 copy-snapshot \
-  --source-region ap-northeast-2 \
-  --source-snapshot-id snap-xxx \
-  --destination-region us-east-1 \
+  --source-snapshot-id <snapshot-id> \
+  --destination-region ap-northeast-1 \
   --encrypted \
-  --kms-key-id alias/dr-key
+  --description "DR copy in Tokyo"
 ```
 
-#### Snapshot Sharing
+- `copy-snapshot` replicates an encrypted backup to a secondary Region (such as Tokyo `ap-northeast-1`) for disaster recovery.
+- Volumes restored from snapshots lazy-load blocks from S3 on first read; enable **Fast Snapshot Restore (FSR)** or pre-warm with `fio` when immediate peak IOPS is critical.
 
-```bash
-# Share snapshot with specific AWS account
-aws ec2 modify-snapshot-attribute \
-  --snapshot-id snap-xxx \
-  --attribute createVolumePermission \
-  --operation-type add \
-  --user-ids 123456789012
-
-# Check shared accounts
-aws ec2 describe-snapshot-attribute \
-  --snapshot-id snap-xxx \
-  --attribute createVolumePermission
-
-# Revoke sharing
-aws ec2 modify-snapshot-attribute \
-  --snapshot-id snap-xxx \
-  --attribute createVolumePermission \
-  --operation-type remove \
-  --user-ids 123456789012
-```
-
-### EBS Snapshots Archive
-
-Archive infrequently accessed snapshots to reduce costs.
-
-```bash
-# Move snapshot to Archive tier
-aws ec2 modify-snapshot-tier \
-  --snapshot-id snap-xxx \
-  --storage-tier archive
-
-# Restore from Archive (takes 24-72 hours)
-aws ec2 restore-snapshot-tier \
-  --snapshot-id snap-xxx \
-  --temporary-restore-days 7
-
-# Check Archive status
-aws ec2 describe-snapshots \
-  --snapshot-ids snap-xxx \
-  --query 'Snapshots[0].StorageTier'
-```
-
-**Archive Cost Comparison**:
-```
-Standard snapshot:  ~$0.05/GB/month
-Archive snapshot:   ~$0.0125/GB/month (75% cheaper)
-
-However, restoring from Archive:
-- Restore cost: ~$0.03/GB
-- Restore time: 24-72 hours
-- Minimum 90-day retention required
-
-Suitable cases for Archive:
-- Snapshots retained for 90+ days
-- Backups that don't need instant recovery
-- Long-term retention for compliance
-```
-
-### Amazon Data Lifecycle Manager (DLM)
-
-Automatically create and manage EBS snapshots.
-
-```bash
-# Create snapshot lifecycle policy
-aws dlm create-lifecycle-policy \
-  --description "Daily snapshots with 7-day retention" \
-  --state ENABLED \
-  --execution-role-arn arn:aws:iam::xxx:role/AWSDataLifecycleManagerDefaultRole \
-  --policy-details '{
-    "PolicyType": "EBS_SNAPSHOT_MANAGEMENT",
-    "ResourceTypes": ["VOLUME"],
-    "TargetTags": [{"Key": "Backup", "Value": "true"}],
-    "Schedules": [{
-      "Name": "DailySnapshots",
-      "CreateRule": {
-        "Interval": 24,
-        "IntervalUnit": "HOURS",
-        "Times": ["09:00"]
-      },
-      "RetainRule": {
-        "Count": 7
-      },
-      "CopyTags": true
-    }]
-  }'
-```
-
-**DLM Policy Examples**:
-```
-1. Daily Backup (7-day retention)
-   - Create snapshot daily at 09:00 UTC
-   - Keep the latest 7
-
-2. Weekly Backup (4-week retention)
-   - Create snapshot every Sunday
-   - Keep the latest 4
-
-3. Monthly Backup (12-month retention)
-   - Create snapshot on the 1st of every month
-   - Keep the latest 12
-
-4. Cross-Region Copy for DR
-   - Automatically copy daily snapshots to another region
-```
-
-### AWS Backup
-
-Centrally manage backups for multiple AWS services.
-
-```
-Supported Services:
-- EC2 (AMI-based)
-- EBS
-- RDS
-- DynamoDB
-- EFS
-- FSx
-- S3
-- Storage Gateway
-```
-
-#### AWS Backup Setup
-
-```bash
-# Create backup vault
-aws backup create-backup-vault \
-  --backup-vault-name my-backup-vault \
-  --encryption-key-arn arn:aws:kms:ap-northeast-2:xxx:key/xxx
-
-# Create backup plan
-aws backup create-backup-plan \
-  --backup-plan '{
-    "BackupPlanName": "DailyBackupPlan",
-    "Rules": [{
-      "RuleName": "DailyRule",
-      "TargetBackupVaultName": "my-backup-vault",
-      "ScheduleExpression": "cron(0 5 ? * * *)",
-      "StartWindowMinutes": 60,
-      "CompletionWindowMinutes": 180,
-      "Lifecycle": {
-        "DeleteAfterDays": 30
-      }
-    }]
-  }'
-
-# Assign resources
-aws backup create-backup-selection \
-  --backup-plan-id plan-xxx \
-  --backup-selection '{
-    "SelectionName": "EC2Selection",
-    "IamRoleArn": "arn:aws:iam::xxx:role/AWSBackupDefaultServiceRole",
-    "Resources": [
-      "arn:aws:ec2:ap-northeast-2:xxx:instance/i-xxx"
-    ]
-  }'
-```
-
-#### Backup Plan Design Example
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Backup Plan Example                        │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  Production Environment:                                     │
-│  ├── Daily Backup                                            │
-│  │   ├── Time: Every day at 05:00 UTC                       │
-│  │   ├── Retention: 30 days                                  │
-│  │   └── Region: Seoul                                       │
-│  │                                                           │
-│  ├── Weekly Backup                                           │
-│  │   ├── Time: Every Sunday at 05:00 UTC                    │
-│  │   ├── Retention: 12 weeks                                 │
-│  │   └── Region: Seoul + Tokyo (DR)                         │
-│  │                                                           │
-│  └── Monthly Backup                                          │
-│      ├── Time: 1st of every month at 05:00 UTC              │
-│      ├── Retention: 1 year                                   │
-│      └── Move to Cold Storage: after 90 days                │
-│                                                              │
-│  Development Environment:                                    │
-│  └── Daily Backup                                            │
-│      ├── Time: Every day at 05:00 UTC                       │
-│      └── Retention: 7 days                                   │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### EC2 AMI Backup
-
-Create an AMI to back up an entire EC2 instance.
-
-```bash
-# Create AMI (without instance reboot)
-aws ec2 create-image \
-  --instance-id i-xxx \
-  --name "my-app-backup-$(date +%Y%m%d)" \
-  --description "Weekly backup" \
-  --no-reboot
-
-# Restore instance from AMI
-aws ec2 run-instances \
-  --image-id ami-xxx \
-  --instance-type m6i.large \
-  --key-name my-key \
-  --security-group-ids sg-xxx \
-  --subnet-id subnet-xxx
-
-# Clean up old AMIs (older than 30 days)
-aws ec2 describe-images \
-  --owners self \
-  --query 'Images[?CreationDate<=`2024-01-01`].[ImageId,Name]' \
-  --output table
-```
-
-**AMI vs EBS Snapshot**:
-```
-AMI:
-- Entire instance (root volume + additional volumes + metadata)
-- Can start an EC2 instance directly
-- Requires more storage space
-
-EBS Snapshot:
-- Individual volumes only
-- Need to restore volume and attach to instance
-- More granular management possible
-```
-
-### Backup Best Practices
-
-```
-1. 3-2-1 Rule
-   - 3 copies of data
-   - 2 different storage media
-   - 1 offsite (different region)
-
-2. Backup Testing
-   - Perform regular restore tests
-   - Simulate DR (Disaster Recovery) scenarios
-   - Verify RTO (Recovery Time Objective) / RPO (Recovery Point Objective)
-
-3. Encryption
-   - Apply encryption to all backups
-   - Establish KMS key management policies
-   - Manage keys for cross-region copies
-
-4. Retention Policy
-   - Verify compliance requirements
-   - Optimize retention period vs. cost
-   - Actively use Archive tier
-
-5. Monitoring
-   - Set up backup failure alerts
-   - Verify backup completion
-   - Monitor storage costs
-```
-
-### Snapshot Cost Optimization
-
-```bash
-# Find unused snapshots
-aws ec2 describe-snapshots \
-  --owner-ids self \
-  --query 'Snapshots[?StartTime<=`2024-01-01`].[SnapshotId,VolumeId,StartTime,VolumeSize]' \
-  --output table
-
-# Find orphaned snapshots (volume deleted)
-# 1. List all snapshot VolumeIds
-SNAP_VOLS=$(aws ec2 describe-snapshots --owner-ids self --query 'Snapshots[*].VolumeId' --output text)
-
-# 2. List currently existing volumes
-CURRENT_VOLS=$(aws ec2 describe-volumes --query 'Volumes[*].VolumeId' --output text)
-
-# Bulk delete snapshots (use with caution)
-aws ec2 describe-snapshots \
-  --owner-ids self \
-  --query 'Snapshots[?StartTime<=`2024-01-01`].SnapshotId' \
-  --output text | xargs -n 1 aws ec2 delete-snapshot --snapshot-id
-```
-
-**Cost Reduction Checklist**:
-```
-- [ ] Clean up old snapshots
-- [ ] Clean up orphaned snapshots (volume deleted)
-- [ ] Move snapshots retained 90+ days to Archive
-- [ ] Apply automatic cleanup policies with DLM
-- [ ] Delete unnecessary AMIs and associated snapshots
-- [ ] Shorten retention period for development environments
-```
+</details>
 
 ---
 
-### EBS Volume Resizing
+## 4. Networking, Access, and Placement Groups
 
-```bash
-# Expand volume size online (no downtime)
-aws ec2 modify-volume \
-  --volume-id vol-xxx \
-  --size 200
+### 4.1 VPC, Subnets, and Security Groups
 
-# Extend filesystem (inside the instance)
-sudo growpart /dev/xvda 1
-sudo xfs_growfs /dev/xvda1  # For XFS
-sudo resize2fs /dev/xvda1   # For ext4
+Place production EC2 instances in **private subnets** behind an **Application Load Balancer (ALB)** or **Network Load Balancer (NLB)** in public subnets.
+
+| Component | Behavior | Production Practice |
+|-----------|----------|---------------------|
+| **Security Group** | Instance (ENI) level, stateful (allow rules only) | Reference the ALB Security Group ID as source instead of `0.0.0.0/0` |
+| **Network ACL** | Subnet level, stateless (explicit inbound and outbound rules) | Keep default allow; reserve for emergency IP blocks |
+| **Public IPv4 / Elastic IP** | $0.005/hour per public IPv4 since February 2024 | Avoid direct public IPs on EC2; combine ALB + SSM |
+
+> <strong>Note</strong>:
+> Every public IPv4 address costs roughly $3.6/month ($0.005/hour), whether an Elastic IP is attached or idle.
+> Release unused Elastic IPs immediately with `aws ec2 release-address`.
+
+For full network designs, NAT vs. VPC Endpoint cost trade-offs, and bastion replacement patterns, read:
+
+- Private EC2 and outbound paths: [AWS Private EC2 Deployment Guide Part 1](/en/blog/aws-private-ec2-guide-1)
+- VPC routing and edge traffic flows: [AWS VPC & Edge Routing Guide Part 0](/en/blog/aws-vpc-edge-routing-guide-0)
+- Bastion Host vs. SSM Session Manager: [AWS Bastion Host Guide](/en/blog/aws-bastion-host-guide)
+
+### 4.2 ENI, ENA, and Nitro Networking
+
+An **ENI (Elastic Network Interface)** is a virtual NIC carrying private IPs, Security Groups, and a MAC address. Attaching a secondary ENI to a standby instance allows fast private-IP failover.
+
+**ENA (Elastic Network Adapter)** is the Nitro-era network driver scaling up to 100–200 Gbps.
+For latency-sensitive distributed databases and internal RPCs, enable **ENA Express** (backed by AWS Scalable Reliable Datagram) to cut p99 tail latency.
+
+### 4.3 Choosing a Placement Group
+
+Placement Groups control how EC2 places instances across physical racks and hosts.
+
+```mermaid
+flowchart LR
+    subgraph Cluster["Cluster (Single AZ, Ultra-low Latency)"]
+        C1["EC2-1"] <--> C2["EC2-2"]
+    end
+    subgraph Spread["Spread (Distinct Racks, Max 7 per AZ)"]
+        S1["Rack A: EC2-1"]
+        S2["Rack B: EC2-2"]
+    end
+    subgraph Partition["Partition (Isolated Rack Groups, Large Scale)"]
+        P1["Partition 1: Node Group"]
+        P2["Partition 2: Node Group"]
+    end
 ```
+
+| Strategy | Physical Layout | Advantage | Limit & Best Fit |
+|----------|-----------------|-----------|------------------|
+| **Cluster** | Packed tightly inside one AZ | 10 Gbps+ low-latency networking | Correlated rack failure — HPC, distributed ML training |
+| **Spread** | Each instance on distinct hardware rack | Minimizes simultaneous failure | Max 7 instances per AZ — small critical HA nodes |
+| **Partition** | Up to 7 isolated rack partitions | Bounded blast radius at large scale | Partition-aware apps — Kafka, Cassandra, HBase |
 
 ---
 
-## Networking
+## 5. Auto Scaling and Launch Templates
 
-### VPC (Virtual Private Cloud) in Detail
+### 5.1 Launch Templates and Auto Scaling Groups
 
-A VPC is a logically isolated virtual network within the AWS cloud.
-EC2 instances must run within a VPC.
+Auto Scaling Groups (ASGs) adjust fleet size automatically for traffic shifts and instance failures.
+Launch Configurations are deprecated for new creation; always standardize on versioned **Launch Templates** encoding AMI ID, instance type, Security Groups, IAM Instance Profile, IMDSv2 enforcement, and encrypted `gp3` volumes.
 
-#### VPC Core Concepts
+Four essential ASG settings for production:
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        VPC (10.0.0.0/16)                         │
-│                       65,536 IP addresses                        │
-│                                                                  │
-│  ┌────────────────────────────┐  ┌────────────────────────────┐ │
-│  │     Public Subnet          │  │     Public Subnet          │ │
-│  │     10.0.1.0/24           │  │     10.0.2.0/24           │ │
-│  │     (256 IPs, AZ-a)       │  │     (256 IPs, AZ-c)       │ │
-│  │                            │  │                            │ │
-│  │  ┌──────┐  ┌──────┐       │  │  ┌──────┐  ┌──────┐       │ │
-│  │  │ NAT  │  │ ALB  │       │  │  │ NAT  │  │ ALB  │       │ │
-│  │  │ GW   │  │      │       │  │  │ GW   │  │      │       │ │
-│  │  └──────┘  └──────┘       │  │  └──────┘  └──────┘       │ │
-│  │       ↑                    │  │       ↑                    │ │
-│  │       │ IGW connected      │  │       │ IGW connected      │ │
-│  └───────┼────────────────────┘  └───────┼────────────────────┘ │
-│          │                               │                       │
-│  ┌───────┼────────────────────┐  ┌───────┼────────────────────┐ │
-│  │     Private Subnet         │  │     Private Subnet         │ │
-│  │     10.0.11.0/24          │  │     10.0.12.0/24          │ │
-│  │     (256 IPs, AZ-a)       │  │     (256 IPs, AZ-c)       │ │
-│  │                            │  │                            │ │
-│  │  ┌──────┐  ┌──────┐       │  │  ┌──────┐  ┌──────┐       │ │
-│  │  │ EC2  │  │ EC2  │       │  │  │ EC2  │  │ EC2  │       │ │
-│  │  │ App  │  │ App  │       │  │  │ App  │  │ App  │       │ │
-│  │  └──────┘  └──────┘       │  │  └──────┘  └──────┘       │ │
-│  │       ↑                    │  │       ↑                    │ │
-│  │       │ External via NAT GW│  │       │ External via NAT GW│ │
-│  └───────┼────────────────────┘  └───────┼────────────────────┘ │
-│          │                               │                       │
-│  ┌───────┼────────────────────┐  ┌───────┼────────────────────┐ │
-│  │     DB Subnet              │  │     DB Subnet              │ │
-│  │     10.0.21.0/24          │  │     10.0.22.0/24          │ │
-│  │                            │  │                            │ │
-│  │  ┌──────┐                  │  │  ┌──────┐                  │ │
-│  │  │ RDS  │                  │  │  │ RDS  │                  │ │
-│  │  │Standby│                 │  │  │Primary│                 │ │
-│  │  └──────┘                  │  │  └──────┘                  │ │
-│  │       ↑                    │  │       ↑                    │ │
-│  │       │ No external access │  │       │ No external access │ │
-│  └────────────────────────────┘  └────────────────────────────┘ │
-│                                                                  │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │                    Internet Gateway                         │ │
-│  └────────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-```
+- **Multi-AZ subnets**: spread instances across at least 2–3 private subnets.
+- **`ELB` health checks**: default `EC2` checks detect only hypervisor failures; enable `ELB` checks so unhealthy application processes are replaced automatically.
+- **Mixed Instances Policy**: cover baseline load with On-Demand and diversify excess capacity across multiple Spot families (`m8g.large`, `m7g.large`, `m7i.large`) to lower interruption risk.
+- **Instance Refresh**: automate zero-downtime rolling replacements when rolling out Golden AMIs or OS patches.
 
-#### CIDR Block Design
+### 5.2 Scaling Policies and Warm Pools
 
-```
-VPC CIDR Example: 10.0.0.0/16 (65,536 IPs)
+| Policy | How It Works | Recommended Use |
+|--------|--------------|-----------------|
+| **Target Tracking** | Holds a target metric (such as 50% CPU or ALB requests per target) | Default for most web and API tiers |
+| **Step Scaling** | Scales by tiered amounts across CloudWatch alarm thresholds | Fine-grained response to sharp spikes |
+| **Scheduled Scaling** | Adjusts min/desired capacity on fixed schedules | Predictable business-hour or campaign peaks |
+| **Predictive Scaling** | Forecasts traffic from 14 days of history using ML | Clear daily or weekly recurring cycles |
 
-Subnet Design:
-├── Public Subnets
-│   ├── 10.0.1.0/24  (AZ-a) - 256 IPs
-│   ├── 10.0.2.0/24  (AZ-b) - 256 IPs
-│   └── 10.0.3.0/24  (AZ-c) - 256 IPs
-├── Private Subnets (App)
-│   ├── 10.0.11.0/24 (AZ-a) - 256 IPs
-│   ├── 10.0.12.0/24 (AZ-b) - 256 IPs
-│   └── 10.0.13.0/24 (AZ-c) - 256 IPs
-└── Private Subnets (DB)
-    ├── 10.0.21.0/24 (AZ-a) - 256 IPs
-    ├── 10.0.22.0/24 (AZ-b) - 256 IPs
-    └── 10.0.23.0/24 (AZ-c) - 256 IPs
-```
-
-**CIDR Design Considerations**:
-- VPC CIDR cannot be changed after creation (secondary CIDRs can be added)
-- Avoid IP range conflicts with on-premises and other VPCs
-- Design large enough for future expansion
-- Range: /16 ~ /28 (65,536 ~ 16 IPs)
-
-#### VPC Creation
-
-```bash
-# Create VPC
-aws ec2 create-vpc \
-  --cidr-block 10.0.0.0/16 \
-  --tag-specifications 'ResourceType=vpc,Tags=[{Key=Name,Value=my-vpc}]'
-
-# Create subnet (Public)
-aws ec2 create-subnet \
-  --vpc-id vpc-xxx \
-  --cidr-block 10.0.1.0/24 \
-  --availability-zone ap-northeast-2a \
-  --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=public-subnet-a}]'
-
-# Create and attach internet gateway
-aws ec2 create-internet-gateway \
-  --tag-specifications 'ResourceType=internet-gateway,Tags=[{Key=Name,Value=my-igw}]'
-
-aws ec2 attach-internet-gateway \
-  --internet-gateway-id igw-xxx \
-  --vpc-id vpc-xxx
-
-# Add internet route to route table
-aws ec2 create-route \
-  --route-table-id rtb-xxx \
-  --destination-cidr-block 0.0.0.0/0 \
-  --gateway-id igw-xxx
-```
-
-#### Public vs Private Subnet
-
-| Category | Public Subnet | Private Subnet |
-|------|---------------|----------------|
-| **Internet Access** | Direct (IGW) | Only through NAT GW |
-| **External Access** | Possible | Not possible |
-| **Use Case** | ALB, NAT GW, Bastion | EC2 App, DB |
-| **Routing** | 0.0.0.0/0 → IGW | 0.0.0.0/0 → NAT GW |
-
-#### NAT Gateway
-
-Used when EC2 in Private Subnets needs internet access.
-
-```bash
-# Allocate Elastic IP (for NAT GW)
-aws ec2 allocate-address --domain vpc
-
-# Create NAT Gateway (in Public Subnet)
-aws ec2 create-nat-gateway \
-  --subnet-id subnet-public-xxx \
-  --allocation-id eipalloc-xxx \
-  --tag-specifications 'ResourceType=natgateway,Tags=[{Key=Name,Value=nat-gw-a}]'
-
-# Add NAT GW route to Private Subnet route table
-aws ec2 create-route \
-  --route-table-id rtb-private-xxx \
-  --destination-cidr-block 0.0.0.0/0 \
-  --nat-gateway-id nat-xxx
-```
-
-**NAT Gateway Cost Optimization**:
-```
-NAT Gateway Cost = Hourly fee + Data processing fee
-
-Cost Reduction Methods:
-1. Use VPC Endpoints (S3, DynamoDB, etc.)
-   → Direct connection without going through NAT GW
-2. Use NAT Instance for development environments
-   → Set up cheaply with t3.micro
-3. Minimize unnecessary external traffic
-```
-
-#### VPC Endpoint
-
-Connect privately to AWS services (NAT GW not required).
-
-```bash
-# S3 Gateway Endpoint (free)
-aws ec2 create-vpc-endpoint \
-  --vpc-id vpc-xxx \
-  --service-name com.amazonaws.ap-northeast-2.s3 \
-  --route-table-ids rtb-xxx
-
-# ECR Interface Endpoint (has cost)
-aws ec2 create-vpc-endpoint \
-  --vpc-id vpc-xxx \
-  --vpc-endpoint-type Interface \
-  --service-name com.amazonaws.ap-northeast-2.ecr.api \
-  --subnet-ids subnet-xxx \
-  --security-group-ids sg-xxx
-```
-
-**Key VPC Endpoints**:
-
-| Service | Endpoint Type | Cost |
-|--------|---------------|------|
-| S3 | Gateway | Free |
-| DynamoDB | Gateway | Free |
-| ECR | Interface | Paid |
-| SSM | Interface | Paid |
-| CloudWatch | Interface | Paid |
-
----
-
-### Security Groups in Detail
-
-A Security Group is an **instance-level firewall** for EC2 instances.
-
-#### Security Group vs NACL
-
-| Category | Security Group | NACL |
-|------|----------------|------|
-| **Level** | Instance | Subnet |
-| **State** | Stateful | Stateless |
-| **Rules** | Allow only | Allow/Deny |
-| **Evaluation** | All rules evaluated | Evaluated in order |
-| **Default** | Deny all | Allow all |
-
-#### What Stateful Means
-
-```
-Stateful (Security Group):
-  Inbound allowed → Response outbound automatically allowed
-
-  Example: Allow inbound 443
-  Client → EC2:443 (allowed)
-  EC2 → Client (response automatically allowed, no separate rule needed)
-
-Stateless (NACL):
-  Separate rules needed for inbound and outbound
-
-  Example: Allow inbound 443
-  Inbound: Allow 443
-  Outbound: Must allow 1024-65535 (Ephemeral ports)
-```
-
-#### Writing Security Group Rules
-
-```bash
-# Create security group
-aws ec2 create-security-group \
-  --group-name web-server-sg \
-  --description "Security group for web servers" \
-  --vpc-id vpc-xxx
-
-# Allow HTTPS (from everywhere)
-aws ec2 authorize-security-group-ingress \
-  --group-id sg-xxx \
-  --protocol tcp \
-  --port 443 \
-  --cidr 0.0.0.0/0
-
-# Allow traffic from another security group
-aws ec2 authorize-security-group-ingress \
-  --group-id sg-app-xxx \
-  --protocol tcp \
-  --port 8080 \
-  --source-group sg-alb-xxx
-
-# Allow SSH from specific IP range
-aws ec2 authorize-security-group-ingress \
-  --group-id sg-xxx \
-  --protocol tcp \
-  --port 22 \
-  --cidr 10.0.0.0/8
-```
-
-#### Security Group Design Patterns
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    3-Tier Architecture                   │
-│                                                          │
-│  ┌─────────────┐                                        │
-│  │  ALB SG     │  Inbound: 443 from 0.0.0.0/0          │
-│  │             │  Outbound: All                         │
-│  └──────┬──────┘                                        │
-│         │                                                │
-│         ▼                                                │
-│  ┌─────────────┐                                        │
-│  │  App SG     │  Inbound: 8080 from ALB SG            │
-│  │             │  Outbound: All                         │
-│  └──────┬──────┘                                        │
-│         │                                                │
-│         ▼                                                │
-│  ┌─────────────┐                                        │
-│  │  DB SG      │  Inbound: 3306 from App SG            │
-│  │             │  Outbound: All                         │
-│  └─────────────┘                                        │
-│                                                          │
-│  Security Group Chaining: Implement least privilege      │
-│  through SG cross-references                             │
-└─────────────────────────────────────────────────────────┘
-```
-
-**Security Group Best Practices**:
-
-```
-# Good example: Cross-reference between security groups
-App SG:
-  - Inbound: 8080 from sg-alb-xxx (ALB SG)
-  - Inbound: 22 from sg-bastion-xxx (Bastion SG)
-
-DB SG:
-  - Inbound: 3306 from sg-app-xxx (App SG)
-
-# Bad example: Direct IP specification
-App SG:
-  - Inbound: 8080 from 0.0.0.0/0  # Accessible from everywhere!
-  - Inbound: 22 from 0.0.0.0/0    # SSH open to all!
-```
-
-#### Security Group Limits
-
-```
-Default Limits:
-- Security groups per VPC: 2,500
-- Inbound rules per security group: 60
-- Outbound rules per security group: 60
-- Security groups per ENI: 5
-
-Rule Count Calculation:
-- 1 security group reference = 1 rule
-- 1 CIDR = 1 rule
-```
-
----
-
-### Elastic IP (EIP)
-
-An Elastic IP is a static public IPv4 address.
-
-#### When is an Elastic IP Needed?
-
-```
-Needed when:
-1. Same IP must persist after instance restart
-2. IP must be registered with external systems (whitelisting)
-3. Domain is directly mapped to an IP (not recommended)
-4. NAT Gateway requires a static IP
-
-Not needed when:
-1. EC2 behind ALB/NLB (load balancer handles traffic)
-2. Auto Scaling environment (instances change dynamically)
-3. Access through DNS/Route53
-```
-
-#### Elastic IP Management
-
-```bash
-# Allocate Elastic IP
-aws ec2 allocate-address --domain vpc
-
-# Output:
-# {
-#   "PublicIp": "52.78.xxx.xxx",
-#   "AllocationId": "eipalloc-xxx"
-# }
-
-# Associate with EC2 instance
-aws ec2 associate-address \
-  --instance-id i-xxx \
-  --allocation-id eipalloc-xxx
-
-# Disassociate Elastic IP
-aws ec2 disassociate-address --association-id eipassoc-xxx
-
-# Release Elastic IP
-aws ec2 release-address --allocation-id eipalloc-xxx
-```
-
-#### Elastic IP Costs
-
-```
-When associated:
-  - Associated with running instance: Free
-  - Only one EIP associated: Free
-
-Costs incurred:
-  - Unassociated EIP: ~$0.005/hour
-  - EIP associated with stopped instance: ~$0.005/hour
-  - Second or more EIP per instance: ~$0.005/hour
-  - EIP remapping (over 100/month): ~$0.10/each
-
-Warning: Always release unused EIPs!
-   → An idle EIP costs ~$3.6 per month
-```
-
-#### Elastic IP vs Auto-assigned Public IP
-
-| Category | Elastic IP | Auto-assigned Public IP |
-|------|------------|------------------------|
-| **Persistence** | Permanent (until released) | Changes on instance stop |
-| **Cost** | Charged when unused | Free |
-| **Limit** | 5 per region (default) | No limit |
-| **Use Case** | When static IP is needed | General web servers |
-
-#### Elastic IP Alternatives
-
-```
-1. Application Load Balancer (ALB)
-   - Provides static DNS name
-   - Distributes traffic across multiple EC2s
-   - SSL termination capable
-
-2. Network Load Balancer (NLB)
-   - Provides static IP (1 per AZ)
-   - Ultra-low latency, high performance
-   - TCP/UDP support
-
-3. Global Accelerator
-   - Provides 2 global static IPs
-   - Leverages edge locations worldwide
-   - Automatic failover on regional failure
-
-4. Route 53 (DNS)
-   - Set CNAME/Alias to EC2 public DNS
-   - Health check-based failover
-```
-
----
-
-### ENI (Elastic Network Interface)
-
-An ENI is a virtual network card.
-
-```
-Multiple ENIs can be attached to a single EC2 instance
-→ Separate management network from service network
-→ Configure network appliances
-```
-
-**ENI Use Cases**:
-```
-1. Dual-homed Instance
-   - eth0: Private subnet (application traffic)
-   - eth1: Management subnet (SSH, monitoring)
-
-2. High Availability
-   - Move ENI to another instance on failure
-   - IP address is preserved
-```
-
-### ENA (Elastic Network Adapter)
-
-A high-performance network adapter used by latest instances.
-
-```
-Legacy driver: Up to 10 Gbps
-ENA: Up to 100 Gbps (depending on instance type)
-ENA Express: Up to 25 Gbps single flow (SRD protocol)
-```
-
----
-
-## Placement Groups
-
-### Cluster Placement Group
-
-```
-┌─────────────────────────────────────────┐
-│           Cluster Placement Group        │
-│  ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐        │
-│  │ EC2 │─│ EC2 │─│ EC2 │─│ EC2 │        │
-│  └─────┘ └─────┘ └─────┘ └─────┘        │
-│      Same rack, ultra-low latency network│
-└─────────────────────────────────────────┘
-
-Characteristics:
-- Physically close placement within a single AZ
-- 10 Gbps+ network bandwidth
-- Microsecond-level latency
-
-Use Cases:
-- HPC (High Performance Computing)
-- Distributed training
-- Low-latency applications
-```
-
-### Spread Placement Group
-
-```
-┌─────────────────────────────────────────┐
-│          Spread Placement Group          │
-│                                          │
-│  Rack1    Rack2    Rack3    Rack4       │
-│  ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐        │
-│  │ EC2 │ │ EC2 │ │ EC2 │ │ EC2 │        │
-│  └─────┘ └─────┘ └─────┘ └─────┘        │
-│                                          │
-│   Each instance placed on different HW   │
-└─────────────────────────────────────────┘
-
-Characteristics:
-- Maximum 7 instances per AZ
-- Hardware failure isolation
-
-Use Cases:
-- Applications requiring high availability
-- Distributed databases
-```
-
-### Partition Placement Group
-
-```
-┌─────────────────────────────────────────────────┐
-│            Partition Placement Group             │
-│                                                  │
-│  Partition1     Partition2     Partition3       │
-│  ┌─────────┐   ┌─────────┐   ┌─────────┐        │
-│  │ EC2 EC2 │   │ EC2 EC2 │   │ EC2 EC2 │        │
-│  │ EC2 EC2 │   │ EC2 EC2 │   │ EC2 EC2 │        │
-│  └─────────┘   └─────────┘   └─────────┘        │
-│                                                  │
-│  Each partition is placed on independent racks   │
-└─────────────────────────────────────────────────┘
-
-Characteristics:
-- Maximum 7 partitions per AZ
-- No limit on instances within a partition
-- Partition information available via metadata
-
-Use Cases:
-- HDFS, HBase, Cassandra
-- Kafka brokers
-```
-
----
-
-## Auto Scaling
-
-### Auto Scaling Components
-
-```
-┌──────────────────────────────────────────────────────┐
-│                   Auto Scaling Group                  │
-│                                                       │
-│  ┌─────────────────────────────────────────────────┐ │
-│  │            Launch Template                       │ │
-│  │  - AMI                                          │ │
-│  │  - Instance Type                                │ │
-│  │  - Security Groups                              │ │
-│  │  - User Data                                    │ │
-│  └─────────────────────────────────────────────────┘ │
-│                                                       │
-│  ┌─────────────────────────────────────────────────┐ │
-│  │            Scaling Policy                        │ │
-│  │  - Target Tracking                              │ │
-│  │  - Step Scaling                                 │ │
-│  │  - Scheduled Scaling                            │ │
-│  └─────────────────────────────────────────────────┘ │
-│                                                       │
-│  Min: 2  /  Desired: 4  /  Max: 10                   │
-└──────────────────────────────────────────────────────┘
-```
-
-### Writing Launch Templates
-
-```bash
-aws ec2 create-launch-template \
-  --launch-template-name my-app-template \
-  --version-description "v1.0" \
-  --launch-template-data '{
-    "ImageId": "ami-xxx",
-    "InstanceType": "m6i.large",
-    "KeyName": "my-key",
-    "SecurityGroupIds": ["sg-xxx"],
-    "IamInstanceProfile": {
-      "Arn": "arn:aws:iam::xxx:instance-profile/my-role"
-    },
-    "UserData": "BASE64_ENCODED_SCRIPT",
-    "BlockDeviceMappings": [
-      {
-        "DeviceName": "/dev/xvda",
-        "Ebs": {
-          "VolumeSize": 50,
-          "VolumeType": "gp3",
-          "DeleteOnTermination": true
-        }
-      }
-    ],
-    "TagSpecifications": [
-      {
-        "ResourceType": "instance",
-        "Tags": [{"Key": "Name", "Value": "my-app"}]
-      }
-    ]
-  }'
-```
-
-### Scaling Policy Strategies
-
-#### Target Tracking (Recommended)
-
-```bash
-# Maintain 50% CPU utilization
-aws autoscaling put-scaling-policy \
-  --auto-scaling-group-name my-asg \
-  --policy-name cpu-target-tracking \
-  --policy-type TargetTrackingScaling \
-  --target-tracking-configuration '{
-    "PredefinedMetricSpecification": {
-      "PredefinedMetricType": "ASGAverageCPUUtilization"
-    },
-    "TargetValue": 50.0
-  }'
-```
-
-**Predefined Metrics**:
-- `ASGAverageCPUUtilization`: CPU utilization
-- `ASGAverageNetworkIn`: Network inbound
-- `ASGAverageNetworkOut`: Network outbound
-- `ALBRequestCountPerTarget`: Requests per target
-
-#### Step Scaling
-
-```bash
-# Step scaling based on CPU
-aws autoscaling put-scaling-policy \
-  --auto-scaling-group-name my-asg \
-  --policy-name cpu-step-scaling \
-  --policy-type StepScaling \
-  --adjustment-type ChangeInCapacity \
-  --step-adjustments '[
-    {"MetricIntervalLowerBound": 0, "MetricIntervalUpperBound": 20, "ScalingAdjustment": 1},
-    {"MetricIntervalLowerBound": 20, "MetricIntervalUpperBound": 40, "ScalingAdjustment": 2},
-    {"MetricIntervalLowerBound": 40, "ScalingAdjustment": 3}
-  ]'
-```
-
-#### Scheduled Scaling
-
-```bash
-# Scale out every morning at 9 AM
-aws autoscaling put-scheduled-update-group-action \
-  --auto-scaling-group-name my-asg \
-  --scheduled-action-name scale-out-morning \
-  --recurrence "0 9 * * *" \
-  --min-size 4 \
-  --desired-capacity 8
-
-# Scale in every evening at 9 PM
-aws autoscaling put-scheduled-update-group-action \
-  --auto-scaling-group-name my-asg \
-  --scheduled-action-name scale-in-evening \
-  --recurrence "0 21 * * *" \
-  --min-size 2 \
-  --desired-capacity 2
-```
-
-### Predictive Scaling
-
-Uses ML to predict traffic patterns and scale proactively.
-
-```bash
-aws autoscaling put-scaling-policy \
-  --auto-scaling-group-name my-asg \
-  --policy-name predictive-scaling \
-  --policy-type PredictiveScaling \
-  --predictive-scaling-configuration '{
-    "MetricSpecifications": [{
-      "TargetValue": 50,
-      "PredefinedMetricPairSpecification": {
-        "PredefinedMetricType": "ASGCPUUtilization"
-      }
-    }],
-    "Mode": "ForecastAndScale"
-  }'
-```
-
-### Warm Pool
-
-Pre-provision instances to reduce scale-out time.
+For slow-starting runtimes such as JVM/Spring Boot services that need 1–2 minutes to warm up, configure a **Warm Pool** of pre-initialized instances waiting in `Stopped` or `Hibernated` state.
 
 ```bash
 aws autoscaling put-warm-pool \
-  --auto-scaling-group-name my-asg \
+  --auto-scaling-group-name <asg-name> \
   --pool-state Stopped \
   --min-size 2 \
-  --max-group-prepared-capacity 5
+  --max-group-prepared-capacity 10
 ```
 
-```
-┌─────────────────────────────────────────┐
-│              Auto Scaling Group          │
-│                                          │
-│  Running Instances: [EC2] [EC2] [EC2]   │
-│                                          │
-│  Warm Pool (Stopped):                    │
-│    [EC2] [EC2]  ← Pre-provisioned        │
-│                                          │
-│  On scale out:                           │
-│    Warm Pool → Running (within seconds) │
-└─────────────────────────────────────────┘
-```
+- `--pool-state Stopped`: incurs only EBS storage costs while waiting, cutting scale-out latency to tens of seconds.
+- `--min-size 2`: keeps two initialized instances ready at all times.
 
 ---
 
-## Instance Metadata
+## 6. Security and Cost Optimization
 
-### IMDS (Instance Metadata Service)
+### 6.1 Five Non-Negotiable EC2 Security Controls
 
-You can query your own information from within an EC2 instance.
-
-```bash
-# IMDSv2 (recommended) - token-based
-TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" \
-  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
-
-# Query instance ID
-curl -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/meta-data/instance-id
-
-# Query instance type
-curl -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/meta-data/instance-type
-
-# Query IAM Role credentials
-curl -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/meta-data/iam/security-credentials/my-role
-
-# Query user data
-curl -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/user-data
-```
-
-### Enforcing IMDSv2
-
-Configure to allow only IMDSv2 for security.
+1. **Least-privilege IAM Instance Profiles**: never store long-lived `AWS_ACCESS_KEY_ID` secrets on disk or in environment variables. Attach an Instance Profile scoped to specific S3 bucket or Secrets Manager ARNs. For federation and temporary credential architecture, see [AWS Credential & Federation Deep Dive](/en/blog/aws-credential-federation-deep-dive).
+2. **Enforce IMDSv2**: unauthenticated IMDSv1 `GET` requests expose credentials to SSRF bugs. Set `HttpTokens=required` in every Launch Template and keep `HttpPutResponseHopLimit=1` unless containers require host IMDS access.
+3. **Close SSH port 22 and use SSM Session Manager**: grant interactive access through IAM policies with full CloudTrail and CloudWatch session logging, eliminating SSH keys and public IPs.
+4. **Encrypt EBS by default and externalize secrets**: enable Region-wide default EBS encryption and fetch runtime credentials from Secrets Manager or SSM Parameter Store (`SecureString`) rather than plaintext User Data.
+5. **Restrict Security Groups and enable VPC Flow Logs**: accept inbound traffic only from the Load Balancer Security Group and log VPC flows to detect anomalous egress.
 
 ```bash
-# Enforce IMDSv2 on existing instance
 aws ec2 modify-instance-metadata-options \
-  --instance-id i-xxx \
+  --instance-id <instance-id> \
   --http-tokens required \
+  --http-put-response-hop-limit 1 \
   --http-endpoint enabled
-
-# Configure in Launch Template
-"MetadataOptions": {
-  "HttpTokens": "required",
-  "HttpPutResponseHopLimit": 1,
-  "HttpEndpoint": "enabled"
-}
 ```
+
+- `--http-tokens required`: rejects IMDSv1 requests lacking a session token from `PUT`.
+- For EKS or ECS workloads, prefer EKS Pod Identity or IAM Roles for Tasks instead of raising the hop limit to `2`.
+
+Start an audited shell session without SSH keys or open inbound ports:
+
+```bash
+aws ssm start-session --target <instance-id>
+```
+
+- The instance needs an IAM role with `AmazonSSMManagedInstanceCore` plus outbound reachability via NAT Gateway or the three SSM VPC Endpoints (`ssm`, `ssmmessages`, `ec2messages`).
+
+### 6.2 Purchase Options and Right Sizing
+
+Follow three steps in order so you never lock commitments onto oversized x86 fleets:
+
+1. **Right-size first**: trim over-provisioned vCPU and memory before committing.
+2. **Migrate to Graviton**: move ARM64-compatible services to latest-generation Graviton4 instances.
+3. **Layer Savings Plans and Spot**: cover steady baseline spend with Compute Savings Plans and burst with Spot.
+
+| Purchase Option | Max Discount | Commitment & Constraint | Best Fit |
+|-----------------|--------------|-------------------------|----------|
+| **On-Demand** | 0% | No commitment, per-second billing | Short-lived tests, unpredictable new launches |
+| **Compute Savings Plans** | Up to 66% | 1- or 3-year $/hr commitment (flexible across families, Regions, Fargate, Lambda) | Default commitment for production fleets |
+| **EC2 Instance Savings Plans** | Up to 72% | Fixed Region and instance family (flexible across size, OS, tenancy) | Stable long-term single-family fleets |
+| **Spot Instances** | Up to 90% | Reclaimable with 2-minute notice | Stateless batch jobs, CI runners, ASG burst capacity |
+
+Handle Spot interruptions gracefully by polling the IMDSv2 interruption endpoint or subscribing to the EventBridge `EC2 Spot Instance Interruption Warning` event.
+
+```bash
+TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
+  http://169.254.169.254/latest/meta-data/spot/instance-action
+```
+
+- Returns HTTP 404 during normal operation and a JSON payload with `action` (`terminate` or `stop`) and timestamp two minutes before reclamation.
+- Enable **AWS Compute Optimizer** (free) to surface 14-day right-sizing and Graviton migration recommendations automatically.
 
 ---
 
-## Cost Optimization in Detail
+## 7. Monitoring and Troubleshooting
 
-### Purchase Option Comparison
+### 7.1 CloudWatch Basic Metrics vs. CloudWatch Agent
 
-```
-┌────────────────────────────────────────────────────────────┐
-│                  Price Order (most expensive first)          │
-├────────────────────────────────────────────────────────────┤
-│  On-Demand  >  Savings Plans  >  Reserved  >  Spot        │
-│    (100%)        (up to 72%)     (up to 72%)  (up to 90%) │
-└────────────────────────────────────────────────────────────┘
-```
+Free basic CloudWatch metrics (5-minute resolution) capture only hypervisor-visible signals.
+Because the hypervisor cannot inspect guest OS memory or filesystem usage, install the **CloudWatch Agent** on every production host.
 
-### Savings Plans in Detail
+| Source | Key Metrics | Baseline Alarm Thresholds |
+|--------|-------------|---------------------------|
+| **CloudWatch Basic** | `CPUUtilization`, `NetworkIn/Out`, `StatusCheckFailed`, `CPUCreditBalance` (T-series) | CPU ≥ 80% for 10 min, `StatusCheckFailed_System >= 1` |
+| **CloudWatch Agent** | `mem_used_percent`, `disk_used_percent`, `swap_used_percent` | Memory ≥ 85%, root/data disk ≥ 80% |
 
-| Type | Discount | Flexibility | Recommended When |
-|------|--------|--------|----------|
-| **Compute** | Medium | High | Possibility of changing instance type/region |
-| **EC2 Instance** | High | Medium | Continuing to use a specific family |
+Attach a CloudWatch EC2 Auto-Recovery action to `StatusCheckFailed_System` for standalone instances so AWS migrates them automatically off degraded hardware.
+Skip Auto-Recovery on ASG-managed instances—let the ASG replace unhealthy nodes cleanly.
 
 ```bash
-# Query Savings Plans recommendations
-aws ce get-savings-plans-purchase-recommendation \
-  --savings-plans-type COMPUTE_SP \
-  --term-in-years ONE_YEAR \
-  --payment-option NO_UPFRONT \
-  --lookback-period-in-days THIRTY_DAYS
+sudo dnf install -y amazon-cloudwatch-agent
+sudo /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s -c ssm:<ssm-parameter-name>
 ```
 
-### Spot Instances in Detail
+- `-c ssm:<ssm-parameter-name>`: pulls a shared agent configuration JSON from SSM Parameter Store across your entire fleet.
 
-#### Checking Spot Price History
+### 7.2 Production Troubleshooting Cheat Sheet
+
+| Symptom | First Check | Common Root Causes |
+|---------|-------------|--------------------|
+| **Cannot connect (SSM / SSH)** | Instance status checks, IAM role & VPC Endpoints, Security Group | SSM Agent stopped, missing NAT/endpoint route, blocked SG rule |
+| **Disk full** | `df -h`, `df -i` (inodes), log directory size | Unrotated logs, deleted files still held open (`lsof +L1`) |
+| **CPU pegged at 100%** | `top -H`, `CPUCreditBalance` (T-series) | Tight loops, JVM Full GC thrashing, exhausted T-series credits |
+| **Process killed / OOM** | `free -h`, `dmesg -T \| grep -i oom` | Oversized JVM heap or container memory exceeding host RAM |
+| **Network timeouts** | `ss -tulpn`, VPC Flow Logs, Security Group egress | Blocked SG rule, missing NACL ephemeral ports (1024–65535), DNS latency |
+
+<details>
+<summary>More detail: copy-pasteable diagnostic commands</summary>
+
+<strong>Instance status and console output (local AWS CLI)</strong>
 
 ```bash
-aws ec2 describe-spot-price-history \
-  --instance-types m6i.large \
-  --product-descriptions "Linux/UNIX" \
-  --start-time $(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%S) \
-  --query 'SpotPriceHistory[*].[Timestamp,SpotPrice,AvailabilityZone]' \
-  --output table
+aws ec2 describe-instance-status --instance-ids <instance-id>
+aws ec2 get-console-output --instance-id <instance-id> --latest
 ```
 
-#### Spot Fleet Configuration
+<strong>Disk, deleted open files, and journal logs (inside host)</strong>
 
 ```bash
-aws ec2 request-spot-fleet \
-  --spot-fleet-request-config '{
-    "IamFleetRole": "arn:aws:iam::xxx:role/spot-fleet-role",
-    "TargetCapacity": 10,
-    "SpotPrice": "0.05",
-    "AllocationStrategy": "capacityOptimized",
-    "LaunchTemplateConfigs": [
-      {
-        "LaunchTemplateSpecification": {
-          "LaunchTemplateId": "lt-xxx",
-          "Version": "1"
-        },
-        "Overrides": [
-          {"InstanceType": "m6i.large", "AvailabilityZone": "ap-northeast-2a"},
-          {"InstanceType": "m6i.large", "AvailabilityZone": "ap-northeast-2c"},
-          {"InstanceType": "m5.large", "AvailabilityZone": "ap-northeast-2a"},
-          {"InstanceType": "m5.large", "AvailabilityZone": "ap-northeast-2c"}
-        ]
-      }
-    ]
-  }'
-```
-
-#### Handling Spot Interruptions
-
-```bash
-# Check interruption notice (2-minute warning)
-curl -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/meta-data/spot/termination-time
-
-# Interruption handling script example
-#!/bin/bash
-while true; do
-  TERMINATION_TIME=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
-    http://169.254.169.254/latest/meta-data/spot/termination-time)
-
-  if [ ! -z "$TERMINATION_TIME" ]; then
-    # Graceful shutdown handling
-    echo "Spot termination notice received: $TERMINATION_TIME"
-    /opt/scripts/graceful-shutdown.sh
-    break
-  fi
-  sleep 5
-done
-```
-
-### Right Sizing
-
-#### Using Compute Optimizer
-
-```bash
-# Query recommendations
-aws compute-optimizer get-ec2-instance-recommendations \
-  --filters '[{"name":"Finding","values":["OVER_PROVISIONED"]}]' \
-  --query 'instanceRecommendations[*].[instanceArn,finding,recommendationOptions[0].instanceType]'
-```
-
-#### CloudWatch-Based Analysis
-
-```bash
-# Check CPU utilization over the last 14 days
-aws cloudwatch get-metric-statistics \
-  --namespace AWS/EC2 \
-  --metric-name CPUUtilization \
-  --dimensions Name=InstanceId,Value=i-xxx \
-  --start-time $(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%S) \
-  --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
-  --period 3600 \
-  --statistics Average Maximum \
-  --query 'Datapoints[*].[Timestamp,Average,Maximum]'
-```
-
-**Right Sizing Criteria**:
-```
-CPU avg < 5%, max < 30%  → Recommend downsizing instance
-CPU avg > 80%            → Recommend upsizing instance
-Memory utilization < 20% → Memory can be reduced
-```
-
----
-
-## Security Best Practices
-
-### 1. Principle of Least Privilege
-
-```json
-// Bad example: Excessive permissions
-{
-  "Effect": "Allow",
-  "Action": "ec2:*",
-  "Resource": "*"
-}
-
-// Good example: Only necessary permissions
-{
-  "Effect": "Allow",
-  "Action": [
-    "ec2:DescribeInstances",
-    "ec2:StartInstances",
-    "ec2:StopInstances"
-  ],
-  "Resource": "arn:aws:ec2:ap-northeast-2:xxx:instance/i-xxx"
-}
-```
-
-### 2. Enforce IMDSv2
-
-```bash
-# Require IMDSv2 for all new instances
-aws ec2 modify-instance-metadata-defaults \
-  --region ap-northeast-2 \
-  --http-tokens required
-```
-
-### 3. Enable EBS Encryption by Default
-
-```bash
-# Enable default encryption at region level
-aws ec2 enable-ebs-encryption-by-default --region ap-northeast-2
-
-# Set default KMS key
-aws ec2 modify-ebs-default-kms-key-id \
-  --kms-key-id arn:aws:kms:ap-northeast-2:xxx:key/xxx
-```
-
-### 4. Security Group Rules
-
-```yaml
-# Required Checks
-- [ ] Is SSH (22) port open to 0.0.0.0/0?
-- [ ] Is RDP (3389) port open to 0.0.0.0/0?
-- [ ] Are any unnecessary ports open?
-- [ ] Are security group cross-references being used?
-```
-
-### 5. Systems Manager (SSM)
-
-Use SSM Session Manager instead of SSH.
-
-```bash
-# Connect to instance via SSM (no SSH key required)
-aws ssm start-session --target i-xxx
-
-# Advantages:
-# - No need to open SSH port (22)
-# - IAM-based access control
-# - All sessions logged in CloudTrail
-# - Easy audit trail
-```
-
-### 6. VPC Flow Logs
-
-```bash
-# Enable VPC Flow Logs
-aws ec2 create-flow-logs \
-  --resource-type VPC \
-  --resource-ids vpc-xxx \
-  --traffic-type ALL \
-  --log-destination-type cloud-watch-logs \
-  --log-group-name /aws/vpc/flow-logs
-```
-
----
-
-## Monitoring
-
-### CloudWatch Basic Metrics
-
-EC2 provides the following metrics by default (5-minute intervals).
-
-| Metric | Description |
-|--------|------|
-| CPUUtilization | CPU utilization |
-| NetworkIn/Out | Network traffic |
-| DiskReadOps/WriteOps | Disk I/O operation count |
-| StatusCheckFailed | Status check failures |
-
-### CloudWatch Detailed Monitoring
-
-```bash
-# Enable detailed monitoring (1-minute intervals, additional cost)
-aws ec2 monitor-instances --instance-ids i-xxx
-```
-
-### CloudWatch Agent (Memory, Disk)
-
-**Memory and disk utilization are not included** in basic metrics. You must install the CloudWatch Agent.
-
-```bash
-# Install on Amazon Linux 2023
-sudo yum install amazon-cloudwatch-agent
-
-# Run configuration wizard
-sudo /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-config-wizard
-
-# Start the agent
-sudo systemctl start amazon-cloudwatch-agent
-```
-
-**Configuration File Example** (`/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json`):
-```json
-{
-  "metrics": {
-    "namespace": "CustomMetrics/EC2",
-    "metrics_collected": {
-      "mem": {
-        "measurement": ["mem_used_percent"],
-        "metrics_collection_interval": 60
-      },
-      "disk": {
-        "measurement": ["disk_used_percent"],
-        "resources": ["/"],
-        "metrics_collection_interval": 60
-      }
-    }
-  }
-}
-```
-
-### CloudWatch Alarms
-
-```bash
-# Alert when CPU exceeds 80%
-aws cloudwatch put-metric-alarm \
-  --alarm-name "High-CPU-i-xxx" \
-  --metric-name CPUUtilization \
-  --namespace AWS/EC2 \
-  --statistic Average \
-  --period 300 \
-  --threshold 80 \
-  --comparison-operator GreaterThanThreshold \
-  --dimensions Name=InstanceId,Value=i-xxx \
-  --evaluation-periods 2 \
-  --alarm-actions arn:aws:sns:ap-northeast-2:xxx:my-topic
-
-# Auto-recover on status check failure
-aws cloudwatch put-metric-alarm \
-  --alarm-name "Auto-Recover-i-xxx" \
-  --metric-name StatusCheckFailed_System \
-  --namespace AWS/EC2 \
-  --statistic Maximum \
-  --period 60 \
-  --threshold 1 \
-  --comparison-operator GreaterThanOrEqualToThreshold \
-  --dimensions Name=InstanceId,Value=i-xxx \
-  --evaluation-periods 2 \
-  --alarm-actions arn:aws:automate:ap-northeast-2:ec2:recover
-```
-
----
-
-## Troubleshooting
-
-### Unable to Connect to Instance
-
-```bash
-# 1. Check instance status
-aws ec2 describe-instance-status --instance-ids i-xxx
-
-# 2. Check system log
-aws ec2 get-console-output --instance-id i-xxx
-
-# 3. Check screenshot (GUI boot issues)
-aws ec2 get-console-screenshot --instance-id i-xxx
-
-# Checklist:
-# - [ ] Is the instance in running state?
-# - [ ] Does it have a public IP or Elastic IP?
-# - [ ] Is SSH (22) port open in the security group?
-# - [ ] Does the route table have an internet gateway?
-# - [ ] Is traffic allowed in the NACL?
-# - [ ] Is the SSH key correct?
-```
-
-### Disk Space Full
-
-```bash
-# 1. Check disk usage
 df -h
-
-# 2. Find large files
-sudo du -sh /* 2>/dev/null | sort -hr | head -20
-
-# 3. Clean up old logs
+df -i
+sudo lsof +L1
 sudo journalctl --vacuum-time=7d
-sudo find /var/log -type f -name "*.gz" -delete
-
-# 4. Clean package cache
-sudo yum clean all  # Amazon Linux
-sudo apt clean      # Ubuntu
-
-# 5. Expand EBS volume (if needed)
-aws ec2 modify-volume --volume-id vol-xxx --size 100
 ```
 
-### High CPU Utilization
+<strong>CPU, memory, OOM Killer, and listening sockets (inside host)</strong>
 
 ```bash
-# 1. Check processes using the most CPU
-top -b -n 1 | head -20
-
-# 2. Detailed per-process analysis
-pidstat -u 1 5
-
-# 3. Trace specific process
-strace -p <PID> -c
-
-# 4. For T series, check CPU credits
-aws cloudwatch get-metric-statistics \
-  --namespace AWS/EC2 \
-  --metric-name CPUCreditBalance \
-  --dimensions Name=InstanceId,Value=i-xxx \
-  --start-time $(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%S) \
-  --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
-  --period 300 \
-  --statistics Average
+ps aux --sort=-%cpu | head -n 10
+ps aux --sort=-%mem | head -n 10
+sudo dmesg -T | grep -i -E "oom|killed process"
+ss -tulpn
 ```
 
-### High Memory Utilization
+- `lsof +L1` identifies files unlinked from disk that still consume space because a running process holds an open file descriptor.
+- `aws ec2 get-console-output` is the fastest way to diagnose kernel panics or broken `/etc/fstab` mounts when both SSH and SSM fail.
 
-```bash
-# 1. Check memory usage
-free -h
-
-# 2. Memory usage by process
-ps aux --sort=-%mem | head -20
-
-# 3. Check OOM Killer logs
-dmesg | grep -i "out of memory"
-
-# 4. Check swap
-swapon --show
-```
-
-### Network Issues
-
-```bash
-# 1. Check connection status
-ss -tuln
-
-# 2. Check specific port listening
-ss -tuln | grep :8080
-
-# 3. Check packet loss
-ping -c 100 <target_ip>
-
-# 4. DNS check
-nslookup example.com
-dig example.com
-
-# 5. Routing check
-traceroute <target_ip>
-
-# 6. Check iptables rules
-sudo iptables -L -n
-```
+</details>
 
 ---
 
-## Production Checklist
+## Recap
 
-### Instance Selection
+Reliable, cost-efficient EC2 operations rest on six consistent defaults:
 
-- [ ] Analyze workload characteristics (CPU/Memory/I/O intensive)
-- [ ] Choose latest generation instances
-- [ ] Review Graviton compatibility
-- [ ] Start small with sizing
-
-### Security
-
-- [ ] Enforce IMDSv2
-- [ ] Enable EBS encryption by default
-- [ ] Least privilege security groups
-- [ ] Use SSM Session Manager instead of SSH
-- [ ] Enable VPC Flow Logs
-
-### Cost Optimization
-
-- [ ] Check Compute Optimizer recommendations
-- [ ] Use Spot instances for development/testing
-- [ ] Review Savings Plans for production
-- [ ] Perform regular Right Sizing
-
-### High Availability
-
-- [ ] Multi-AZ deployment
-- [ ] Configure Auto Scaling
-- [ ] Review placement groups
-- [ ] Set up auto-recovery alarms
-
-### Monitoring
-
-- [ ] Install CloudWatch Agent (memory, disk)
-- [ ] Set up alarms for key metrics
-- [ ] Auto-recovery on status check failures
+- **Architecture (§1)**: spread production across at least two AZs and standardize on Golden AMIs built from Amazon Linux 2023 or Ubuntu 24.04 LTS.
+- **Instance selection (§2)**: evaluate Graviton4 (`m8g`, `c8g`, `r8g`) first for ARM64-compatible services, and avoid T-series instances for sustained production CPU load.
+- **Storage & backup (§3)**: default to `gp3` with Region-wide EBS encryption, plus Recycle Bin and AWS Backup or DLM for automated recovery.
+- **Networking & scaling (§4–§5)**: keep instances in private subnets behind an ALB, managed by versioned Launch Templates and Multi-AZ Auto Scaling Groups with `ELB` health checks.
+- **Security & cost (§6)**: enforce IMDSv2, SSM Session Manager, and least-privilege IAM roles; right-size first, then apply Compute Savings Plans and diversified Spot capacity.
+- **Observability (§7)**: collect memory and disk metrics via CloudWatch Agent and keep console-log, `dmesg`, and `lsof` checks in your incident runbook.
 
 ---
 
-## Conclusion
+## Appendix
 
-EC2 is the most fundamental AWS service, but proper utilization requires deep understanding.
+### Glossary
 
-**Key Points**:
+| Term | Definition |
+|------|------------|
+| **AMI (Amazon Machine Image)** | Template containing OS root volume snapshot, launch permissions, and block device mappings |
+| **AZ ID** | Physical Availability Zone identifier (`apne2-az1`) consistent across all AWS accounts, unlike logical AZ names |
+| **EBS (Elastic Block Store)** | Persistent network-attached block storage that survives instance stops |
+| **ENA (Elastic Network Adapter)** | Nitro-era network interface supporting up to 100–200 Gbps bandwidth |
+| **IMDSv2** | Session-token-authenticated Instance Metadata Service protecting against SSRF credential theft |
+| **Nitro System** | AWS hardware-offloaded virtualization platform delivering near-bare-metal compute, storage, and network performance |
+| **SSM Session Manager** | Managed shell access over IAM and HTTPS without open SSH ports, public IPs, or static keys |
 
-1. **Instance Selection**: Choose the right family for your workload, leverage latest generations and Graviton
-2. **Storage**: Default to gp3, choose io2 or instance storage based on workload
-3. **Networking**: VPC design, least-privilege security groups, placement group utilization
-4. **Auto Scaling**: Default to Target Tracking, consider Predictive Scaling and Warm Pool
-5. **Cost Optimization**: Combine Spot + Savings Plans, perform regular Right Sizing
-6. **Security**: IMDSv2, EBS encryption, SSM Session Manager
-7. **Monitoring**: Collect memory/disk with CloudWatch Agent, automate alarms
+### Related Guides and Official References
 
----
-
-## References
-
-- [AWS EC2 Official Documentation](https://docs.aws.amazon.com/ec2/)
-- [EC2 Instance Types](https://aws.amazon.com/ec2/instance-types/)
-- [AWS Graviton](https://aws.amazon.com/ec2/graviton/)
-- [EC2 Auto Scaling](https://docs.aws.amazon.com/autoscaling/ec2/userguide/)
-- [AWS Compute Optimizer](https://aws.amazon.com/compute-optimizer/)
-- [EC2 Pricing](https://aws.amazon.com/ec2/pricing/)
-- [AWS Well-Architected Framework](https://aws.amazon.com/architecture/well-architected/)
+- [AWS Private EC2 Deployment Guide Part 1](/en/blog/aws-private-ec2-guide-1) — private subnet placement and outbound networking
+- [AWS VPC & Edge Routing Guide Part 0](/en/blog/aws-vpc-edge-routing-guide-0) — VPC routing and edge traffic architecture
+- [AWS Bastion Host Guide](/en/blog/aws-bastion-host-guide) — comparing traditional bastions with SSM Session Manager
+- [AWS CLI Resource Management Guide](/en/blog/aws-cli-resource-guide) — querying and automating EC2, EBS, and VPC resources
+- [AWS Database Selection Guide](/en/blog/aws-database-selection-guide) — choosing between self-hosted EC2 databases and RDS, Aurora, or DynamoDB
+- [AWS EC2 Documentation](https://docs.aws.amazon.com/ec2/)
+- [AWS EC2 Instance Types](https://aws.amazon.com/ec2/instance-types/)
+- [Amazon EBS Volume Types](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-volume-types.html)
+- [AWS Compute Optimizer Documentation](https://docs.aws.amazon.com/compute-optimizer/)
