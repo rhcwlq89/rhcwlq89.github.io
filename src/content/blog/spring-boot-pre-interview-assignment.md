@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 종합 과제: 마켓플레이스 REST API — Spring Boot 4 · Kotlin 2.3"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 1~7편의 모든 패턴을 종합 적용하는 실전 과제. 회원·상품·주문 3대 도메인의 REST API를 7일간 구현하면서 4계층 책임 분리·JPA·테스트·N+1 최적화·JWT 인증·Docker 배포·이벤트 기반 알림까지 한 번에 검증한다. 싱글 모듈(Option A)과 멀티 모듈(Option B-1 정석 DIP·Option B-2 간소화) 중 선택, 기본 70점 + 가산 35점 평가 기준 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 capstone."
 pubDate: 2026-01-23T10:00:00+09:00
-updatedDate: 2026-12-15T00:26:00+09:00
+updatedDate: 2026-12-17T03:10:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -17,9 +17,9 @@ heroImage: "../../assets/SpringBootPreInterviewAssignment.png"
 
 "스프링 사전과제, 7일 동안 어디까지 해야 잘했다고 할까?"
 
-1편부터 7편까지 평가자가 보는 영역을 한 편씩 풀었다. 그러나 실제 과제는 각 편이 독립적으로 출제되지 않는다. <strong>한 번의 REST API 구현 안에 4계층 책임 분리·JPA 매핑·테스트·N+1 최적화·JWT 인증·Docker 배포·이벤트 알림이 모두 섞여 있다.</strong> 그래서 시리즈를 마치는 마지막 글로 종합 과제를 둔다.
+1편부터 7편까지 평가자가 보는 영역을 한 편씩 풀었다. 그러나 실제 과제는 각 편을 따로 떼어 출제하지 않는다. <strong>한 번의 REST API 구현 안에 4계층 책임 분리·JPA 매핑·테스트·N+1 최적화·JWT 인증·Docker 배포·이벤트 알림이 모두 섞여 있다.</strong> 그래서 시리즈를 마치는 마지막 글로 종합 과제를 둔다.
 
-이 글은 시리즈 capstone이자 사양서다. 가상의 온라인 마켓플레이스 REST API를 7일 안에 구현하는 과제로, 회원·상품·주문 3대 도메인을 다룬다. 1~7편에서 다룬 패턴이 어디에 적용되는지 함께 적어 두었다. 평가자가 README와 코드를 어떻게 읽는지 시뮬레이션해 본다는 마음으로 풀면 된다.
+이 글은 시리즈 종합편이자 사양서다. 가상의 온라인 마켓플레이스 REST API를 7일 안에 구현하는 과제로, 회원·상품·주문 3대 도메인을 다룬다. 1~7편에서 다룬 패턴이 어디에 들어가는지 함께 적어 두었으니, 평가자가 README와 코드를 어떻게 읽는지 시뮬레이션해 본다는 마음으로 풀어본다.
 
 대상 독자는 1~7편을 한 번 훑어본 주니어 백엔드 개발자다. 모든 항목을 다 구현할 필요는 없다 — 필수 구현으로 70점을 채운 뒤 가산점 35점에서 선택과 집중을 하는 것이 현실적인 전략이다. README에 "왜 이 구조를 골랐는지" 한 단락만 명확하게 적어도 다른 제출자와 격차가 벌어진다.
 
@@ -50,7 +50,7 @@ heroImage: "../../assets/SpringBootPreInterviewAssignment.png"
 
 ### 1.1 무엇을 만들어야 하는가
 
-온라인 마켓플레이스의 백엔드 API를 구현한다. 판매자는 상품을 등록하고, 구매자는 상품을 검색해 주문할 수 있다. 알림은 비동기로 처리되고, 인기 상품은 캐싱된다 — 실제 서비스의 핵심 흐름이 그대로 들어가 있다.
+온라인 마켓플레이스의 백엔드 API를 구현한다. 판매자는 상품을 등록하고, 구매자는 상품을 검색해 주문한다. 알림은 비동기로 처리하고 인기 상품은 캐시에 올린다 — 실제 서비스의 핵심 흐름을 그대로 담았다.
 
 ```mermaid
 flowchart TB
@@ -84,9 +84,12 @@ flowchart TB
     P7 --> Cache
 ```
 
-각 편의 패턴이 어디에 들어가는지 위 다이어그램으로 한눈에 보인다. 구현하는 동안 막히는 영역이 있으면 해당 편으로 돌아가 다시 읽고 와도 된다.
+각 편의 패턴이 어디에 들어가는지 위 다이어그램으로 한눈에 보인다. 구현 도중 막히는 영역이 있으면 해당 편으로 돌아가 다시 확인한다.
 
-> <strong>참고 — Spring Boot 4 + Kotlin 2.3 셋업</strong>: 본 과제는 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이다. `kotlin-spring`과 `kotlin-jpa` 플러그인, `build.gradle.kts`의 `kotlin("plugin.spring") version "2.3"` 같은 셋업은 1편 1.1절에서 다뤘으므로 그쪽을 참고. Kotlin 2.x는 백워드 호환이라 2.0~2.3 어느 버전이든 같은 코드가 작동한다. Lombok은 이 환경에서 쓰지 않는다.
+> <strong>참고 — Spring Boot 4 + Kotlin 2.3 셋업</strong>:
+> 본 과제는 <strong>Spring Boot 4 + Kotlin 2.3</strong> 기준이며 Lombok은 쓰지 않는다.
+> `kotlin-spring`·`kotlin-jpa` 플러그인 셋업은 1편 1.1절을 참고한다.
+> Kotlin 2.x는 하위 호환이므로 2.0~2.3 어느 버전에서도 같은 코드가 작동한다.
 
 ### 1.2 제출 기한과 기술 스택
 
@@ -127,7 +130,7 @@ flowchart TB
 
 - 구매자: 주문 생성·취소·내역 조회
 - 판매자: 본인 상품 주문 확인, 배송 상태 변경
-- 주문 상태 전이: `PENDING` → `CONFIRMED` → `SHIPPED` → `DELIVERED`
+- 주문 상태 전이 순서: `PENDING`, `CONFIRMED`, `SHIPPED`, `DELIVERED` 순으로 진행
 - 주문 취소는 `PENDING`·`CONFIRMED` 상태에서만 가능
 
 ### 2.5 알림
@@ -273,9 +276,9 @@ GET /api/v1/products?keyword=노트북&categoryId=1&minPrice=100000&maxPrice=200
 
 ### 5.1 프로젝트 구조 선택
 
-싱글 모듈 또는 멀티 모듈 중 하나를 골라 일관되게 적용한다. <strong>선택 자체보다 README에 "왜 이걸 골랐는지" 한 단락 명시하는 것이 점수에 직결</strong>된다.
+싱글 모듈 또는 멀티 모듈 중 하나를 골라 일관되게 적용한다. <strong>선택 자체보다 README에 "왜 이걸 골랐는지" 한 단락 명시하는 일이 점수를 좌우한다.</strong>
 
-#### Option A: 싱글 모듈 (권장)
+<strong>Option A: 싱글 모듈 (권장)</strong>
 
 ```
 marketplace/
@@ -288,7 +291,7 @@ marketplace/
     └── config/
 ```
 
-#### Option B: 멀티 모듈 (도전)
+<strong>Option B: 멀티 모듈 (도전)</strong>
 
 두 가지 변형 중 선택 가능 (7편 6절 참고).
 
@@ -345,19 +348,20 @@ flowchart TB
 
 > <strong>구조 선택 기준 (실무 관점)</strong>:
 > - 실행 앱이 API 1개뿐인 사전과제 규모에서는 <strong>Option A(싱글 모듈 + 도메인별 패키지 경계)</strong>로 시작하는 편이 실용적이다.
-> - 멀티 모듈(B-1 또는 B-2)을 선택했다면 선택한 변형을 일관되게 유지하고 `domain → infra` 의존을 금지한다. README에 "API 1개 규모라 싱글 모듈로 시작했고, 추후 Batch/Admin이 분리되면 멀티 모듈로 확장한다"처럼 판단 근거를 적으면 가점이다.
+> - 멀티 모듈(B-1 또는 B-2)을 선택했다면 선택한 변형을 일관되게 유지하고 `domain`이 `infra`에 의존하는 구조를 금지한다.
+> - README에 "API 1개 규모라 싱글 모듈로 시작했고, 추후 Batch·Admin이 분리되면 멀티 모듈로 확장한다"처럼 판단 근거를 적으면 가점이다.
 
 ### 5.2 필수 구현
 
 | 항목 | 설명 |
 |------|------|
 | <strong>계층 분리</strong> | Controller → Service → Repository, DTO/Command 분리 (1편 2~4절) |
-| <strong>예외 처리</strong> | GlobalExceptionHandler, 커스텀 예외, 일관된 에러 응답 (1편 5절) |
-| <strong>Validation</strong> | Request DTO에 Bean Validation 적용 (1편 2.2절) |
-| <strong>트랜잭션</strong> | Service 계층 트랜잭션 관리, readOnly 분리 (1편 3.2절) |
+| <strong>예외 처리</strong> | GlobalExceptionHandler, 커스텀 예외, 일관된 에러 응답 (1편 6절) |
+| <strong>Validation</strong> | Request DTO에 Bean Validation 적용 (1편 2.5절) |
+| <strong>트랜잭션</strong> | Service 계층 트랜잭션 관리, readOnly 분리 (1편 3.1절) |
 | <strong>테스트</strong> | Controller·Service·Repository 테스트 (각 1개 이상, 2편 3~5절) |
 | <strong>API 문서</strong> | Swagger 또는 REST Docs (3편 1절) |
-| <strong>Docker</strong> | Dockerfile + docker-compose.yml (App + MySQL, 6편 1~2절) |
+| <strong>Docker</strong> | Dockerfile + compose.yaml (App + MySQL, 6편 1~2절) |
 | <strong>README</strong> | 실행 방법, 기술 선택 이유, API 문서 링크 |
 
 ### 5.3 선택 구현 (가산점)
@@ -534,22 +538,22 @@ docker compose up -d
 - [ ] Swagger UI 또는 REST Docs 접근 가능
 - [ ] 테스트 전체 통과
 - [ ] README.md 작성 완료
-- [ ] `.env`, 시크릿 키 등 민감 정보 제외
-- [ ] 불필요한 파일 (`.idea`, `.DS_Store` 등) 제외
+- [ ] `.env`와 시크릿 키 같은 민감 정보 제외
+- [ ] 불필요한 IDE·OS 파일(`.idea`, `.DS_Store`) 제외
 
-> <strong>질문</strong>: 과제 진행 중 질문은 이메일로 문의. 요구사항 해석이 모호한 경우 합리적으로 판단해 구현하고 README에 명시한다.
+> <strong>질문</strong>: 과제 진행 중 질문은 이메일로 문의한다. 요구사항 해석이 모호하면 합리적으로 판단해 구현하고 README에 근거를 명시한다.
 
 ---
 
 ## 정리
 
-- <strong>1~7편이 한 프로젝트 안에서 만난다</strong> — 4계층(1편)·JPA와 테스트(2편)·문서·로깅(3편)·N+1 최적화(4편)·JWT(5편)·Docker(6편)·이벤트·멀티 모듈(7편)이 모두 같은 마켓플레이스에 들어간다. 막히는 영역은 해당 편으로 돌아가 다시 읽으면 된다.
-- <strong>구조 선택은 README가 말해 준다</strong> — 싱글 모듈을 골랐든 멀티 모듈을 골랐든, 선택 이유를 README에 한 단락 적는 것 자체가 평가 요소다. "왜 이걸 골랐는가"가 비면 평가자는 코드를 읽기 시작하기 전에 이미 감점한다.
-- <strong>기본 70점이 가산점보다 무겁다</strong> — 가산점 35점 다 챙기는 것보다 빌드 실패(-20)·README 부실(-10)·비밀번호 평문(-10)을 피하는 것이 점수에 직결된다. 기본부터 단단히.
-- <strong>Spring Boot 4 + Kotlin 2.3 default</strong> — Lombok 없이 Kotlin primary constructor·`val`/`var`만으로 풀이된다. data class·scope function·`when` 표현식이 코드량을 자연스럽게 줄여 준다.
-- <strong>7일은 짧다</strong> — 부록의 구현 순서 추천을 참고해 매일 끝낼 단위를 정하면 막판에 몰리지 않는다. 마지막 하루는 README와 빌드 검증에 통째로 쓰는 것이 안전하다.
+- <strong>1~7편이 한 프로젝트 안에서 만난다</strong> — 4계층(1편), JPA와 테스트(2편), 문서·로깅(3편), N+1 최적화(4편), JWT(5편), Docker(6편), 이벤트·멀티 모듈(7편)이 모두 한 마켓플레이스에 들어간다. 막히는 영역은 해당 편으로 돌아가 다시 확인한다.
+- <strong>구조 선택은 README가 말해 준다</strong> — 싱글 모듈을 골랐든 멀티 모듈을 골랐든, 선택 이유를 README에 한 단락 적는 것 자체가 평가 요소다. "왜 이걸 골랐는가"가 비면 평가자는 코드를 읽기 전에 이미 감점한다.
+- <strong>기본 70점이 가산점보다 무겁다</strong> — 가산점 35점을 다 챙기는 것보다 빌드 실패(-20), README 부실(-10), 비밀번호 평문(-10)을 피하는 일이 점수를 좌우한다. 기본부터 단단히 채운다.
+- <strong>Spring Boot 4 + Kotlin 2.3 기본</strong> — Lombok 없이 Kotlin primary constructor와 `val`/`var`만으로 간결하게 작성한다. data class, scope function, `when` 표현식이 보일러플레이트를 자연스럽게 줄인다.
+- <strong>7일은 짧다</strong> — 부록의 구현 순서 추천을 참고해 매일 끝낼 단위를 정하면 막판에 몰리지 않는다. 마지막 하루는 README와 빌드 검증에 통째로 쓰는 편이 안전하다.
 
-이 글로 스프링 사전과제 가이드 시리즈가 마무리된다. 1편의 Controller 한 줄부터 종합 과제의 마켓플레이스 전체까지, 평가자가 보는 영역을 모두 한 번씩 거쳤다.
+이 글로 스프링 사전과제 가이드 시리즈를 마무리한다. 1편의 Controller 한 줄부터 종합 과제의 마켓플레이스 전체까지, 평가자가 보는 영역을 모두 한 번씩 거쳤다.
 이 마켓플레이스의 주문·정산 데이터를 배치로 처리하는 다음 단계가 궁금하다면 [Spring Batch 6 가이드 1편](/blog/spring-batch-6-guide-1)으로 이어서 볼 수 있다. Good Luck!
 
 👉 [구현 코드 보러가기](https://github.com/rhcwlq89/marketplace)

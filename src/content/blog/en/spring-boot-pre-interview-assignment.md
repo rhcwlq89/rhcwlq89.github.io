@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Comprehensive Assignment: Marketplace REST API — Spring Boot 4 · Kotlin 2.3"
 description: "On Spring Boot 4 with Kotlin 2.3, a hands-on assignment that lands every pattern from Parts 1–7 in a single project. Build a marketplace REST API in seven days covering member/product/order domains, JWT auth, file uploads, search and pagination, caching, async notifications, and Docker deployment. Pick a single-module (Option A) or multi-module structure (Option B-1 strict DIP or Option B-2 simplified), targeting 70 base points + 35 bonus — written in Kotlin with primary constructors and val/var, no Lombok."
 pubDate: "2026-01-23T10:00:00+09:00"
-updatedDate: "2026-12-15T00:26:00+09:00"
+updatedDate: "2026-12-17T03:10:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "REST API", "Backend", "Interview", "Assignment"]
 heroImage: "../../../assets/SpringBootPreInterviewAssignment.png"
@@ -122,7 +122,7 @@ The diagram shows where each part's patterns land. If you get stuck in one area 
 
 - Buyer: create order, cancel order, view order history
 - Seller: view orders for own products, update shipping status
-- Order status transitions: `PENDING` → `CONFIRMED` → `SHIPPED` → `DELIVERED`
+- Order status transition sequence: `PENDING`, `CONFIRMED`, `SHIPPED`, then `DELIVERED`
 - Cancellation is only allowed in `PENDING` or `CONFIRMED`
 
 ### 2.5 Notifications
@@ -270,7 +270,7 @@ Processing rules:
 
 Pick single-module or multi-module and apply it consistently. <strong>The choice itself matters less than naming the reason in the README</strong> — that one paragraph is the difference between "uncertain" and "deliberate" in the reviewer's notes.
 
-#### Option A: single module (recommended)
+<strong>Option A: single module (recommended)</strong>
 
 ```
 marketplace/
@@ -283,7 +283,7 @@ marketplace/
     └── config/
 ```
 
-#### Option B: multi-module (challenge)
+<strong>Option B: multi-module (challenge)</strong>
 
 Two variants exist (see Part 7 §6).
 
@@ -340,19 +340,19 @@ flowchart TB
 
 > <strong>Practical structure guidance</strong>:
 > - For a single-app pre-interview API, starting with <strong>Option A (single module + clean domain package boundaries)</strong> is the pragmatic industry default.
-> - If you pick multi-module (B-1 or B-2), stay consistent and forbid `domain → infra` dependencies. Explaining your trade-off in the README ("single module for one deployable API; ready to extract modules once Batch/Admin apps appear") scores well.
+> - If you pick multi-module (B-1 or B-2), stay consistent and forbid `domain` depending on `infra`. Explaining your trade-off in the README ("single module for one deployable API; ready to extract modules once Batch/Admin apps appear") scores well.
 
 ### 5.2 Required implementation
 
 | Item | Description |
 |------|-------------|
 | <strong>Layer separation</strong> | Controller → Service → Repository, DTO/Command split (Part 1 §2–§4) |
-| <strong>Exception handling</strong> | GlobalExceptionHandler, custom exceptions, consistent error response (Part 1 §5) |
-| <strong>Validation</strong> | Bean Validation on Request DTOs (Part 1 §2.2) |
-| <strong>Transactions</strong> | Service-layer transaction management, `readOnly` split (Part 1 §3.2) |
+| <strong>Exception handling</strong> | GlobalExceptionHandler, custom exceptions, consistent error response (Part 1 §6) |
+| <strong>Validation</strong> | Bean Validation on Request DTOs (Part 1 §2.5) |
+| <strong>Transactions</strong> | Service-layer transaction management, `readOnly` split (Part 1 §3.1) |
 | <strong>Testing</strong> | Controller, Service, Repository tests (at least one each, Part 2 §3–§5) |
 | <strong>API documentation</strong> | Swagger or REST Docs (Part 3 §1) |
-| <strong>Docker</strong> | Dockerfile + docker-compose.yml (App + MySQL, Part 6 §1–§2) |
+| <strong>Docker</strong> | Dockerfile + compose.yaml (App + MySQL, Part 6 §1–§2) |
 | <strong>README</strong> | How to run, tech stack rationale, link to API docs |
 
 ### 5.3 Optional implementation (bonus)
