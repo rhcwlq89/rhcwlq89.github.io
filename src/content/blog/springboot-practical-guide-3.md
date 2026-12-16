@@ -2,7 +2,7 @@
 title: "스프링부트 실무 가이드 3편: 이벤트 드리븐 아키텍처"
 description: "Kafka 4.0(KRaft), Transactional Outbox, SKIP LOCKED, 멱등 Consumer, @RetryableTopic DLT, Amazon MSK·SQS/SNS·Datadog 실무 전략까지 정리하는 이벤트 드리븐 가이드"
 pubDate: 2026-01-25T12:00:00+09:00
-updatedDate: 2026-12-17T03:25:00+09:00
+updatedDate: 2026-12-17T04:12:00+09:00
 tags:
   - Spring Boot
   - Kafka
@@ -328,54 +328,70 @@ class OutboxPublisher(
 
 ## 6. 중복 발행과 멱등 Consumer
 
-### 6.1 중복 발행이 불가피한 이유
+### 6.1 멱등 Consumer 개념과 중복이 불가피한 이유
 
-- Kafka 브로커에 메시지를 저장한 직후, `status = PROCESSED` DB 커밋 전에 앱이 크래시한다.
-- 브로커 저장 후 응답을 돌려받는 중 네트워크 타임아웃이 나면 Producer가 재시도한다.
-- Consumer가 로직을 끝낸 뒤 오프셋 커밋 직전에 리밸런싱이나 Pod 종료가 일어난다.
+<strong>멱등(Idempotent)</strong>은 같은 메시지를 1번 처리하든 10번 처리하든 결과가 똑같은 성질이다.
+주문 서비스가 포인트 서비스에 *"주문 #1001 완료, 1,000포인트 적립(송장 번호 `event_id = evt-999`)"* 메시지를 보냈는데 네트워크 흔들림으로 똑같은 메시지가 2장 도착했다고 가정하자.
+일반 Consumer는 2,000원을 이중 적립하지만, <strong>멱등 Consumer</strong>는 처리 장부(`processed_events`)에 `evt-999`를 기록해 두 번째 메시지를 조용히 무시하고 정확히 1,000원만 적립한다.
 
-### 6.2 안전한 멱등 Consumer 구현 (PK 선점 INSERT + `@Transactional`)
+네트워크로 떨어진 두 시스템 사이에서는 "작업 완료"와 "완료 보고" 사이에 찰나의 틈이 무조건 생기므로 중복을 0으로 막기 어렵다.
 
-`if (existsById)` 후 비즈니스 로직을 실행하고 `save()`하는 방식은 **Check-Then-Act 경쟁 조건**에 취약하다. 반드시 **`processed_events(event_id PRIMARY KEY)` 선점 INSERT**를 비즈니스 로직과 같은 DB 트랜잭션으로 묶는다.
+- **Outbox에서 Kafka 사이**: Kafka 브로커에 메시지를 저장한 직후, `status = PROCESSED` DB 커밋 전에 앱이 크래시하면 재기동 후 재발행한다.
+- **네트워크 타임아웃**: 브로커 저장 후 ACK 응답이 돌아오다 끊기면 Producer가 실패로 판단해 재시도한다.
+- **Consumer 커밋 직전 장애**: 포인트 적립 DB 커밋은 끝냈는데 Kafka 오프셋 커밋 직전에 Pod가 죽거나 리밸런싱이 일어나면 다른 Pod가 같은 메시지를 다시 읽는다.
+
+### 6.2 안전한 멱등 Consumer 구현 (PK 선점 INSERT + 동일 `@Transactional`)
+
+`if (existsById)`로 조회한 뒤 비즈니스 로직을 실행하고 `save()`하는 방식은 **Check-Then-Act 경쟁 조건**에 깨진다.
+동일 메시지가 동시에 2개 들어오면 두 스레드 모두 "장부에 없음"을 읽고 통과해 포인트를 이중 적립한다.
+
+또한 장부 기록과 업무 로직을 별도 트랜잭션으로 나누면, 한쪽만 실패했을 때 영구 누락이나 이중 적립이 터진다.
+반드시 **PK/UNIQUE 선점 INSERT**와 **업무 DB 변경**을 하나의 `@Transactional` 안에 묶는다.
 
 ```kotlin
-@Entity
-@Table(name = "processed_events")
-class ProcessedEvent(
-    @Id
-    @Column(name = "event_id", length = 36)
-    val eventId: String,
-    val processedAt: Instant = Instant.now()
-)
+interface ProcessedEventRepository : JpaRepository<ProcessedEvent, String> {
+
+    @Modifying
+    @Query(
+        value = "INSERT INTO processed_events (event_id, processed_at) VALUES (:eventId, NOW()) ON CONFLICT (event_id) DO NOTHING",
+        nativeQuery = true
+    )
+    fun tryClaim(eventId: String): Int
+}
 ```
 
 ```kotlin
 @Service
-class OrderEventProcessor(
+class PointEventProcessor(
     private val processedEventRepository: ProcessedEventRepository,
-    private val emailService: EmailService
+    private val pointLedgerRepository: PointLedgerRepository
 ) {
     @Transactional
     fun processOrderCreated(event: OrderCreatedEvent) {
-        try {
-            processedEventRepository.saveAndFlush(ProcessedEvent(eventId = event.eventId))
-        } catch (ex: DataIntegrityViolationException) {
+        val claimed = processedEventRepository.tryClaim(event.eventId)
+        if (claimed == 0) {
             return
         }
 
-        emailService.sendOrderConfirmation(event.orderId, event.buyerId)
+        pointLedgerRepository.credit(event.buyerId, event.orderId, event.rewardPoints)
     }
 }
 ```
 
-### 6.3 멱등성 설계 원칙 요약
+- MySQL에서는 `INSERT IGNORE INTO processed_events (event_id, processed_at) VALUES (:eventId, NOW())`를 쓴다.
+- `@Transactional` 안에서 `saveAndFlush()` 예외를 `catch`하면 PostgreSQL이 트랜잭션을 rollback-only로 표시해 `UnexpectedRollbackException`이 터진다.
+  영향 행 수(`0` 또는 `1`)를 돌려주는 선점 쿼리가 훨씬 안전하다.
+- 중간에 `pointLedgerRepository.credit(...)`가 실패하면 `processed_events` INSERT도 함께 롤백하므로 재시도 시 깔끔하게 1회만 처리한다.
 
-| 원칙 | 설명 | 예시 |
-|------|------|------|
-| **고유 이벤트 ID** | 모든 이벤트에 UUID 부여 | `eventId` PK 선점 INSERT |
-| **자연 비즈니스 키** | 도메인 유니크 제약 병행 | `UNIQUE(order_id, email_type)` |
-| **상태 전이 멱등화** | N번 실행해도 최종 상태 동일 | `UPDATE ... SET status = 'SENT' WHERE id = ?` |
-| **증감 연산 주의** | 단순 `+100` 대신 이벤트 ID 이력 테이블과 결합 | `point_ledger(event_id UNIQUE)` |
+### 6.3 자연 키 · 외부 API · 장부 보관 주기 (실무 확장)
+
+| 원칙 | 설명 | 실무 적용 예시 |
+|------|------|---------------|
+| **고유 이벤트 ID 선점** | 모든 이벤트에 UUID 부여 후 PK 선점 | `processed_events(event_id PRIMARY KEY)` |
+| **자연 비즈니스 키** | 도메인 테이블 자체에 유니크 제약이 있으면 별도 장부 생략 가능 | `point_ledger`에 `UNIQUE(order_id, reason)` |
+| **외부 HTTP · 결제 API** | DB 트랜잭션 밖에서 호출하고 `event_id`를 `Idempotency-Key` 헤더로 전달 | 토스페이먼츠·Stripe 결제 요청 헤더 |
+| **알림 · 메일 발송** | 완벽한 외부 멱등이 불가능하면 누락 vs 중복 중 손실이 적은 쪽 선택 | 중복 허용 시 발송 후 기록, 금지 시 선점 커밋 후 발송 |
+| **장부 테이블 보관 주기** | 테이블 무한 비대화 방지 | Kafka 보관 기간(예: 7일)보다 넉넉한 30일 후 배치·파티션 삭제 |
 
 ---
 

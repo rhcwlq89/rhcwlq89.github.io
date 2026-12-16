@@ -2,7 +2,7 @@
 title: "Spring Boot Practical Guide Part 3: Event-Driven Architecture"
 description: "Building a production-grade event pipeline with Spring Boot 4, Apache Kafka 4.0 (KRaft), Transactional Outbox (SKIP LOCKED), idempotent consumers, @RetryableTopic DLT, and AWS/Datadog alternatives"
 pubDate: "2026-01-25T12:00:00+09:00"
-updatedDate: "2026-12-17T03:25:00+09:00"
+updatedDate: "2026-12-17T04:12:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kafka", "Event-Driven", "Outbox", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide3.png"
@@ -290,45 +290,66 @@ class OutboxPublisher(
 
 ## 6. Duplicate Delivery and Idempotent Consumers
 
-### 6.1 Why Duplicates Are Inevitable
+### 6.1 Concept and Why Duplicates Are Inevitable
 
-- App crashes after Kafka ACKs the message but before `status = PROCESSED` commits to DB
-- Network timeout during broker response causes producer retries
-- Consumer finishes work and crashes right before committing its Kafka offset
+**Idempotency** means applying the same message once or ten times yields the exact same final state.
+Think of `event_id` as a shipping tracking number logged in a ledger (`processed_events`): if the same *"credit 1,000 points for order #1001 (`evt-999`)"* event arrives twice, an idempotent consumer sees `evt-999` already recorded, quietly drops the duplicate, and credits exactly 1,000 points.
 
-### 6.2 Race-Free Idempotent Consumer (PK Preemptive Insert + `@Transactional`)
+Duplicates happen because a failure window always exists between finishing work and recording completion across distributed boundaries:
 
-Checking `existsById()` before running business logic suffers from a Check-Then-Act race under concurrent redelivery. Instead, **insert into `processed_events(event_id PRIMARY KEY)` first** inside the same DB transaction:
+- **Outbox to Kafka**: app crashes after Kafka persists the message but before `status = PROCESSED` commits in the DB.
+- **Network timeout**: broker saves the record, ACK drops on the wire, and the producer retries.
+- **Consumer crash before offset commit**: DB transaction commits points, then the pod restarts or rebalances before committing the Kafka offset, causing another consumer to re-read the record.
+
+### 6.2 Race-Free Idempotent Consumer (Atomic PK Claim + Same `@Transactional`)
+
+Checking `existsById()` before writing fails under a Check-Then-Act race when two identical deliveries arrive concurrently. Splitting the ledger insert and domain mutation into separate transactions risks either permanent drops or double credits.
+
+Bind an atomic **PK/UNIQUE claim insert** and the **business DB mutation** inside one `@Transactional` boundary:
 
 ```kotlin
-@Entity
-@Table(name = "processed_events")
-class ProcessedEvent(
-    @Id
-    @Column(name = "event_id", length = 36)
-    val eventId: String,
-    val processedAt: Instant = Instant.now()
-)
+interface ProcessedEventRepository : JpaRepository<ProcessedEvent, String> {
+
+    @Modifying
+    @Query(
+        value = "INSERT INTO processed_events (event_id, processed_at) VALUES (:eventId, NOW()) ON CONFLICT (event_id) DO NOTHING",
+        nativeQuery = true
+    )
+    fun tryClaim(eventId: String): Int
+}
 ```
 
 ```kotlin
 @Service
-class OrderEventProcessor(
+class PointEventProcessor(
     private val processedEventRepository: ProcessedEventRepository,
-    private val emailService: EmailService
+    private val pointLedgerRepository: PointLedgerRepository
 ) {
     @Transactional
     fun processOrderCreated(event: OrderCreatedEvent) {
-        try {
-            processedEventRepository.saveAndFlush(ProcessedEvent(eventId = event.eventId))
-        } catch (ex: DataIntegrityViolationException) {
+        val claimed = processedEventRepository.tryClaim(event.eventId)
+        if (claimed == 0) {
             return
         }
 
-        emailService.sendOrderConfirmation(event.orderId, event.buyerId)
+        pointLedgerRepository.credit(event.buyerId, event.orderId, event.rewardPoints)
     }
 }
 ```
+
+- On MySQL, use `INSERT IGNORE INTO processed_events (event_id, processed_at) VALUES (:eventId, NOW())`.
+- Returning affected row count (`0` or `1`) avoids catching `DataIntegrityViolationException` inside `@Transactional`, which marks PostgreSQL transactions rollback-only and triggers `UnexpectedRollbackException`.
+- If `pointLedgerRepository.credit(...)` throws, the ledger claim rolls back atomically so retries execute cleanly once.
+
+### 6.3 Production Extensions: Natural Keys, External APIs, and Retention
+
+| Pattern | Guidance | Example |
+|---------|----------|---------|
+| **Event-ID claim table** | Stamp every event with a UUID and claim PK atomically | `processed_events(event_id PRIMARY KEY)` |
+| **Natural business key** | Skip a separate table when a domain unique constraint already fits | `UNIQUE(order_id, reason)` on `point_ledger` |
+| **External HTTP / payments** | Call outside `@Transactional` and pass `event_id` via `Idempotency-Key` header | Stripe / Toss Payments APIs |
+| **Emails / push notifications** | Pick at-least-once (send then record) vs. at-most-once (claim-commit then send) by business risk | Marketing vs. billing receipts |
+| **Ledger retention** | Prune old rows so `processed_events` never grows unbounded | Keep 30 days (> 7-day Kafka topic retention) via batch or partition drop |
 
 ---
 
