@@ -2,42 +2,46 @@
 title: "스프링부트 실무 가이드 6편: 옵저버빌리티 (Metrics · Traces · Health)"
 description: "Spring Boot 4 Micrometer @Observed, OpenTelemetry(OTLP), 정확한 PromQL 히스토그램, 안전한 K8s Liveness/Readiness Probe, LGTM vs Datadog·AWS CloudWatch/X-Ray 실무 가이드"
 pubDate: 2026-01-25T15:00:00+09:00
-tags: ["Spring Boot", "Observability", "OpenTelemetry", "Prometheus", "Grafana", "Datadog", "Backend", "실무가이드"]
+updatedDate: 2026-12-17T03:40:00+09:00
+tags:
+  - Spring Boot
+  - Observability
+  - OpenTelemetry
+  - Prometheus
+  - Grafana
+  - Datadog
+  - Backend
+  - 실무가이드
 heroImage: "../../assets/SpringBootPracticalGuide6.png"
----
-
-## 시리즈 네비게이션
-
-| 이전 | 현재 | 다음 |
-|:---:|:---:|:---:|
-| [5편: DB 최적화](/blog/springboot-practical-guide-5) | **6편: 옵저버빌리티** | [7편: 로깅 전략](/blog/springboot-practical-guide-7) |
-
 ---
 
 ## 서론
 
-아무리 튼튼하게 설계한 서비스도 운영 중에는 반드시 예기치 못한 장애를 만난다. 실무 역량의 차이는 **"장애가 났을 때 몇 시간 헤매는가, 5분 만에 원인을 찍어내는가"**에서 갈린다.
+아무리 튼튼하게 설계한 서비스도 운영 중에는 반드시 예기치 못한 장애를 만난다. 실무 역량의 차이는 <strong>"장애가 났을 때 몇 시간 헤매는가, 5분 만에 원인을 찍어내는가"</strong>에서 갈린다.
 
-이번 편에서는 옵저버빌리티의 3대 축(Metrics · Traces · Logs) 중 **Metrics, 분산 트레이싱(OpenTelemetry), Kubernetes Probes**를 정리한다. (로그 파이프라인은 [7편: 로깅 전략](/blog/springboot-practical-guide-7)에서 이어서 다룬다.)
+이번 편에서는 옵저버빌리티의 3대 축(Metrics · Traces · Logs) 중 <strong>Metrics, 분산 트레이싱(OpenTelemetry), Kubernetes Probes</strong>를 정리한다. 로그 파이프라인은 [7편: 로깅 전략](/blog/springboot-practical-guide-7)에서 이어서 다룬다.
 
-**6편에서 다루는 내용:**
-- 모니터링과 옵저버빌리티의 차이, 3대 축과 Exemplars 연결
-- Micrometer `@Observed`로 메트릭과 트레이스를 한 번에 계측하는 방법
-- 정확한 `histogram_quantile` PromQL과 카디널리티 폭발 방지
-- Kubernetes `livenessProbe` / `readinessProbe` / `startupProbe` 안전한 분리 (연쇄 재시작 방지)
-- 오픈소스 LGTM(Prometheus · Grafana · Tempo) vs Datadog APM · AWS CloudWatch/X-Ray 선택 기준
+[이전 글](/blog/springboot-practical-guide-5)에서 데이터베이스 최적화와 쿼리 전략을 다뤘다.
 
-### 목차
+- 1편 — [동시성 제어와 재고 관리](/blog/springboot-practical-guide-1)
+- 2편 — [캐싱 전략과 Redis · Valkey 활용](/blog/springboot-practical-guide-2)
+- 3편 — [이벤트 드리븐 아키텍처](/blog/springboot-practical-guide-3)
+- 4편 — [Resilience 패턴과 장애 격리](/blog/springboot-practical-guide-4)
+- 5편 — [데이터베이스 최적화와 쿼리 전략](/blog/springboot-practical-guide-5)
+- <strong>6편 — 옵저버빌리티 (Metrics · Traces · Health) (이 글)</strong>
+- 7편 — [구조화된 로깅과 파이프라인](/blog/springboot-practical-guide-7)
+- 8편 — [실무 검증 전략 (Testcontainers · 장애 주입 · 부하 테스트)](/blog/springboot-practical-guide-8)
+- 9편 — [Virtual Threads와 Spring Boot 4 동시성 실무](/blog/springboot-practical-guide-9)
 
-- [1. 옵저버빌리티의 3대 축과 OpenTelemetry](#1-옵저버빌리티의-3대-축과-opentelemetry)
-- [2. Micrometer · Prometheus · OTLP 설정 (Spring Boot 4)](#2-micrometer--prometheus--otlp-설정-spring-boot-4)
-- [3. 메트릭 유형과 `@Observed` 커스텀 계측](#3-메트릭-유형과-observed-커스텀-계측)
-- [4. 태그 카디널리티와 정확한 PromQL (RED · USE)](#4-태그-카디널리티와-정확한-promql-red--use)
-- [5. 분산 트레이싱 (W3C `traceparent` · Tempo · Exemplars)](#5-분산-트레이싱-w3c-traceparent--tempo--exemplars)
-- [6. Kubernetes Probes와 안전한 헬스체크](#6-kubernetes-probes와-안전한-헬스체크)
-- [7. 실무에서는? 오픈소스 LGTM vs Datadog · AWS 매니지드](#7-실무에서는-오픈소스-lgtm-vs-datadog--aws-매니지드)
-- [8. FAQ (면접 대비)](#8-faq-면접-대비)
-- [정리](#정리)
+---
+
+## TL;DR
+
+- <strong>벤더 중립 표준(Micrometer + OpenTelemetry)으로 계측한다</strong> — 표준 프로토콜로 내보내면 앱 코드를 고치지 않고 Grafana LGTM, Datadog, AWS X-Ray 사이를 오간다.
+- <strong>`@Observed` 하나로 메트릭과 분산 트레이스 스팬을 동시에 남긴다</strong> — `percentiles-histogram: true`를 켜고 `sum by (le)`로 버킷을 합산해야 전체 서비스 p95가 정확히 나온다.
+- <strong>메트릭 태그에 사용자 ID·주문 ID 같은 무한 값을 넣지 않는다</strong> — 시계열 폭발과 과금 폭탄을 막으려면 유한한 저카디널리티 값만 메트릭에 두고 개별 ID는 로그와 트레이스에 남긴다.
+- <strong>Kubernetes `livenessProbe`에 `/actuator/health`를 절대 연결하지 않는다</strong> — 외부 의존성 장애가 연쇄 재시작으로 번지므로 `startup`, `liveness`, `readiness` 세 경로를 분리한다.
+- <strong>성장 단계에 맞춰 관측 백엔드를 고른다</strong> — 초기에는 Datadog이나 AWS CloudWatch·X-Ray로 속도를 사고, 트래픽이 커지면 OpenTelemetry 계측을 유지한 채 Grafana LGTM으로 옮긴다.
 
 ---
 
@@ -49,7 +53,7 @@ heroImage: "../../assets/SpringBootPracticalGuide6.png"
 | **Traces** | 요청 전 구간 흐름 추적 | "어느 서비스·SQL에서 5초 걸렸는가?" | Grafana Tempo / Jaeger | Datadog APM, AWS X-Ray |
 | **Logs** | 구조화된 상세 사건 기록 | "정확히 어떤 예외와 파라미터였는가?" | Grafana Alloy + Loki | Datadog Logs, AWS CloudWatch Logs |
 
-2026년 기준 가장 중요한 원칙은 **OpenTelemetry(OTel) 표준 계측**이다. 애플리케이션이 벤더 전용 SDK 대신 **Micrometer + OTel(OTLP)**로 데이터를 내보내면, 뒤쪽 백엔드만 `Grafana LGTM ↔ Datadog ↔ AWS X-Ray/AMP`로 코드 수정 없이 갈아끼울 수 있다.
+2026년 기준 가장 중요한 원칙은 <strong>OpenTelemetry(OTel) 표준 계측</strong>이다. 애플리케이션이 벤더 전용 SDK 대신 <strong>Micrometer + OTel(OTLP)</strong>로 데이터를 내보내면, 백엔드만 Grafana LGTM, Datadog, AWS X-Ray·AMP로 코드 수정 없이 교체한다.
 
 ---
 
@@ -87,7 +91,9 @@ management:
       endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
 ```
 
-> **주의**: `http.server.requests`에 `percentiles-histogram: true`를 켜야만 Prometheus가 `*_bucket` 시계열을 생성해 `histogram_quantile(0.95, ...)`를 계산할 수 있다. 운영 트래픽이 크다면 트레이스 `sampling.probability`는 `1.0` 대신 `0.05~0.1`(또는 OTel Collector Tail Sampling: 에러·느린 요청만 100% 수집)로 조절한다.
+> <strong>주의</strong>:
+> `http.server.requests`에 `percentiles-histogram: true`를 켜야 Prometheus가 `*_bucket` 시계열을 생성해 `histogram_quantile(0.95, ...)`를 계산한다.
+> 운영 트래픽이 크면 트레이스 `sampling.probability`를 `0.05~0.1`로 낮추거나, OTel Collector Tail Sampling으로 에러·느린 요청만 100% 수집한다.
 
 ---
 
@@ -142,7 +148,9 @@ class OrderService(
 
 ### 4.1 High Cardinality 금지
 
-`userId`, `orderId`, `requestId`처럼 무한히 늘어나는 값을 메트릭 태그에 넣으면 시계열 수가 기하급수적으로 폭발해 Prometheus OOM과 Datadog 과금 폭탄을 맞는다. 메트릭 태그에는 `status`, `payment_type`, `region`처럼 **값이 유한한 저카디널리티(Low Cardinality) 속성만** 넣고, 개별 `orderId`/`userId`는 **로그와 트레이스 속성(Span Attribute)**에 기록한다.
+`userId`, `orderId`, `requestId`처럼 무한히 늘어나는 값을 메트릭 태그에 넣으면 시계열 수가 폭발해 Prometheus OOM과 Datadog 과금 폭탄을 맞는다.
+
+메트릭 태그에는 `status`, `payment_type`, `region`처럼 <strong>값이 유한한 저카디널리티(Low Cardinality) 속성만</strong> 넣고, 개별 `orderId`와 `userId`는 <strong>로그와 트레이스 속성(Span Attribute)</strong>에 기록한다.
 
 ### 4.2 실무 필수 PromQL (RED & USE)
 
@@ -172,7 +180,7 @@ hikaricp_connections_pending
 MSA나 이벤트 기반(3편 Kafka) 구조에서는 HTTP 요청 하나가 여러 서비스와 비동기 Consumer를 거친다.
 
 - **W3C `traceparent` 전파**: Spring Boot 4 + Micrometer Tracing은 `RestClient` HTTP 헤더와 Spring Kafka 메시지 헤더에 `traceparent`를 자동으로 싣고 복원한다.
-- **Exemplars(메트릭 → 트레이스 원클릭 점프)**: Prometheus가 히스토그램 버킷에 대표 `trace_id`를 함께 저장하면, Grafana p95 그래프에서 갑자기 튄 지점을 클릭하는 것만으로 **그 순간 느렸던 실제 Trace와 해당 요청의 JSON 로그까지 바로 이동**한다.
+- <strong>Exemplars(메트릭에서 트레이스로 원클릭 점프)</strong> — Prometheus가 히스토그램 버킷에 대표 `trace_id`를 함께 저장하면, Grafana p95 그래프의 스파이크 지점을 클릭해 <strong>그 순간 느렸던 Trace와 해당 요청의 JSON 로그로 바로 이동</strong>한다.
 
 ---
 
@@ -180,9 +188,9 @@ MSA나 이벤트 기반(3편 Kafka) 구조에서는 HTTP 요청 하나가 여러
 
 ### 6.1 절대 하면 안 되는 실수: `livenessProbe`에 `/actuator/health` 지정
 
-> **치명적 장애 패턴**
->
-> `/actuator/health`는 DB·Redis·Kafka·디스크 상태를 모두 합산한다. 이를 `livenessProbe`에 걸어두면 **Redis나 Kafka가 10초만 흔들려도 Kubernetes가 멀쩡한 앱 Pod 전부를 연쇄 재시작(CrashLoopBackOff)**해 장애를 키운다.
+> <strong>치명적 장애 패턴</strong>:
+> `/actuator/health`는 DB·Redis·Kafka·디스크 상태를 모두 합산한다.
+> 이를 `livenessProbe`에 걸어두면 <strong>Redis나 Kafka가 10초만 흔들려도 Kubernetes가 멀쩡한 앱 Pod 전부를 연쇄 재시작(CrashLoopBackOff)</strong>해 장애를 키운다.
 
 반드시 `management.endpoint.health.probes.enabled: true`를 켜고 세 가지 Probe를 분리한다.
 
@@ -217,7 +225,7 @@ spec:
 |-------|-----------|----------|-------------|
 | **Startup** | `/actuator/health/liveness` | 초기 기동 완료 여부 | 기동 완료 전까지 Liveness·Readiness 대기 |
 | **Liveness** | `/actuator/health/liveness` | 프로세스 생존(`livenessState`)만! 외부 의존성 절대 제외 | 컨테이너 재시작 |
-| **Readiness** | `/actuator/health/readiness` | 트래픽 수신 가능(`readinessState`, 필요 시 필수 DB) + Graceful Shutdown 시 즉시 `OUT_OF_SERVICE` | 서비스 엔드포인트에서 제외 (재시작 안 함) |
+| <strong>Readiness</strong> | `/actuator/health/readiness` | 트래픽 수신 가능(`readinessState`, 필수 DB 포함 가능) + Graceful Shutdown 시 즉시 `OUT_OF_SERVICE` | 서비스 엔드포인트에서 제외 (재시작 안 함) |
 
 ### 6.2 커스텀 HealthIndicator 작성 시 자원 누수·가짜 체크 주의
 
@@ -270,7 +278,7 @@ class KafkaBrokerHealthIndicator(
 
 ### Q3. 왜 OpenTelemetry(OTel) 표준으로 계측해야 하는가?
 
-벤더 전용 에이전트·SDK에 종속되지 않기 때문이다. OTLP 표준으로 내보내면 초기에는 Datadog이나 AWS X-Ray로 보내다가, 규모가 커졌을 때 코드 변경 없이 OTel Collector 설정만 바꿔 Grafana Tempo/Mimir로 전환할 수 있다.
+벤더 전용 에이전트와 SDK에 묶이지 않기 위해서다. OTLP 표준으로 내보내면 초기에는 Datadog이나 AWS X-Ray로 보내다가, 규모가 커졌을 때 코드 변경 없이 OTel Collector 설정만 바꿔 Grafana Tempo·Mimir로 전환한다.
 
 ---
 

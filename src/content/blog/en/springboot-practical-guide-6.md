@@ -2,36 +2,37 @@
 title: "Spring Boot Practical Guide Part 6: Observability (Metrics, Traces & Health)"
 description: "Production observability on Spring Boot 4 covering Micrometer @Observed, OpenTelemetry (OTLP), accurate PromQL histograms, safe Kubernetes Liveness/Readiness probes, and LGTM vs. Datadog/AWS CloudWatch & X-Ray"
 pubDate: "2026-01-25T15:00:00+09:00"
+updatedDate: "2026-12-17T03:40:00+09:00"
 lang: en
 tags: ["Spring Boot", "Observability", "OpenTelemetry", "Prometheus", "Grafana", "Datadog", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide6.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 5: DB Optimization](/en/blog/springboot-practical-guide-5) | **Part 6: Observability** | [Part 7: Logging Strategy](/en/blog/springboot-practical-guide-7) |
+No matter how carefully a backend is designed, production incidents will happen. Operational maturity shows in <strong>whether root-cause analysis takes three hours or five minutes</strong>.
+
+This guide covers <strong>Metrics, Distributed Tracing (OpenTelemetry), and Kubernetes Probes</strong> on Spring Boot 4, while [Part 7](/en/blog/springboot-practical-guide-7) dives deep into structured logging pipelines. See the [previous post](/en/blog/springboot-practical-guide-5) for database optimization and query strategies.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- <strong>Part 6 — Observability (Metrics, Traces, Health) (this post)</strong>
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-No matter how carefully a backend is designed, production incidents will happen. Operational maturity shows in **whether root-cause analysis takes three hours or five minutes**.
-
-This guide covers **Metrics, Distributed Tracing (OpenTelemetry), and Kubernetes Probes** on Spring Boot 4, while [Part 7](/en/blog/springboot-practical-guide-7) dives deep into structured logging pipelines.
-
-### Table of Contents
-
-- [1. Three Pillars of Observability and OpenTelemetry](#1-three-pillars-of-observability-and-opentelemetry)
-- [2. Micrometer, Prometheus & OTLP Setup (Spring Boot 4)](#2-micrometer-prometheus--otlp-setup-spring-boot-4)
-- [3. Metric Types and `@Observed` Instrumentation](#3-metric-types-and-observed-instrumentation)
-- [4. Tag Cardinality and Accurate PromQL (RED & USE)](#4-tag-cardinality-and-accurate-promql-red--use)
-- [5. Distributed Tracing (W3C `traceparent`, Tempo & Exemplars)](#5-distributed-tracing-w3c-traceparent-tempo--exemplars)
-- [6. Safe Kubernetes Probes and Health Indicators](#6-safe-kubernetes-probes-and-health-indicators)
-- [7. In Production: Open-Source LGTM vs. Datadog & AWS Managed](#7-in-production-open-source-lgtm-vs-datadog--aws-managed)
-- [8. FAQ (Interview Prep)](#8-faq-interview-prep)
-- [Summary](#summary)
+- <strong>Standardize instrumentation on Micrometer and OpenTelemetry</strong> — exporting via the standard OTLP protocol lets you switch between Grafana LGTM, Datadog, and AWS X-Ray without rewriting app code.
+- <strong>Use `@Observed` to emit both metrics and distributed trace spans together</strong> — enable `percentiles-histogram: true` and aggregate buckets with `sum by (le)` for accurate service-wide p95 latency.
+- <strong>Keep unbounded IDs out of metric tags</strong> — put `userId`, `orderId`, and `requestId` into logs and trace span attributes to avoid Prometheus OOM and Datadog custom-metric billing spikes.
+- <strong>Never point Kubernetes `livenessProbe` at `/actuator/health`</strong> — isolate `startup`, `liveness`, and `readiness` probes so a transient Redis or Kafka hiccup cannot trigger pod restart storms.
+- <strong>Match the observability backend to team stage</strong> — start fast with Datadog or AWS CloudWatch/X-Ray, then migrate to self-hosted Grafana LGTM later while keeping OpenTelemetry instrumentation intact.
 
 ---
 
