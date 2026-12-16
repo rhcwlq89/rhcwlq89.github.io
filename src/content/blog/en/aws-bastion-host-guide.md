@@ -1,8 +1,8 @@
 ---
-title: "AWS Bastion Host Setup Guide"
+title: "AWS Private EC2 Access Guide: SSM, EICE vs. Bastion Host"
 description: "Compare SSM Session Manager, EC2 Instance Connect Endpoint, and traditional Bastion Hosts for Private EC2 administration, including Security Group chaining, SSH ProxyJump, hardening, and Terraform."
 pubDate: "2026-02-03T10:00:00+09:00"
-updatedDate: "2026-12-17T04:20:00+09:00"
+updatedDate: "2026-12-17T03:50:00+09:00"
 lang: en
 tags: ["AWS", "EC2", "Bastion", "SSM", "SSH", "Security", "VPC"]
 heroImage: "../../../assets/bastion_setting_guide.png"
@@ -93,6 +93,10 @@ aws ssm start-session \
 
 - `--target`: any SSM-managed private EC2 instance that can reach the RDS endpoint.
 - Connect your local SQL client to `localhost:15432` to reach PostgreSQL port `5432` over IAM-authenticated tunneling.
+
+> <strong>Note (Private Bastion pattern)</strong>:
+> If your VPC runs only serverless workloads (Lambda or Fargate) with zero EC2 instances and you need private RDS access, still avoid opening port 22 on a public Bastion.
+> Instead, run a tiny private-subnet `t4g.nano` with no public IP purely as an SSM port-forwarding hop, or adopt AWS Client VPN.
 
 ### 2.2 Configuring EC2 Instance Connect Endpoint (EICE)
 

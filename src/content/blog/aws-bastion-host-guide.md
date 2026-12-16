@@ -1,8 +1,8 @@
 ---
-title: "AWS Bastion Host 구축 가이드"
+title: "AWS Private EC2 접속 가이드: SSM · EICE vs Bastion Host"
 description: "Private EC2 관리 접속을 위한 SSM Session Manager, EC2 Instance Connect Endpoint, 전통 Bastion Host 비교와 보안 그룹 체이닝·SSH ProxyJump·보안 강화·Terraform 구성까지 정리합니다."
 pubDate: 2026-02-03T10:00:00+09:00
-updatedDate: 2026-12-17T04:20:00+09:00
+updatedDate: 2026-12-17T03:50:00+09:00
 tags:
   - AWS
   - EC2
@@ -102,6 +102,10 @@ aws ssm start-session \
 
 - `--target`: 프라이빗 서브넷에서 대상 RDS에 닿는 EC2 인스턴스 ID를 넣는다.
 - 연결 후 로컬 PC에서 `localhost:15432`로 접속하면 트래픽이 IAM 인증을 거쳐 프라이빗 RDS `5432` 포트로 안전하게 전달한다.
+
+> <strong>참고 (Private Bastion 패턴)</strong>:
+> Lambda나 Fargate만 운영해 VPC 안에 EC2가 0대인 환경에서 프라이빗 RDS에 접속해야 하면 퍼블릭 포트 22 Bastion을 만들지 않는다.
+> 대신 퍼블릭 IP 없이 프라이빗 서브넷에 `t4g.nano` 1대만 띄우고 SSM 포트 포워딩 경유지로 쓰거나 AWS Client VPN을 도입한다.
 
 ### 2.2 EC2 Instance Connect Endpoint (EICE) 구성
 
