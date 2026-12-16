@@ -2,33 +2,37 @@
 title: "Spring Boot Practical Guide Part 7: Structured Logging and Log Pipelines"
 description: "Production logging on Spring Boot 4 covering native ECS JSON structured logging, automatic OTel traceId MDC, Grafana Alloy (replacing EOL Promtail) + Loki Structured Metadata, PII masking, and Datadog Logs/AWS CloudWatch"
 pubDate: "2026-01-25T16:00:00+09:00"
+updatedDate: "2026-12-17T03:45:00+09:00"
 lang: en
 tags: ["Spring Boot", "Logging", "Logback", "Grafana Alloy", "Loki", "Datadog", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide7.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 6: Observability](/en/blog/springboot-practical-guide-6) | **Part 7: Logging Strategy** | [Part 8: Production Verification](/en/blog/springboot-practical-guide-8) |
+Part 6 covered Metrics and Traces. Part 7 completes the observability triad with <strong>production-grade structured logging</strong> on Spring Boot 4—featuring built-in ECS JSON logging, migrating off EOL Promtail to <strong>Grafana Alloy</strong>, avoiding Loki cardinality traps, and managing log costs across <strong>Datadog Logs, AWS CloudWatch, and S3 + Athena</strong>.
+
+See the [previous post](/en/blog/springboot-practical-guide-6) for Metrics, Distributed Tracing, and Kubernetes Probes.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- <strong>Part 7 — Structured Logging and Pipelines (this post)</strong>
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-Part 6 covered Metrics and Traces. Part 7 completes the observability triad with **production-grade structured logging** on Spring Boot 4—featuring built-in ECS JSON logging, migrating off EOL Promtail to **Grafana Alloy**, avoiding Loki cardinality traps, and managing log costs across **Datadog Logs, AWS CloudWatch, and S3 + Athena**.
-
-### Table of Contents
-
-- [1. Logging Stack and Level Policy](#1-logging-stack-and-level-policy)
-- [2. Spring Boot 4 Native Structured Logging (ECS JSON)](#2-spring-boot-4-native-structured-logging-ecs-json)
-- [3. MDC, OTel `traceId` Propagation & Log Injection Defense](#3-mdc-otel-traceid-propagation--log-injection-defense)
-- [4. Centralized Log Pipeline (Grafana Alloy + Loki)](#4-centralized-log-pipeline-grafana-alloy--loki)
-- [5. Production Guardrails (PII Masking, Performance, Exceptions)](#5-production-guardrails-pii-masking-performance-exceptions)
-- [6. In Production: Loki/OpenSearch vs. Datadog Logs & AWS](#6-in-production-lokiopensearch-vs-datadog-logs--aws)
-- [7. FAQ (Interview Prep)](#7-faq-interview-prep)
-- [Summary](#summary)
+- <strong>Use Spring Boot 4 native structured logging for single-line JSON output</strong> — set `logging.structured.format.console: ecs` to emit structured JSON to `stdout` without external encoder XML.
+- <strong>Let OpenTelemetry inject `traceId` automatically and validate external request IDs</strong> — regex-check `X-Request-ID` against Log Injection and clear MDC inside `finally`.
+- <strong>Replace EOL Promtail with Grafana Alloy and keep `traceId` out of Loki labels</strong> — store high-cardinality correlation IDs in `structured_metadata` to prevent stream explosion.
+- <strong>Guard against PII leaks and wasted string formatting</strong> — never dump raw `joinPoint.args` in AOP aspects, and use `kotlin-logging-jvm` lambdas for lazy evaluation.
+- <strong>Split hot search from cold audit archives to control log bills</strong> — drop health-check and repetitive `INFO` logs from indexing, and archive compliance logs to S3 + Athena.
 
 ---
 
