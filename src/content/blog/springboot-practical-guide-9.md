@@ -2,7 +2,7 @@
 title: "스프링부트 실무 가이드 9편: Virtual Threads와 Spring Boot 4 런타임 튜닝"
 description: "Java 21/25 Virtual Threads, JEP 491 피닝 해소, HikariCP 커넥션 풀 사이징 역설, ScopedValue, MVC+VT vs WebFlux 판결, 컨테이너 JVM·AWS·Datadog Continuous Profiler 튜닝으로 마무리하는 실무 가이드 완결편"
 pubDate: 2026-01-25T18:00:00+09:00
-updatedDate: 2026-12-17T03:55:00+09:00
+updatedDate: 2026-12-17T04:26:00+09:00
 tags:
   - Spring Boot
   - Virtual Threads
@@ -198,6 +198,12 @@ Java 21 LTS에서는 `synchronized` 내부 I/O가 Carrier Thread를 피닝하므
 ### Q3. 지금 새로 Spring Boot 4 프로젝트를 시작한다면 MVC + Virtual Threads와 WebFlux 중 무엇을 고를 것인가?
 
 일반적인 도메인 API·커머스·핀테크 백엔드라면 JPA/QueryDSL/jOOQ 생태계를 그대로 쓰면서 높은 동시성을 얻는 **Spring MVC + Virtual Threads**를 선택한다. WebFlux는 대용량 스트리밍이나 API Gateway 계층에 한정해 도입한다.
+
+### Q4. DB가 붙은 일반 CRUD API에도 Virtual Threads를 꼭 켜야 하는가?
+
+과거 Java 21 초기에는 JDBC 드라이버 내부 `synchronized` 소켓 I/O 피닝 때문에 "DB API에는 가상 스레드를 쓰지 마라"는 경고가 있었지만, 최신 JDBC 드라이버와 Java 24/25(JEP 491)에서 그 제약은 사라졌다.
+다만 <strong>단순 DB CRUD만 처리하는 API</strong>는 가상 스레드를 켜도 뒤쪽 HikariCP 풀(10~20개)이 병목이라 처리량이 크게 늘지 않는다.
+반면 결제 PG·LLM·사내 MSA처럼 느린 외부 HTTP 대기가 섞인 API(`@Transactional` 밖에서 호출)에서 큰 효과를 내며, 기본 Tomcat 200 스레드로 여유가 충분한 단순 CRUD 서버는 무리해 전환할 필요가 없다.
 
 ---
 

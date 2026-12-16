@@ -2,7 +2,7 @@
 title: "Spring Boot Practical Guide Part 9: Virtual Threads and Spring Boot 4 Runtime Tuning"
 description: "Concluding the series with Java 21/25 Virtual Threads, JEP 491 pinning resolution, HikariCP pool sizing, ScopedValue, Spring MVC + VT vs. WebFlux, container JVM tuning, and AWS/Datadog Continuous Profiler"
 pubDate: "2026-01-25T18:00:00+09:00"
-updatedDate: "2026-12-17T03:55:00+09:00"
+updatedDate: "2026-12-17T04:26:00+09:00"
 lang: en
 tags: ["Spring Boot", "Virtual Threads", "Java 21", "Java 25", "JVM", "Performance", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide9.png"
@@ -137,6 +137,11 @@ Virtual Threads eliminate idle OS thread overhead during blocking I/O. Pure CPU 
 ### Q2. Should a new Spring Boot 4 backend pick MVC + Virtual Threads or WebFlux?
 
 Pick **Spring MVC + Virtual Threads** for standard business services to keep JPA/QueryDSL/jOOQ productivity with high I/O concurrency; pick WebFlux for streaming or gateway layers.
+
+### Q3. Should every DB-backed CRUD API enable Virtual Threads?
+
+Early Java 21 warnings against DB APIs stemmed from `synchronized` socket pinning inside older JDBC drivers—now resolved by modern drivers and Java 24/25 (JEP 491).
+Still, pure DB CRUD endpoints rarely speed up because the downstream HikariCP pool (10–20 connections) remains the bottleneck. Virtual Threads shine when endpoints mix in slow external HTTP or microservice calls outside `@Transactional`; low-traffic CRUD services already comfortable on Tomcat's 200 platform threads do not need a rushed migration.
 
 ---
 
