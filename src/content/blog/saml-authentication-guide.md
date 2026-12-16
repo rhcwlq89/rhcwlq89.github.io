@@ -11,6 +11,7 @@ heroImage: "../../assets/SamlAuthenticationGuide.png"
 엔터프라이즈 환경에서 SAML 2.0은 여전히 가장 널리 사용되는 인증 프로토콜 중 하나다. 특히 Microsoft 365, Salesforce, ServiceNow 같은 SaaS 애플리케이션과의 통합에서 SAML은 사실상 표준이다.
 
 이 가이드에서는 SAML 2.0의 핵심 개념을 정리하고, Spring Boot 애플리케이션에서 **Microsoft Entra ID(구 Azure AD)** 와 SAML 연동을 실제로 구현하는 방법을 다룬다.
+OAuth2/OIDC를 포함한 전체 SSO 아키텍처 선택 기준과 Keycloak·Okta 연동은 앞선 [Spring Boot SSO 연동 가이드](/blog/spring-sso-integration-guide)에서 먼저 다뤘다.
 
 ### 목차
 

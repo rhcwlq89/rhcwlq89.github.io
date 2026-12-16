@@ -1,8 +1,8 @@
 ---
 title: "Spring Boot SSO Integration Guide: OAuth2/OIDC and SAML in Production"
 description: "Integrate Spring Boot and Spring Security with Keycloak, Okta, and Microsoft Entra ID over OAuth2/OIDC and SAML 2.0, covering role mapping, Single Logout, reverse-proxy redirects, shared sessions, and MockMvc testing."
-pubDate: "2026-02-05T15:00:00+09:00"
-updatedDate: "2026-12-17T04:50:00+09:00"
+pubDate: "2026-03-12T09:00:00+09:00"
+updatedDate: "2026-12-17T04:29:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "SSO", "OAuth2", "OIDC", "SAML", "Keycloak"]
 heroImage: "../../../assets/SpringSsoIntegrationGuide.png"
@@ -329,6 +329,7 @@ class SamlSecurityConfig {
 ```
 
 - Mount production signing keys from AWS Secrets Manager or Kubernetes Secrets (`file:/run/secrets/saml.key`)—never commit private keys to Git.
+- For a full walkthrough of SAML Assertion validation, Microsoft Entra ID setup, and Single Logout debugging, continue with the [SAML 2.0 Authentication Complete Guide](/en/blog/saml-authentication-guide).
 
 ---
 
@@ -469,6 +470,7 @@ Production SSO integration with Spring Boot succeeds when you handle the four op
 
 ### Related Guides and Official References
 
+- [SAML 2.0 Authentication Complete Guide](/en/blog/saml-authentication-guide) — deep dive into SAML 2.0 and Microsoft Entra ID integration
 - [AWS Credential & Federation Deep Dive](/en/blog/aws-credential-federation-deep-dive) — OIDC/SAML federation and temporary credentials
 - [Spring Boot Practical Guide Part 2: Caching & Redis/Valkey](/en/blog/springboot-practical-guide-2) — operating Redis/Valkey for shared Spring Sessions
 - [Spring Boot Practical Guide Part 8: Production Verification](/en/blog/springboot-practical-guide-8) — Testcontainers and WireMock integration testing

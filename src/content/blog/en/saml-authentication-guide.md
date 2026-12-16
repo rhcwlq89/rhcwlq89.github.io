@@ -11,6 +11,7 @@ heroImage: "../../../assets/SamlAuthenticationGuide.png"
 In enterprise environments, SAML 2.0 remains one of the most widely used authentication protocols. Especially for integrations with SaaS applications like Microsoft 365, Salesforce, and ServiceNow, SAML is the de facto standard.
 
 This guide covers the core concepts of SAML 2.0 and walks through implementing **Microsoft Entra ID (formerly Azure AD)** SAML integration in a Spring Boot application.
+For the broader SSO architecture comparison (OAuth2/OIDC vs. SAML 2.0) and Keycloak/Okta integration, read the preceding [Spring Boot SSO Integration Guide](/en/blog/spring-sso-integration-guide).
 
 ### Table of Contents
 

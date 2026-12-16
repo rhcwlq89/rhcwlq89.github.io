@@ -1,8 +1,8 @@
 ---
 title: "Spring Boot SSO 연동 가이드: OAuth2/OIDC와 SAML 실무 구현"
 description: "Spring Boot와 Spring Security로 Keycloak, Okta, Microsoft Entra ID와 OAuth2/OIDC·SAML 2.0 SSO를 연동하고, 역할 매핑·Single Logout·프록시 리다이렉트·테스트까지 실무 기준으로 정리합니다."
-pubDate: 2026-02-05T15:00:00+09:00
-updatedDate: 2026-12-17T04:50:00+09:00
+pubDate: 2026-03-12T09:00:00+09:00
+updatedDate: 2026-12-17T04:29:00+09:00
 tags:
   - Spring Boot
   - Spring Security
@@ -344,6 +344,7 @@ class SamlSecurityConfig {
 ```
 
 - 운영 환경의 SAML 서명 개인키는 저장소에 넣지 말고 AWS Secrets Manager나 Kubernetes Secret 마운트 경로(`file:/run/secrets/saml.key`)로 주입한다.
+- SAML Assertion 검증, Microsoft Entra ID 상세 설정, Single Logout(SLO) 디버깅까지 깊게 보려면 이어지는 [SAML 2.0 인증 완벽 가이드](/blog/saml-authentication-guide)를 참고한다.
 
 ---
 
@@ -490,6 +491,7 @@ Spring Boot SSO 연동은 설정 자체보다 **프록시·세션·로그아웃�
 
 ### 관련 글과 공식 참고 자료
 
+- [SAML 2.0 인증 완벽 가이드: 개념부터 Microsoft Entra ID 연동까지](/blog/saml-authentication-guide) — SAML 2.0 프로토콜 상세와 Entra ID 실무 연동
 - [AWS Credential & Federation 심화 가이드](/blog/aws-credential-federation-deep-dive) — OIDC·SAML 페더레이션과 임시 자격 증명 아키텍처
 - [스프링부트 실무 가이드 2편: 캐싱 전략과 Redis · Valkey 활용](/blog/springboot-practical-guide-2) — 다중 인스턴스 세션 저장소로 쓰는 Redis/Valkey 운영 기준
 - [스프링부트 실무 가이드 8편: 실무 검증 전략](/blog/springboot-practical-guide-8) — Testcontainers와 WireMock 기반 통합 테스트 패턴
