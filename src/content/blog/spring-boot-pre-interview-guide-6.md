@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 6편: DevOps & Deployment — Spring Boot 4 · Kotlin 2.3 · Docker · GitHub Actions"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 사전과제 평가자가 보는 배포 영역. Java 21/25 멀티 스테이지 Dockerfile, Docker Compose V2의 healthcheck + depends_on 조합으로 DB 실제 준비 보장, GitHub Actions에서 setup-gradle + JaCoCo 커버리지, 프로파일별 application.yml 분리, Actuator로 health·prometheus 노출 — Lombok 없이 Kotlin primary constructor·val/var로 풀이한 시리즈 6편."
 pubDate: 2026-01-19T10:00:00+09:00
-updatedDate: 2026-12-15T00:08:00+09:00
+updatedDate: 2026-12-17T03:00:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -42,7 +42,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide6.png"
 - <strong>depends_on + healthcheck 조합이 핵심</strong> — `depends_on: condition: service_healthy`만이 MySQL 8.4가 실제로 쿼리를 받을 준비가 됐음을 보장한다. `depends_on`만 쓰면 컨테이너가 시작됐어도 앱이 연결에 실패할 수 있다.
 - <strong>GitHub Actions `setup-gradle` + JaCoCo</strong> — 공식 `gradle/actions/setup-gradle@v4`로 Gradle 캐시를 자동 관리하고, JaCoCo 0.8.16 + Codecov v5까지 붙이면 PR마다 커버리지 리포트가 자동으로 생긴다.
 - <strong>프로파일별 application.yml 분리</strong> — `local`(H2)·`docker`(MySQL 환경변수)·`prod`(Hikari 풀 설정)로 나누면 평가자가 환경 전환 없이 바로 실행할 수 있다.
-- <strong>Actuator health + prometheus 노출</strong> — `/actuator/health`는 Docker Compose `healthcheck`와 연동할 수 있고, `/actuator/prometheus`는 Prometheus 스크랩 대상이 된다. 커스텀 HealthIndicator와 MeterRegistry까지 보여주면 가점이다.
+- <strong>Actuator health + prometheus 노출</strong> — `/actuator/health`로 Docker Compose `healthcheck`를 연동하고, `/actuator/prometheus`로 메트릭을 노출한다. 커스텀 HealthIndicator와 MeterRegistry까지 보여주면 가점이다.
 
 ---
 
@@ -50,7 +50,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide6.png"
 
 ### 1.1 기본 Dockerfile
 
-> <strong>참고</strong>: Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(kotlin-spring·kotlin-jpa plugin 등) 자체는 1편 1.1절에서 다뤘다. 6편은 그 위에서 도는 DevOps·Deployment 영역에 집중한다. Kotlin 2.x 시리즈는 백워드 호환이라 같은 코드가 2.0~2.3 모두 작동한다.
+> <strong>참고</strong>:
+> Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(`kotlin-spring`, `kotlin-jpa` 플러그인)은 1편 1.1절에서 다뤘다.
+> 6편은 그 위에서 동작하는 DevOps·Deployment 영역에 집중하며, Kotlin 2.0~2.3 모두 같은 코드가 작동한다.
 
 단일 스테이지 Dockerfile은 가장 빠르게 만들 수 있지만, JDK까지 런타임 이미지에 포함되어 크기가 커진다. 과제 초기에 빠르게 검증할 때 쓴다.
 
@@ -232,7 +234,7 @@ jib {
 ### 2.1 기본 구성 (App + MySQL)
 
 `depends_on`만 쓰면 MySQL 컨테이너 프로세스가 시작됐을 뿐, 실제로 쿼리를 받을 준비가 됐다는 보장이 없다.
-`healthcheck` + `condition: service_healthy`를 함께 써야 앱이 DB가 준비된 뒤에 시작된다. (네트워크·볼륨·`develop.watch` 심화는 [Docker Compose 완벽 가이드](/blog/docker-compose-guide) 참고.)
+`healthcheck`와 `condition: service_healthy`를 함께 써야 DB가 준비를 마친 뒤에 앱이 시작한다. (네트워크·볼륨·`develop.watch` 심화는 [Docker Compose 완벽 가이드](/blog/docker-compose-guide) 참고.)
 
 ```mermaid
 flowchart TB
@@ -625,8 +627,8 @@ jobs:
 <summary><strong>참고 — GitHub Actions 팁</strong></summary>
 
 <strong>Secrets 설정</strong>:
-- Repository → Settings → Secrets and variables → Actions
-- `DOCKER_USERNAME`, `DOCKER_PASSWORD` 등 민감 정보 저장
+- 경로: `Repository > Settings > Secrets and variables > Actions`
+- `DOCKER_USERNAME`, `DOCKER_PASSWORD` 같은 민감 정보를 저장한다.
 
 <strong>캐시 활용</strong>:
 - Gradle 의존성 캐시로 빌드 시간 단축
@@ -805,7 +807,7 @@ flowchart TD
 | 방식 | 장점 | 단점 | 사용 시점 |
 |------|------|------|----------|
 | <strong>application.yml</strong> | 버전 관리, 가독성 | 빌드 시 고정 | 기본 설정, 비민감 정보 |
-| <strong>환경변수</strong> | 런타임 변경, 민감 정보 분리 | 관리 어려움 | 비밀번호, API Key 등 |
+| <strong>환경변수</strong> | 런타임 변경, 민감 정보 분리 | 관리 어려움 | 비밀번호, API Key |
 
 <strong>권장 패턴</strong>:
 - 기본값은 application.yml에 설정
@@ -975,8 +977,9 @@ class GracefulShutdownHandler {
 }
 ```
 
-> <strong>주의</strong>: Docker 환경에서 Graceful Shutdown이 실제로 동작하려면 두 조건이 맞아야 한다.
-> (1) Dockerfile이 `ENTRYPOINT ["java", ...]`(exec form)여야 `SIGTERM`이 JVM에 전달된다.
+> <strong>주의</strong>:
+> Docker 환경에서 Graceful Shutdown이 실제로 동작하려면 두 조건을 맞춰야 한다.
+> (1) Dockerfile이 `ENTRYPOINT ["java", ...]`(exec form)여야 Docker가 `SIGTERM`을 JVM에 직접 전달한다.
 > (2) Compose `stop_grace_period: 35s`가 Spring `timeout-per-shutdown-phase: 30s`보다 넉넉해야 Docker가 10초 만에 `SIGKILL`로 강제 종료하지 않는다.
 
 ### 5.6 참고: Actuator 보안
@@ -1024,7 +1027,7 @@ management:
 
 - <strong>멀티 스테이지 Dockerfile + non-root 사용자</strong> — 이미지 크기를 줄이고 보안 의식을 보여준다. 평가자는 단일 JDK 이미지 대신 JRE 런타임 스테이지를 보면 "최적화를 알고 있다"고 읽는다.
 - <strong>depends_on + healthcheck 조합</strong> — `service_healthy` 조건 없이 `depends_on`만 쓰면 DB가 준비되기 전에 앱이 시작해 연결 실패가 난다. 이 조합이 "Docker를 제대로 안다"는 신호다.
-- <strong>GitHub Actions Gradle 캐시 + JaCoCo</strong> — 캐시 없이 매 빌드마다 의존성을 내려받으면 빌드 시간이 길어진다. JaCoCo + Codecov까지 붙이면 커버리지가 자동으로 기록된다.
+- <strong>GitHub Actions Gradle 캐시 + JaCoCo</strong> — 캐시 없이 매 빌드마다 의존성을 내려받으면 빌드 시간이 길어진다. JaCoCo와 Codecov까지 붙이면 PR마다 커버리지를 자동 기록한다.
 - <strong>프로파일 분리 + 환경변수 주입</strong> — `local`(H2)·`docker`·`prod` 세 파일로 나누고 민감 정보는 환경변수로 주입하는 패턴이 평가자가 기대하는 기본이다.
 - <strong>Actuator health + prometheus 노출</strong> — `/actuator/health`는 Docker Compose healthcheck 대상이 되고, 커스텀 HealthIndicator와 MeterRegistry까지 보여주면 모니터링 의식이 있다는 평가를 받는다.
 
@@ -1191,10 +1194,10 @@ scrape_configs:
 
 <strong>4. Grafana 대시보드 설정</strong>
 
-1. `http://localhost:3000` 접속 (admin/admin)
-2. Data Sources → Add data source → Prometheus
-3. URL: `http://prometheus:9090`
-4. Import Dashboard → ID: `4701` (JVM Micrometer) 또는 `11378` (Spring Boot Statistics)
+1. `http://localhost:3000`에 접속한다(`admin`/`admin`).
+2. `Data Sources > Add data source > Prometheus` 메뉴를 연다.
+3. URL에 `http://prometheus:9090`을 입력한다.
+4. `Import Dashboard`에서 ID `4701`(JVM Micrometer) 또는 `11378`(Spring Boot Statistics)을 불러온다.
 
 <strong>과제에서</strong>: 모니터링 설정까지 구현하면 가산점. 최소한 `/actuator/health` 엔드포인트는 노출하는 것을 권장.
 

@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 6: DevOps & Deployment — Spring Boot 4 · Kotlin 2.3 · Docker · GitHub Actions"
 description: "On Spring Boot 4 with Kotlin 2.3, this part covers what reviewers actually look at in the deployment layer: a Java 21/25 multi-stage Dockerfile, Docker Compose V2 with healthcheck + depends_on for real readiness, GitHub Actions with setup-gradle and JaCoCo coverage, profile-separated application.yml, and Actuator exposing health and prometheus — written without Lombok, using Kotlin primary constructors and val/var."
 pubDate: "2026-01-19T10:00:00+09:00"
-updatedDate: "2026-12-15T00:08:00+09:00"
+updatedDate: "2026-12-17T03:00:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Docker", "CI/CD", "GitHub Actions", "DevOps", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide6.png"
@@ -604,7 +604,7 @@ jobs:
 <summary><strong>Aside — GitHub Actions Tips</strong></summary>
 
 <strong>Secrets Configuration</strong>:
-- Repository → Settings → Secrets and variables → Actions
+- Path: `Repository > Settings > Secrets and variables > Actions`
 - Store sensitive information like `DOCKER_USERNAME`, `DOCKER_PASSWORD`, etc.
 
 <strong>Leveraging Cache</strong>:
@@ -1167,10 +1167,10 @@ scrape_configs:
 
 <strong>4. Grafana Dashboard Setup</strong>
 
-1. Access `http://localhost:3000` (admin/admin)
-2. Data Sources → Add data source → Prometheus
-3. URL: `http://prometheus:9090`
-4. Import Dashboard → ID: `4701` (JVM Micrometer) or `11378` (Spring Boot Statistics)
+1. Open `http://localhost:3000` (`admin`/`admin`).
+2. Navigate to `Data Sources > Add data source > Prometheus`.
+3. Set the URL to `http://prometheus:9090`.
+4. Open `Import Dashboard` and enter ID `4701` (JVM Micrometer) or `11378` (Spring Boot Statistics).
 
 <strong>For assignments</strong>: Implementing monitoring earns bonus points. At minimum, it is recommended to expose the `/actuator/health` endpoint.
 
