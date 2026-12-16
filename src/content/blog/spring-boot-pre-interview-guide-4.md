@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 4편: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1·페이지네이션·캐싱·QueryDSL"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 N+1 문제를 잡는 세 가지 도구(Fetch Join·@EntityGraph·@BatchSize)의 트레이드오프, Page/Slice/Cursor 중 언제 무엇을 쓸지, Caffeine과 Redis 중 어떤 캐시를 고를지, QueryDSL 동적 쿼리와 Projection 적용 기준까지 — 성능 최적화 영역에서 가점과 감점이 갈리는 포인트만 평가자 시점으로 정리했다."
 pubDate: 2026-01-15T10:00:00+09:00
-updatedDate: 2026-12-17T02:50:00+09:00
+updatedDate: 2026-12-17T03:56:00+09:00
 tags:
   - Spring Boot
   - JPA
@@ -44,7 +44,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide4.png"
 
 - <strong>LAZY가 기본, 예외가 EAGER다</strong> — `@ManyToOne`·`@OneToOne` 기본값이 EAGER이므로 명시적으로 LAZY로 바꿔야 한다. EAGER를 그대로 두면 JPQL에서도 N+1이 발생한다.
 - <strong>Fetch Join은 페이징 불가, @BatchSize는 페이징 가능</strong> — 컬렉션 Fetch Join 후 페이징하면 메모리 페이징이 발생한다. 페이징이 필요하면 @BatchSize가 정답이다.
-- <strong>Page vs Cursor 분기점은 "전체 개수가 필요한가"</strong> — 전체 개수가 필요하면 Page(Offset), 무한 스크롤이면 Cursor, 그 중간이면 Slice다.
+- <strong>Page vs Cursor 분기점은 "임의 페이지 점프와 전체 개수가 필요한가"와 "쿼리 성능"이다</strong> — 페이지 번호 이동이 필수면 Page(Offset), 대용량 조회 성능(`OFFSET` 스캔 제거)·실시간 중복 방지·무한 스크롤이 목적이면 Cursor, 소규모 `hasNext`만 필요하면 Slice를 쓴다.
 - <strong>캐시 선택은 서버 수로 시작한다</strong> — 단일 서버면 Caffeine으로 충분하다. 멀티 서버거나 강한 일관성이 필요하면 Redis로 간다.
 - <strong>Projection은 목록 조회의 기본 옵션이다</strong> — 전체 Entity를 반환할 이유가 없는 목록 조회에서 DTO Projection으로 바꾸면 쿼리 컬럼 수가 줄고 성능이 오른다.
 
@@ -333,21 +333,22 @@ fun findByCategory(category: Category, pageable: Pageable): List<Product>
 
 ### 3.3 Offset vs Cursor — 대용량의 분기
 
-Offset 기반 페이징의 약점은 `OFFSET`이 커질수록 DB가 앞 행을 전부 스캔해야 한다는 것이다. 수백만 row 테이블에서 page=500 요청은 500 × size개의 행을 건너뛰는 비용이 든다.
+Offset 기반 페이징의 약점은 `OFFSET`이 커질수록 DB가 앞 행을 전부 스캔하고 버린다는 점이다. 수백만 row 테이블에서 `page=500` 요청은 `500 × size`개의 행을 건너뛰는 비용이 든다. 또한 사용자가 1페이지를 보는 사이 새 데이터가 삽입하면 2페이지에서 방금 본 행이 중복 노출한다.
 
-<strong>Cursor 기반 페이징은 마지막으로 조회한 ID를 기준으로 다음 데이터를 가져와, 앞 행 스캔 비용을 완전히 제거한다.</strong>
+<strong>Cursor 기반 페이징은 마지막으로 조회한 키를 기준으로 B-Tree 인덱스에서 바로 시작점으로 점프해 앞 행 스캔과 `COUNT(*)` 비용, 실시간 중복 문제를 함께 제거한다.</strong>
+무한 스크롤 UI가 아니더라도 대용량 이력 조회, 배치·동기화 API, "다음/이전" 버튼만 있는 목록에서 쿼리 성능을 위해 Cursor를 선택한다.
 
-아래 결정 트리로 어떤 방식을 고를지 판단할 수 있다.
+아래 결정 트리로 어떤 방식을 고를지 판단한다.
 
 ```mermaid
 flowchart TD
-    A([페이지네이션 시작]) --> B{전체 개수가\n필요한가?}
-    B -->|Yes| C[Page\nSELECT + COUNT]
-    B -->|No| D{무한 스크롤 /\nSNS 피드인가?}
-    D -->|Yes| E{데이터 규모가\n수백만 row 이상?}
-    D -->|No| F[Slice\nhasNext만 확인]
-    E -->|Yes| G[Cursor 기반\nID < :cursor]
-    E -->|No| F
+    A(["페이지네이션 시작"]) --> B{"임의 페이지 점프·<br/>전체 개수가 필요한가?"}
+    B -- 예 --> C{"대용량이라 깊은 OFFSET이<br/>병목인가?"}
+    C -- 아니오 --> P1["Page (기본 Offset)<br/>SELECT + COUNT"]
+    C -- 예 --> P2["Page + 커버링 인덱스<br/>(Deferred Join)"]
+    B -- 아니오 --> D{"대용량 쿼리 성능 또는<br/>실시간 삽입·중복 방지가 중요한가?"}
+    D -- 예 --> G["Cursor 기반<br/>WHERE id < :cursor"]
+    D -- 아니오 --> F["Slice<br/>hasNext만 확인"]
 ```
 
 Cursor 구현의 핵심은 "마지막 항목의 ID를 다음 요청의 기준으로 사용"하는 것이다.
@@ -415,8 +416,8 @@ data class CursorResponse<T>(
 </details>
 
 > <strong>과제 권장</strong>:
-> 기본으로 Offset(`Page`)을 쓴다.
-> README에 대용량 환경에서 Cursor로 전환하는 기준과 트레이드오프를 한 문단 적어두면 가산점을 얻는다.
+> 과제 명세에 `page`·`totalElements`·임의 페이지 이동이 고정이면 Offset(`Page`)을 쓰고, 대용량 보완책으로 커버링 인덱스(Deferred Join, [실무 가이드 5편](/blog/springboot-practical-guide-5))를 함께 언급한다.
+> API 스펙이 자율이거나 대용량·피드·로그 조회 과제라면 Cursor로 직접 구현하고 `OFFSET` 성능 저하와 실시간 중복 방지 근거를 README에 적어두면 강한 가산점을 얻는다.
 
 ### 3.4 참고: COUNT 쿼리 최적화
 

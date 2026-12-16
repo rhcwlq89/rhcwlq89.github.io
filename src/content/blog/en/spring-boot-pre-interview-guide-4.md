@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 4: Performance & Optimization — Spring Boot 4 · Kotlin 2.3 N+1, Pagination, Caching, QueryDSL"
 description: "On Spring Boot 4 with Kotlin 2.3, learn the trade-offs between the three N+1 solutions (Fetch Join, @EntityGraph, @BatchSize), when to choose Page vs Slice vs Cursor, how to decide between Caffeine and Redis, and when QueryDSL and Projection actually earn their keep — the performance optimization checkpoints that separate passing assignments from standout ones, from an evaluator's perspective."
 pubDate: "2026-01-15T10:00:00+09:00"
-updatedDate: "2026-12-17T02:50:00+09:00"
+updatedDate: "2026-12-17T03:56:00+09:00"
 lang: en
 tags: ["Spring Boot", "Performance", "JPA", "Cache", "Interview", "Practical Guide", "Kotlin"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide4.png"
@@ -38,7 +38,7 @@ See [the previous post](/en/blog/spring-boot-pre-interview-guide-3) for Document
 
 - <strong>LAZY is the rule, EAGER is the exception</strong> — `@ManyToOne` and `@OneToOne` default to EAGER, so you have to override them explicitly. Leaving EAGER in place causes N+1 even with JPQL.
 - <strong>Fetch Join breaks paging; @BatchSize doesn't</strong> — Joining a collection and then paging triggers in-memory paging. When paging is required, @BatchSize is the right answer.
-- <strong>The Page vs Cursor decision pivots on "do you need the total count?"</strong> — If yes, use Page (Offset). For infinite scroll, use Cursor. For the middle ground, use Slice.
+- <strong>The Page vs. Cursor decision pivots on random page jumps and query performance</strong> — use Page (Offset) when arbitrary page-number jumps and total counts are required, Cursor when deep-page `OFFSET` scans, `COUNT(*)` cost, or live-insert duplicates matter (not just infinite scroll), and Slice for small `hasNext`-only lists.
 - <strong>Cache selection starts with server count</strong> — A single server is fine with Caffeine. Multiple servers, or strong consistency requirements, means Redis.
 - <strong>Projection is the default for list queries</strong> — For any list query that doesn't need to modify entities, switching to DTO Projection reduces the number of selected columns and cuts memory usage.
 
@@ -323,21 +323,21 @@ fun findByCategory(category: Category, pageable: Pageable): List<Product>
 
 ### 3.3 Offset vs Cursor — The Large-Dataset Fork
 
-The weakness of offset-based paging is that `OFFSET` forces a full scan of all preceding rows. On a millions-row table, requesting page 500 means scanning 500 × size rows before returning anything.
+The weakness of offset-based paging is that `OFFSET` forces the database to scan and discard all preceding rows—on a millions-row table, requesting `page=500` skips `500 × size` rows every time. Worse, if new records are inserted while a user reads page 1, page 2 returns duplicate rows.
 
-<strong>Cursor-based paging uses the ID of the last fetched record as the starting point for the next page, eliminating the leading-row scan entirely.</strong>
+<strong>Cursor-based paging jumps directly to the next anchor via the B-Tree index, eliminating leading-row scans, `COUNT(*)` overhead, and live-insert duplicates at once.</strong> Even outside infinite-scroll UIs, teams choose Cursor for high-volume order histories, logs, and batch/sync APIs purely for stable `O(log N)` query performance.
 
 Use this decision tree to choose.
 
 ```mermaid
 flowchart TD
-    A([Start pagination]) --> B{Total count\nrequired?}
-    B -->|Yes| C[Page\nSELECT + COUNT]
-    B -->|No| D{Infinite scroll /\nSNS feed?}
-    D -->|Yes| E{Dataset in\nmillions of rows?}
-    D -->|No| F[Slice\nhasNext only]
-    E -->|Yes| G[Cursor-based\nid < :cursor]
-    E -->|No| F
+    A(["Start pagination"]) --> B{"Arbitrary page jump<br/>or total count required?"}
+    B -- Yes --> C{"Is deep OFFSET<br/>a bottleneck?"}
+    C -- No --> P1["Page (Standard Offset)<br/>SELECT + COUNT"]
+    C -- Yes --> P2["Page + Covering Index<br/>(Deferred Join)"]
+    B -- No --> D{"Large-dataset query speed or<br/>live-insert consistency critical?"}
+    D -- Yes --> G["Cursor-based<br/>WHERE id < :cursor"]
+    D -- No --> F["Slice<br/>hasNext only"]
 ```
 
 The core of a cursor implementation is using the last item's ID as the anchor for the next request.
@@ -403,7 +403,9 @@ data class CursorResponse<T>(
 
 </details>
 
-> <strong>Assignment recommendation</strong>: Use Offset (Page) as the default. Adding a paragraph to your README explaining cursor pagination and its trade-offs is a reliable way to earn bonus points.
+> <strong>Assignment recommendation</strong>:
+> Use Offset (`Page`) when the prompt mandates `page`, `totalElements`, and arbitrary page jumps—and mention covering-index Deferred Join ([Practical Guide Part 5](/en/blog/springboot-practical-guide-5)) for scaling Offset.
+> When the API contract is open or the prompt focuses on feeds, logs, or high-volume lists, implementing Cursor directly and documenting its `OFFSET` and live-duplicate advantages in your README earns strong bonus points.
 
 ### 3.4 Aside: COUNT Query Optimization
 
