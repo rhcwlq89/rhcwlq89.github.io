@@ -2,43 +2,37 @@
 title: "Spring Boot Practical Guide Part 1: Concurrency Control and Inventory Management"
 description: "A practical Spring Boot 4 & Kotlin guide covering atomic UPDATEs, production-safe idempotency keys, distributed locks, Virtual Threads pitfalls, and AWS/Datadog alternatives"
 pubDate: "2026-01-25T10:00:00+09:00"
+updatedDate: "2026-12-17T03:15:00+09:00"
 lang: en
 tags: ["Spring Boot", "Concurrency", "Backend", "Practical Guide", "Redis", "Valkey"]
 heroImage: "../../../assets/SpringBootPracticalGuide1.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| - | **Part 1: Concurrency Control** | [Part 2: Caching Strategy](/en/blog/springboot-practical-guide-2) |
+This 9-part series documents real-world backend engineering problems and proven patterns for Spring Boot 4, Kotlin, and Java 21+ services.
+
+Concurrency bugs rarely surface in local testing, yet under production traffic bursts they immediately cause <strong>negative inventory, duplicate coupon redemptions, and double charges</strong>. The real craft is not slapping a distributed lock onto every endpoint, but choosing <strong>the simplest, safest mechanism that matches the problem</strong>.
+
+- <strong>Part 1 — Concurrency Control and Inventory Management (this post)</strong>
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-This series documents real-world backend engineering problems and proven patterns for Spring Boot 4, Kotlin, and Java 21+ services.
-
-Concurrency bugs rarely surface in local testing, yet under production traffic bursts they immediately cause **negative inventory, duplicate coupon redemptions, and double charges**. The real craft is not slapping a distributed lock onto every endpoint, but choosing **the simplest, safest mechanism that matches the problem**.
-
-**Topics covered in Part 1:**
-- Why concurrency bugs happen (the Check-Then-Act pattern)
-- Atomic UPDATE queries and `@Modifying` persistence context pitfalls
-- Production-grade idempotency keys (layer separation, owner-token lock release, payload hashing)
-- When distributed locks are actually needed, plus transaction-boundary and Watch Dog traps
-- Concurrency pitfalls under Java 21/25 Virtual Threads
-- Self-hosted open source vs. AWS (ElastiCache for Valkey, DynamoDB) and Datadog alternatives
-
-### Table of Contents
-
-- [1. Problem Definition: Why Is Concurrency Control Needed?](#1-problem-definition-why-is-concurrency-control-needed)
-- [2. Solution 1: Atomic Inventory Updates](#2-solution-1-atomic-inventory-updates)
-- [3. Solution 2: Idempotency Keys](#3-solution-2-idempotency-keys)
-- [4. When Distributed Locks Are Needed](#4-when-distributed-locks-are-needed)
-- [5. Distributed Locks Deep Dive and Production Pitfalls](#5-distributed-locks-deep-dive-and-production-pitfalls)
-- [6. Hands-On and Testing](#6-hands-on-and-testing)
-- [7. FAQ (Frequently Asked Questions)](#7-faq-frequently-asked-questions)
-- [Summary](#summary)
+- <strong>Skip distributed locks for simple inventory and coupon deductions</strong> — a single conditional `UPDATE` delegates mutual exclusion to the database's native row lock and prevents overselling cleanly.
+- <strong>Stop duplicate requests with idempotency keys</strong> — enforce per-user key scoping, request payload hashing, and owner-token lock release inside a dedicated facade layer.
+- <strong>Reserve distributed locks for real cross-node contention</strong> — cache stampedes, multi-instance scheduled jobs, and external payment serialization. Always acquire the lock outside the transaction and release it after commit.
+- <strong>Avoid blocking I/O inside `synchronized` on Java 21 Virtual Threads</strong> — use `ReentrantLock` (or upgrade to Java 24+) and keep lock wait times short relative to your database connection pool.
+- <strong>Weigh managed services in production</strong> — AWS ElastiCache for Valkey, DynamoDB Conditional Writes, and EventBridge Scheduler remove lock-infrastructure overhead when you lack dedicated operators.
 
 ---
 
@@ -48,15 +42,18 @@ Concurrency bugs rarely surface in local testing, yet under production traffic b
 
 Two users simultaneously order a product with only 1 unit remaining in stock:
 
-```
-Time    User A                User B                Stock (DB)
-─────────────────────────────────────────────────────────────
-T1      Check stock → 1        -                    1
-T2      -                    Check stock → 1        1
-T3      1 >= 1 → Can order!   -                    1
-T4      -                    1 >= 1 → Can order!   1
-T5      Decrease stock (1→0)   -                    0
-T6      -                    Decrease stock (0→-1)  -1 ❌
+```mermaid
+sequenceDiagram
+    participant A as User A
+    participant B as User B
+    participant DB as DB (Initial Stock: 1)
+
+    A->>DB: SELECT stock (returns 1)
+    B->>DB: SELECT stock (returns 1)
+    Note over A: 1 >= 1 passes
+    Note over B: 1 >= 1 passes
+    A->>DB: UPDATE stock = 0
+    B->>DB: UPDATE stock = -1 (Overselling)
 ```
 
 Two units sell out of a stock of one, causing **overselling**. The root cause is the **Check-Then-Act pattern**, where another transaction interleaves between reading and updating.
@@ -75,15 +72,16 @@ fun createOrderUnsafe(productId: Long, quantity: Int) {
 
 The same user clicks the order button twice due to latency or submits concurrent requests using the same coupon:
 
-```
-Time    User A (Request 1)        User A (Request 2)        Issue
-─────────────────────────────────────────────────────────────────
-T1      Check coupon → available   -
-T2      -                        Check coupon → available
-T3      Mark coupon as used        -
-T4      -                        Mark coupon as used        ⚠️ Duplicate use
-T5      Create order #1           -
-T6      -                        Create order #2           ⚠️ Duplicate order
+```mermaid
+sequenceDiagram
+    participant R1 as Request 1 (User A)
+    participant R2 as Request 2 (User A)
+    participant DB as DB (Coupon Unused)
+
+    R1->>DB: Check coupon (available)
+    R2->>DB: Check coupon (available)
+    R1->>DB: Mark used + create order #1
+    R2->>DB: Mark used + create order #2 (Duplicate)
 ```
 
 ### 1.3 Summary of Problems and Solutions
@@ -104,17 +102,14 @@ T6      -                        Create order #2           ⚠️ Duplicate orde
 
 An operation that evaluates the condition and applies the state transition in **one indivisible statement**, leaving no window for another transaction to interleave.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Normal Approach (3 steps)         Atomic Approach (1 step)  │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  1. SELECT stock     ← Can be interleaved                   │
-│  2. App calculates   ← Can be interleaved     vs  1. UPDATE │
-│  3. UPDATE stock     ← Can be interleaved         WHERE cond│
-│                                                             │
-│  ❌ Race Condition occurs           ✅ DB guarantees atomicity│
-└─────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph Normal["Normal Approach (3 steps — Race Condition)"]
+        N1["1. SELECT stock"] --> N2["2. App calculates"] --> N3["3. UPDATE stock"]
+    end
+    subgraph Atomic["Atomic Approach (1 step — DB guarantees atomicity)"]
+        A1["UPDATE ... WHERE stock >= qty"]
+    end
 ```
 
 ### 2.2 Comparison: Traditional vs. Atomic Approach
@@ -184,44 +179,28 @@ fun decreaseStocksForOrder(orderItems: List<OrderItemRequest>) {
 
 ### 2.4 Behavior Under Concurrent Requests
 
-```
-Time    User A                             User B
-────────────────────────────────────────────────────────────
-        Stock: 1 item
+```mermaid
+sequenceDiagram
+    participant A as User A
+    participant B as User B
+    participant DB as DB (Initial Stock: 1)
 
-T1      UPDATE WHERE stock >= 1           UPDATE WHERE stock >= 1
-        ↓                                 ↓
-        Acquires DB Row Lock              Waiting for DB Row Lock...
-
-T2      Changes stock to 0                (Waiting)
-        COMMIT
-
-T3      updateCount = 1 ✅                 Acquires DB Row Lock
-                                          stock(0) >= 1? → FALSE
-
-T4                                        updateCount = 0 ❌
-                                          → INSUFFICIENT_STOCK
+    A->>DB: UPDATE WHERE stock >= 1 (Acquires Row Lock)
+    B->>DB: UPDATE WHERE stock >= 1 (Waits for Row Lock)
+    A->>DB: stock = 0, COMMIT (affected = 1)
+    DB-->>B: Acquires Row Lock, re-evaluates stock(0) >= 1 (false)
+    DB-->>B: affected = 0 (INSUFFICIENT_STOCK)
 ```
 
 ### 2.5 Why Does This Work? (DB Row Lock)
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  InnoDB (MySQL 8.4) / PostgreSQL Row-Level Lock             │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  When an UPDATE statement executes:                          │
-│  1. Acquires an Exclusive Lock (X-Lock) on the target row   │
-│  2. Other transactions cannot modify the same row (they wait)│
-│  3. Lock released after COMMIT → next transaction proceeds  │
-│                                                             │
-│  ※ The WHERE clause is re-evaluated against latest committed │
-│    data after lock acquisition → updateCount = 0 if empty   │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+InnoDB (MySQL 8.4) and PostgreSQL serialize concurrent `UPDATE` statements on the same row using row-level locks:
 
-> **Key Insight**: The database's native row lock already serializes updates to the same row, so simple inventory and coupon deductions do not need a distributed lock.
+1. The first transaction acquires an Exclusive Lock (X-Lock) on the target row.
+2. Concurrent transactions block until that lock is released.
+3. After `COMMIT`, the next transaction re-evaluates the `WHERE` predicate against the latest committed row. Because stock is now `0`, `updateCount` returns `0`.
+
+> <strong>Key Insight</strong>: The database's native row lock already serializes updates to the same row, so simple inventory and coupon deductions do not need a distributed lock.
 
 ---
 
@@ -457,7 +436,7 @@ fun processPayment(userId: Long, amount: Long) {
 
 ### 5.1 How Distributed Locks Work in Redis / Valkey
 
-#### Redisson's Lua Script (Lock Acquisition)
+<strong>Redisson's Lua Script (Lock Acquisition)</strong>
 
 ```lua
 if redis.call('exists', KEYS[1]) == 0 then
@@ -475,39 +454,60 @@ end
 return redis.call('pttl', KEYS[1])
 ```
 
-#### Watch Dog Auto-Renewal
+<strong>Watch Dog Auto-Renewal</strong>
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Redisson Watch Dog (Background Timer)                   │
-│                                                         │
-│  Activates automatically when leaseTime is omitted (-1)  │
-│  (default 30 seconds)                                   │
-│  Renews TTL every lockWatchdogTimeout/3 (10s) while held │
-│                                                         │
-│  [Business logic 10s elapsed] → Renew TTL to 30s        │
-│  [Business logic 20s elapsed] → Renew TTL to 30s        │
-│  [Business logic complete] → Release lock               │
-└─────────────────────────────────────────────────────────┘
+When `leaseTime` is omitted (or `-1`), Redisson's Watch Dog background timer sets a 30-second TTL and renews it every `lockWatchdogTimeout / 3` (10 seconds) until `unlock()` runs.
+
+```mermaid
+sequenceDiagram
+    participant App as App Thread
+    participant WD as Redisson Watch Dog
+    participant R as Redis / Valkey
+
+    App->>R: tryLock(waitTime, unit) (TTL 30s)
+    Note over App: Business logic (10s elapsed)
+    WD->>R: PEXPIRE 30s
+    Note over App: Business logic (20s elapsed)
+    WD->>R: PEXPIRE 30s
+    App->>R: unlock()
 ```
 
 ### 5.2 The #1 Production Pitfall: Lock Inside `@Transactional`
 
-Acquiring and releasing a distributed lock inside a `@Transactional` method causes a **classic consistency bug**:
+Acquiring and releasing a distributed lock inside a `@Transactional` method causes a <strong>classic consistency bug</strong>:
 
+```mermaid
+sequenceDiagram
+    participant A as Thread A (Wrong Order)
+    participant DB as DB (Initial Stock: 10)
+    participant B as Thread B
+
+    A->>DB: 1. Start TX
+    Note over A: 2. Acquire lock
+    A->>DB: 3. UPDATE stock 10 → 9 (uncommitted)
+    Note over A: 4. Unlock (before commit!)
+    Note over B: 5. Acquire lock
+    B->>DB: 6. SELECT stock → reads 10 (Stale!)
+    A->>DB: 7. COMMIT TX
 ```
-❌ Wrong Order (lock acquired and released inside @Transactional)
 
-Thread A: [TX Start] → [Lock] → [Stock 10→9] → [Unlock] ──(before commit!)──▶ [TX COMMIT]
-Thread B:                                        [Lock] → [Reads Stock 10!] ❌
+Always acquire the lock first, run and commit the transaction inside it, and release the lock last:
 
-✅ Correct Order (lock wraps the entire transaction)
+```mermaid
+sequenceDiagram
+    participant A as Thread A (Correct Order)
+    participant DB as DB (Initial Stock: 10)
+    participant B as Thread B
 
-Thread A: [Lock] → [TX Start] → [Stock 10→9] → [TX COMMIT] → [Unlock]
-Thread B:                                                     [Lock] → [Reads Stock 9] ✅
+    Note over A: 1. Acquire lock
+    A->>DB: 2. Start TX + UPDATE stock 10 → 9
+    A->>DB: 3. COMMIT TX
+    Note over A: 4. Unlock
+    Note over B: 5. Acquire lock
+    B->>DB: 6. SELECT stock → reads 9 (Consistent)
 ```
 
-Always enforce **Acquire Lock → Start TX → Commit TX → Release Lock** by separating a non-transactional `Facade` from the `@Transactional` `Service` (or using `TransactionTemplate`).
+Enforce this ordering by separating a non-transactional `Facade` from the `@Transactional` `Service` (or using `TransactionTemplate`).
 
 ```kotlin
 @Service
@@ -549,37 +549,18 @@ When `spring.threads.virtual.enabled=true` is enabled in Spring Boot 4, every HT
 | **Conflict Handling** | Application retry | DB wait queue | External store |
 | **Implementation** | `@Version` | `@Lock(PESSIMISTIC_WRITE)` | Redisson / ShedLock |
 
-#### Decision Flow
+<strong>Decision Flow</strong>
 
-```
-                        Start
-                          │
-                          ▼
-                  ┌───────────────┐
-                  │ Are conflicts  │
-                  │ frequent?      │
-                  └───────────────┘
-                     │         │
-                    No        Yes
-                     │         │
-                     ▼         ▼
-              ┌──────────┐  ┌───────────────┐
-              │ Use       │  │ Is lock hold  │
-              │ Optimistic│  │ time long?    │
-              │ Lock      │  │ (>100ms)      │
-              └──────────┘  └───────────────┘
-                               │         │
-                              No        Yes
-                               │         │
-                               ▼         ▼
-                        ┌──────────┐  ┌──────────┐
-                        │ Use       │  │ Use       │
-                        │Pessimistic│  │Distributed│
-                        │ Lock      │  │ Lock      │
-                        └──────────┘  └──────────┘
+```mermaid
+flowchart TD
+    Start([Start]) --> Q1{Are conflicts frequent?}
+    Q1 -->|No| Opt[Use Optimistic Lock]
+    Q1 -->|Yes| Q2{"Is lock hold time long? (>100ms)"}
+    Q2 -->|No| Pess[Use Pessimistic Lock]
+    Q2 -->|Yes| Dist[Use Distributed Lock]
 ```
 
-#### Practical Recommendations
+<strong>Practical Recommendations</strong>
 
 | Use Case | Recommended Approach | Reason |
 |----------|---------------------|--------|
