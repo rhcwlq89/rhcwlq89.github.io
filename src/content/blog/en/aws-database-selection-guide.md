@@ -1,7 +1,8 @@
 ---
-title: "AWS Database Selection Guide: EC2+Docker vs RDS vs Aurora"
-description: "How to choose between running a DB directly on EC2 with Docker, RDS, Aurora, and Aurora Serverless v2 — a detailed comparison based on cost, performance, and operational burden"
+title: "AWS Database Selection Guide: EC2+Docker vs. RDS vs. Aurora"
+description: "Compare self-hosted EC2 Docker databases, Amazon RDS, and Amazon Aurora (Provisioned, Read Replicas, and Serverless v2 with 0 ACU auto-pause) across cost, performance, availability, and operational overhead."
 pubDate: "2026-02-03T15:30:00+09:00"
+updatedDate: "2026-12-17T04:40:00+09:00"
 lang: en
 tags: ["AWS", "RDS", "Aurora", "EC2", "Docker", "Database", "MySQL", "PostgreSQL", "Infrastructure"]
 heroImage: "../../../assets/AwsDatabaseSelectionGuide.png"
@@ -9,767 +10,204 @@ heroImage: "../../../assets/AwsDatabaseSelectionGuide.png"
 
 ## Introduction
 
-When running a database on AWS, there are broadly five options to choose from:
+Running MySQL or PostgreSQL on AWS usually narrows down to five architectures: self-hosting in Docker on EC2, managed **Amazon RDS**, or cloud-native **Amazon Aurora** in Provisioned, Read Replica, or Serverless v2 configurations.
 
-1. **EC2 + Docker**: Install and operate the DB yourself
-2. **RDS**: AWS managed relational database
-3. **Aurora**: AWS-developed cloud-native DB
-4. **Aurora + Read Replica**: Aurora extended with read replicas for distributing read load
-5. **Aurora Serverless v2**: Auto-scaling serverless Aurora
+Picking poorly cuts both ways: trying to save $50/month on EC2 often trades away sleep to manual backups and failovers, while overbuilding with a multi-node Aurora cluster on day one burns steady baseline budget.
 
-"Isn't RDS convenient but expensive?", "When should I use Aurora?", "Can't I just run it in Docker on EC2?", "When is Serverless the right call?"
-
-If you're wrestling with these questions, this guide is for you.
+This guide compares all five options using 2026 standards—Graviton4 instances, `gp3` storage, Aurora Serverless v2 scaling down to 0 ACU, I/O-Optimized billing, and RDS Proxy—so you can match database architecture to team size and workload shape.
+For application-level connection pooling and read/write splitting, see [Spring Boot Practical Guide Part 5](/en/blog/springboot-practical-guide-5) and [Part 9](/en/blog/springboot-practical-guide-9).
 
 ---
 
-## Comparison at a Glance
+## TL;DR
 
-### Basic Options Comparison
-
-| Category | EC2 + Docker | RDS | Aurora |
-|----------|-------------|-----|--------|
-| **Management** | Self-managed | AWS-managed | AWS-managed |
-| **Cost** | Low (labor costs extra) | Medium | High |
-| **Availability** | Self-configured | Multi-AZ option | 3 AZ replication by default |
-| **Performance** | Depends on instance | Depends on instance | 5x MySQL, 3x PostgreSQL |
-| **Scalability** | Manual | Easy vertical scaling | Easy vertical/horizontal scaling |
-| **Backup/Recovery** | Self-implemented | Automated | Automated + fast recovery |
-| **Recommended For** | Learning/Testing | Small-mid production | Large-scale production |
-
-### Aurora Detailed Options Comparison
-
-Once you've decided on Aurora, choose the configuration that fits your workload.
-
-| Category | Provisioned | + Read Replica | Serverless v2 |
-|----------|-------------|----------------|---------------|
-| **Configuration** | Writer only | Writer + N Readers | Auto-scaling |
-| **Cost** | Fixed | Proportional to Reader count | Usage-based |
-| **Read Scaling** | Limited | Up to 15 replicas | Automatic |
-| **Traffic Handling** | Manual scaling | Add Readers | Auto-scaling |
-| **Recommended For** | Stable traffic | 80%+ reads | Highly variable traffic |
-| **Monthly Cost Example** | ~$250 | ~$700 (2 Readers) | $50~400 (variable) |
-
-### Storage Architecture Comparison
-
-| Service | Storage | Billing Model |
-|---------|---------|---------------|
-| **EC2 + Docker** | EBS (gp2, gp3, etc.) | Based on provisioned size |
-| **RDS** | EBS (gp2, gp3, io1) | Based on provisioned size |
-| **Aurora** | Custom distributed storage | Based on actual usage |
-
-- **EC2/RDS**: If you provision 100GB, you pay for 100GB even if you only use 30GB
-- **Aurora**: Pay only for what you actually use, auto-scales from 10GB to 128TB
-
-```
-Aurora Storage Characteristics:
-- 6 replicas automatically stored across 3 AZs (high availability built-in)
-- No need to pre-specify size (auto-expanding)
-- Seoul Region: $0.12/GB/month
-- I/O cost separate: $0.24 per million requests
-
-Cost Example (100GB basis):
-- RDS (gp3): 100GB x $0.131 = $13.1/month (fixed)
-- Aurora: 100GB x $0.12 = $12/month + I/O costs (variable)
-```
-
-> Aurora Provisioned and Serverless v2 use the same storage, so the storage cost structure is identical. The only difference is in compute costs (instances vs ACU).
-
-### I/O-Optimized Option
-
-Aurora charges I/O costs separately, and for I/O-heavy workloads, the I/O-Optimized option may be more cost-effective.
-
-| Option | Storage | I/O Cost |
-|--------|---------|----------|
-| **Standard** | $0.12/GB/month | $0.24/million requests |
-| **I/O-Optimized** | $0.15/GB/month | Free (included) |
-
-```
-Selection Criteria:
-- I/O costs are less than 25% of total Aurora cost -> Standard
-- I/O costs are 25% or more of total Aurora cost -> I/O-Optimized
-
-How to Check:
-- View Aurora I/O costs in AWS Cost Explorer
-- Or monitor VolumeReadIOPs, VolumeWriteIOPs in CloudWatch
-```
+- <strong>Default to Amazon RDS Multi-AZ (`db.m8g`/`db.t4g` + `gp3`) for small-to-medium production</strong> — automated backups, point-in-time recovery, minor patching, and automatic failover at predictable cost.
+- <strong>Move to Amazon Aurora when reads exceed 80% or you need sub-30-second failover</strong> — shared 6-way storage across 3 AZs keeps Read Replica lag in milliseconds.
+- <strong>Choose Aurora Serverless v2 for spiky or idle-heavy workloads</strong> — scales per second from 0 ACU (auto-pause) up to 256 ACU.
+- <strong>Switch Aurora to `I/O-Optimized` once I/O exceeds 25% of total cluster spend</strong> — slightly higher storage and compute rates eliminate per-request I/O charges entirely.
+- <strong>Keep EC2 + Docker databases for dev, testing, and learning</strong> — once production data matters, operational labor and outage risk outweigh raw EC2 savings.
 
 ---
 
-## Option 1: EC2 + Docker DB
+## 1. Architecture and Cost Overview
 
-Run MySQL, PostgreSQL, etc. directly on an EC2 instance using Docker.
+### 1.1 Comparing the Three Foundations
 
-### Configuration Example
+| Criterion | EC2 + Docker DB | Amazon RDS | Amazon Aurora |
+|-----------|-----------------|------------|---------------|
+| **Operations** | Self-managed | AWS-managed | AWS-managed (cloud-native) |
+| **High Availability** | DIY replication & failover | Multi-AZ (60–120s failover) | Built-in 6-way across 3 AZs (<30s failover) |
+| **Storage Billing** | EBS (`gp3`, provisioned GB) | EBS (`gp3`/`io2`, provisioned GB) | Distributed shared storage (10 GB–128 TB, pay-for-used) |
+| **Read Scaling** | Manual replicas | Async Read Replicas (up to 15) | Shared-storage Read Replicas (up to 15, ms lag) |
+| **Backup & Recovery** | Custom cron + S3 scripts | Automated snapshots + PITR | Automated snapshots + PITR + Fast Clone + Backtrack |
+| **Best Fit** | Dev, test, learning | Default for small-to-medium prod | Large-scale, high-throughput, or variable prod |
 
-```yaml
-# docker-compose.yml
-version: '3.8'
-services:
-  mysql:
-    image: mysql:8.0
-    container_name: mysql
-    restart: unless-stopped
-    environment:
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
-      MYSQL_DATABASE: ${DB_NAME}
-      MYSQL_USER: ${DB_USER}
-      MYSQL_PASSWORD: ${DB_PASSWORD}
-    ports:
-      - "3306:3306"
-    volumes:
-      - mysql_data:/var/lib/mysql
-      - ./my.cnf:/etc/mysql/conf.d/my.cnf
-    command: --default-authentication-plugin=mysql_native_password
+### 1.2 Aurora Storage and the 25% I/O-Optimized Rule
 
-volumes:
-  mysql_data:
-```
+With EC2 or RDS, provisioning 100 GB of EBS bills for 100 GB even when you store 30 GB. Aurora bills strictly for actual bytes stored and auto-grows in 10 GB increments up to 128 TB.
 
-### Advantages
+Aurora Standard charges separately per million I/O requests. For I/O-heavy workloads, **Aurora I/O-Optimized** removes per-request I/O billing completely:
 
-- **Cost savings**: 30-50% cheaper than RDS (same specs)
-- **Full control**: Control everything from OS level to DB configuration
-- **Flexible configuration**: Custom plugins, special settings possible
-- **Multi-service**: Run multiple containers on a single EC2 instance
+| Aurora Storage Tier | Pricing Model | When to Choose |
+|---------------------|---------------|----------------|
+| **Aurora Standard** | Storage (GB) + compute + per-million I/O charges | I/O spend is under 25% of total Aurora bill |
+| **Aurora I/O-Optimized** | Slightly higher storage & compute rates, $0 I/O charges | I/O spend is 25% or more of total Aurora bill |
 
-### Disadvantages
-
-- **Operational burden**: Patching, backups, monitoring, and incident response all on you
-- **Difficult high availability**: Must implement replication and failover yourself
-- **Security responsibility**: Security patches and encryption managed manually
-- **Incident response**: If the DB dies at 3 AM, you handle it yourself
-
-### Things You Must Implement Yourself
-
-```bash
-# 1. Automated backup script (crontab)
-0 3 * * * /home/ec2-user/scripts/mysql-backup.sh
-
-# 2. Monitoring (CloudWatch Agent or Prometheus)
-# 3. Log rotation
-# 4. Security patch application
-# 5. Disk capacity management
-# 6. Replication setup (if high availability is needed)
-```
-
-### Cost Example (Seoul Region)
-
-```
-t3.medium (2 vCPU, 4GB) + 100GB gp3
-- EC2: $0.052/hour x 730 hours = ~$38/month (~50,000 won)
-- EBS: 100GB x $0.096 = ~$10/month (~13,000 won)
-- Total: ~$48/month (~63,000 won)
-```
-
-### Recommended Scenarios
-
-- Development/testing environments
-- Early-stage startups where cost is the top priority
-- DB tuning/learning purposes
-- Cases requiring special DB configurations
+> <strong>Note</strong>:
+> Check `StorageIOUsage` under `RDS` in AWS Cost Explorer—if it crosses 25% of your Aurora cluster cost, switching to I/O-Optimized pays off immediately.
 
 ---
 
-## Option 2: Amazon RDS
+## 2. Deep Dive into Each Option
 
-A managed relational database service operated by AWS.
-Supports MySQL, PostgreSQL, MariaDB, Oracle, and SQL Server.
+### 2.1 Option 1: EC2 + Docker DB
 
-### Architecture
+Running MySQL or PostgreSQL in Docker on EC2 saves 30–50% on raw infrastructure compared with RDS, but your team owns automated backups, disk expansion, security patching, encryption, and midnight failovers.
+
+- **Good fit**: local/dev/staging sandboxes, sub-$50 prototypes, or custom database extensions unsupported on RDS.
+- **Production caveat**: saving ~$20–$40/month on a `t4g.medium` disappears instantly during a single data-loss incident or unscheduled downtime.
+
+### 2.2 Option 2: Amazon RDS
+
+Amazon RDS manages patching, daily snapshots, 5-minute Point-in-Time Recovery (PITR), KMS encryption, and synchronous Multi-AZ failover for MySQL, PostgreSQL, MariaDB, Oracle, and SQL Server.
 
 ![RDS.png](../../../assets/AWS_DATABASE/RDS.png)
 
-### Advantages
+- **2026 baseline**: `db.t4g.medium` Single-AZ + `gp3` for dev; **`db.m8g` or `db.r8g` Multi-AZ + `gp3` + Storage Auto Scaling** for production.
+- **Near-zero-downtime upgrades**: use **RDS Blue/Green Deployments** to test major version upgrades or schema changes on a synced staging twin and switch over in under a minute.
+- **Approximate cost (Seoul, 100 GB `gp3`)**: ~$65/month for `db.t4g.medium` Single-AZ; ~$130/month for Multi-AZ.
 
-- **Automated management**: Patching, backups, and monitoring are automated
-- **High availability**: Automatic failover with Multi-AZ deployment
-- **Security**: Data-at-rest encryption, IAM integration
-- **Scalability**: Change specs with just a few clicks
-- **Point-in-Time Recovery**: Restore to a specific point in time
+### 2.3 Option 3: Amazon Aurora (Provisioned)
 
-### Disadvantages
-
-- **Cost**: 1.5-2x more expensive than running on EC2 directly
-- **Limited customization**: No OS access, some configuration restrictions
-- **Vendor lock-in**: Tied to AWS
-
-### What AWS Handles for You
-
-| Item | Description |
-|------|-------------|
-| **Automatic Backups** | Daily snapshots, transaction logs every 5 minutes |
-| **Patch Management** | Automatic minor version upgrades |
-| **Monitoring** | Automatic CloudWatch metric collection |
-| **Failover** | Automatic failover with Multi-AZ (60-120 seconds) |
-| **Encryption** | Data-at-rest encryption with KMS |
-| **Snapshots** | Manual/automatic snapshot support |
-
-### Cost Example (Seoul Region)
-
-```
-db.t3.medium (2 vCPU, 4GB) + 100GB gp2, Single-AZ
-- Instance: $0.073/hour x 730 hours = ~$53/month (~70,000 won)
-- Storage: 100GB x $0.131 = ~$13/month (~17,000 won)
-- Total: ~$66/month (~87,000 won)
-
-Multi-AZ:
-- Instance: $0.146/hour x 730 hours = ~$107/month (~140,000 won)
-- Storage: 100GB x $0.262 = ~$26/month (~34,000 won)
-- Total: ~$133/month (~175,000 won)
-```
-
-### Key Configuration
-
-```bash
-# Parameter group configuration example
-max_connections = 150
-innodb_buffer_pool_size = {DBInstanceClassMemory*3/4}
-slow_query_log = 1
-long_query_time = 2
-```
-
-### Recommended Scenarios
-
-- Small to mid-scale production environments
-- Teams with limited operations staff
-- Services where stability is critical
-- Standard RDBMS use cases
-
----
-
-## Option 3: Amazon Aurora
-
-A cloud-native database developed in-house by AWS.
-Compatible with MySQL and PostgreSQL.
-
-### Architecture
+Aurora decouples compute from a purpose-built distributed storage layer replicated six ways across three AZs, compatible with MySQL 8.x and PostgreSQL 16/17.
 
 ![Aurora.png](../../../assets/AWS_DATABASE/Aurora.png)
 
-### Advantages
+- **Standout features**: sub-30-second failover, **Fast Clone** for instant copy-on-write staging databases, and **Aurora Global Database** with sub-second cross-Region replication.
+- **Recommended instances**: Graviton4 **`db.r8g.large`** (2 vCPU, 16 GB RAM) and up for steady production throughput.
 
-- **Performance**: 5x faster than MySQL, 3x faster than PostgreSQL
-- **High availability**: 6 replicas across 3 AZs, automatic recovery
-- **Fast failover**: Failover within 30 seconds
-- **Auto-expanding storage**: Automatic scaling from 10GB to 128TB
-- **Fast replication**: Quick Read Replica addition
-- **Backtrack**: Rewind the database to a past point in time
+### 2.4 Option 4: Aurora + Read Replicas
 
-### Disadvantages
+For read-heavy workloads (80%+ reads), attach up to 15 Read Replicas sharing the same underlying storage volume with typical replication lag of 10–20 ms.
 
-- **Cost**: 20-30% more expensive than RDS
-- **Minimum cost**: Base cost incurred even for small workloads
-- **Complexity**: Overkill for small projects
+```mermaid
+flowchart TB
+    App["Spring Boot / API Tier"]
+    Writer["Writer Endpoint (Writes)"]
+    Reader["Reader Endpoint (Auto Load-Balanced)"]
+    WNode["Writer Instance"]
+    R1["Reader Replica 1"]
+    R2["Reader Replica 2"]
+    Storage[("Aurora Shared Distributed Storage (3 AZ, 6 Copies)")]
 
-### Aurora-Exclusive Features
-
-| Feature | Description |
-|---------|-------------|
-| **Aurora Serverless v2** | Auto-scaling, pay-per-use |
-| **Global Database** | Cross-region replication under 1 second |
-| **Backtrack** | Rewind up to 72 hours back |
-| **Clone** | Full DB clone in minutes |
-| **Parallel Query** | Query processing at the storage layer |
-
-### Cost Example (Seoul Region)
-
-```
-db.r6g.large (2 vCPU, 16GB) + 100GB storage
-- Instance: $0.313/hour x 730 hours = ~$229/month (~30만원, approx. $229)
-- Storage: 100GB x $0.12 = ~$12/month (~16,000 won)
-- I/O: $0.24 per million requests (varies with usage)
-- Total: ~$250/month (~33만원) (excluding I/O)
-
-Aurora Serverless v2 (min 0.5 ACU ~ max 16 ACU)
-- Per ACU: $0.12/hour
-- Storage: 100GB x $0.12 = ~$12/month
-- Minimum cost (holding 0.5 ACU): ~$44/month + storage
+    App -->|INSERT / UPDATE| Writer --> WNode
+    App -->|SELECT| Reader --> R1
+    Reader --> R2
+    WNode --> Storage
+    R1 --> Storage
+    R2 --> Storage
 ```
 
-### Recommended Scenarios
+Route writes to the cluster endpoint (`cluster-xxxx`) and `@Transactional(readOnly = true)` queries to the reader endpoint (`cluster-ro-xxxx`).
 
-- Large-scale traffic services
-- Write-heavy workloads
-- Services where high availability is mandatory
-- Stable traffic patterns
+### 2.5 Option 5: Aurora Serverless v2
+
+Aurora Serverless v2 scales compute per second in **ACUs (1 ACU ≈ 2 GB RAM + proportional vCPU)**.
+With **0 ACU auto-pause** supported since late 2024, idle dev environments and off-hours internal apps drop compute spend all the way to $0.
+
+```mermaid
+flowchart LR
+    Idle["Idle (0 ACU, Auto-Paused)"] -->|Auto-resume on first query| Normal["Baseline Traffic (0.5–4 ACU)"]
+    Normal -->|Instant scale-out| Peak["Peak / Campaign (Up to 256 ACU)"]
+    Peak -->|Scale-in after peak| Normal
+```
+
+| ACU Range | Approx. Memory | Rough Provisioned Equivalent | Best Fit |
+|-----------|----------------|------------------------------|----------|
+| `0`–`4` ACU | 0–8 GB | Auto-paused to `db.t4g.large` | Dev/staging and infrequent internal apps (~15s resume acceptable) |
+| `0.5`–`16` ACU | 1–32 GB | Always warm to `db.r8g.xlarge` | Small-to-medium prod with strong day/night swings |
+| `4`–`64+` ACU | 8–128+ GB | `db.r8g.large` to large clusters | Event-driven commerce and multi-tenant B2B SaaS |
+
+**Hybrid pattern**: run a **Provisioned Writer** (`db.r8g.large`) for steady write latency alongside a **Serverless v2 Reader** (`0.5–32 ACU`) to absorb read spikes cost-effectively.
+
+> <strong>Caution</strong>:
+> If load stays flat 24/7, Serverless v2 costs more per hour than Provisioned instances—especially once 1- or 3-year Reserved Instances are applied.
 
 ---
 
-## Option 4: Aurora + Read Replica
+## 3. Decision Flowchart and Scenario Recommendations
 
-A configuration that adds Read Replicas to Aurora to maximize read performance.
-Ideal for services with heavy read traffic.
-
-### Architecture
-
-```
-                    +------------------+
-                    |   Application    |
-                    +--------+---------+
-                             |
-              +--------------+--------------+
-              |              |              |
-              v              v              v
-        +----------+   +----------+   +----------+
-        |  Writer  |   |  Reader  |   |  Reader  |
-        | Instance |   | Replica 1|   | Replica 2|
-        +----+-----+   +----+-----+   +----+-----+
-             |              |              |
-             +--------------+--------------+
-                            |
-                    +-------v-------+
-                    | Aurora Shared |
-                    |   Storage     |
-                    |   (3 AZ)      |
-                    +---------------+
+```mermaid
+flowchart TD
+    Start["Choose Database Architecture"] --> Prod{"Production workload?"}
+    Prod -- No --> Dev["EC2 + Docker or<br/>Aurora Serverless v2 (min 0 ACU)"]
+    Prod -- Yes --> Budget{"Small scale / budget under $150/mo?"}
+    Budget -- Yes --> RDSSingle["RDS Single-AZ / Multi-AZ<br/>(db.t4g + gp3)"]
+    Budget -- No --> Spiky{"High traffic variance or idle periods?"}
+    Spiky -- Yes --> ReadHeavy1{"80%+ read traffic?"}
+    ReadHeavy1 -- Yes --> Hybrid["Aurora Provisioned Writer +<br/>Serverless v2 Reader"]
+    ReadHeavy1 -- No --> Sv2["Aurora Serverless v2"]
+    Spiky -- No --> Scale{"Need <30s failover or massive read scale?"}
+    Scale -- Yes --> AuroraRR["Aurora Provisioned + Read Replicas"]
+    Scale -- No --> RDSMulti["RDS Multi-AZ (db.m8g / db.r8g)"]
 ```
 
-### Advantages
-
-- **Maximized read performance**: Add up to 15 Read Replicas
-- **Millisecond replication lag**: Fast synchronization through shared storage layer
-- **Automatic load balancing**: Reader Endpoint automatically distributes read traffic
-- **Fast failover**: Reader promoted to Writer within 30 seconds
-- **Cost-effective**: Read scaling is cheaper than write scaling
-
-### Disadvantages
-
-- **Increased cost**: Cost incurred per additional Reader instance
-- **Increased complexity**: Application must separate read/write endpoints
-- **Write performance limitations**: Writes still depend on a single Writer
-
-### Endpoint Configuration
-
-```yaml
-# Application configuration example
-datasource:
-  writer:
-    url: jdbc:mysql://mydb.cluster-xxxx.ap-northeast-2.rds.amazonaws.com:3306/mydb
-  reader:
-    url: jdbc:mysql://mydb.cluster-ro-xxxx.ap-northeast-2.rds.amazonaws.com:3306/mydb
-```
-
-### Cost Example (Seoul Region)
-
-```
-Writer: db.r6g.large (2 vCPU, 16GB)
-Reader: db.r6g.large x 2
-
-- Writer: $0.313/hour x 730 hours = ~$229/month
-- Reader: $0.313/hour x 730 hours x 2 = ~$458/month
-- Storage: 100GB x $0.12 = ~$12/month
-- I/O: Varies with usage
-- Total: ~$700/month (~92만원, approx. $700) (excluding I/O)
-```
-
-### Recommended Scenarios
-
-- Services with a read:write ratio of 80:20 or higher
-- Services with heavy reporting/analytics queries
-- Services with high API query traffic
-- Services that need fast responses even on cache misses
+| Scenario | Top Recommendation | Key Reason |
+|----------|--------------------|------------|
+| Dev, staging, sandboxes | Aurora Serverless v2 (0 ACU) or EC2 + Docker | Eliminates idle compute charges |
+| Small-to-medium prod, lean team | RDS Multi-AZ (`db.m8g`/`db.t4g` + `gp3`) | Automated backups and failover with minimal complexity |
+| Read-heavy APIs & reporting | Aurora Provisioned + Read Replicas | Shared-storage ms lag + built-in Reader Endpoint |
+| Strong day/night or event spikes | Aurora Serverless v2 (or Hybrid) | Per-second scaling removes peak over-provisioning |
+| Lambda or high-concurrency pods | Add **RDS Proxy** in front of RDS/Aurora | Connection multiplexing + up to 66% faster failover |
+| Multi-Region global apps | Aurora Global Database | Sub-second cross-Region replication and DR promotion |
 
 ---
 
-## Option 5: Aurora Serverless v2
+## 4. Migration Paths and Cost Optimization
 
-A serverless Aurora that auto-scales based on usage.
-Ideal for services with large traffic fluctuations or unpredictable traffic.
+### 4.1 Progressive Upgrade Paths
 
-### Architecture
+You do not need to over-architect on day one—AWS supports smooth incremental upgrades:
 
-```
-Low Traffic                          High Traffic
-    |                                    |
-    v                                    v
-+--------+                      +----------------+
-| 0.5 ACU|  ---- Auto Scale --> |    128 ACU     |
-+--------+                      +----------------+
-    |                                    |
-    +----------------+-------------------+
-                     |
-             +-------v-------+
-             | Aurora Shared |
-             |   Storage     |
-             +---------------+
+1. **EC2 self-hosted to RDS**: use `mysqldump` or `pg_dump` for small databases, or **AWS DMS (Database Migration Service)** with CDC for minimal-downtime cutover.
+2. **RDS to Aurora**: restore an Aurora cluster from an RDS snapshot, or attach an Aurora Read Replica to RDS and promote it with minimal downtime.
+3. **Scaling inside Aurora**: add Serverless v2 Readers to a Provisioned cluster or run zero-downtime upgrades with Blue/Green Deployments.
 
-ACU (Aurora Capacity Unit) = approx. 2GB memory
-```
+### 4.2 Production Cost and Security Essentials
 
-### Advantages
-
-- **Auto-scaling**: Automatically adjusts between 0.5 ACU and 128 ACU
-- **Per-second billing**: You only pay for the ACUs you use
-- **Fast scaling**: Capacity adjusts within seconds
-- **Minimal operational burden**: No need to worry about instance sizing
-- **Mix with Provisioned**: Writer as Provisioned, Reader as Serverless
-
-### Disadvantages
-
-- **Minimum cost exists**: 0.5 ACU is always maintained (cannot reach absolute $0)
-- **No cold start**: Unlike v1, always keeps a warm state
-- **Inefficient for predictable traffic**: Provisioned is cheaper for stable traffic
-
-### What Is an ACU?
-
-ACU (Aurora Capacity Unit) is the capacity unit for Serverless v2.
-1 ACU = approximately 2GB RAM + proportional vCPU allocation.
-
-| ACU | Memory | Comparable Provisioned Instance |
-|-----|--------|--------------------------------|
-| 0.5 | 1GB | Below db.t3.micro |
-| 2 | 4GB | db.t3.medium (2 vCPU, 4GB) |
-| 4 | 8GB | db.t3.large (2 vCPU, 8GB) |
-| 8 | 16GB | db.r6g.large (2 vCPU, 16GB) |
-| 16 | 32GB | db.r6g.xlarge (4 vCPU, 32GB) |
-| 32 | 64GB | db.r6g.2xlarge (8 vCPU, 64GB) |
-
-### Traffic Capacity by ACU
-
-These are rough estimates based on simple CRUD operations. Actual performance varies significantly depending on the workload.
-
-| ACU | Concurrent Connections | Queries Per Second (QPS) | Service Scale Example |
-|-----|----------------------|--------------------------|----------------------|
-| 0.5 | ~50 | ~100 | Development/testing |
-| 2 | ~200 | ~500 | Small service, DAU < 1K |
-| 4 | ~400 | ~1,000 | Small production, DAU 1-5K |
-| 8 | ~800 | ~3,000 | Mid-scale service, DAU 10-50K |
-| 16 | ~1,500 | ~6,000 | Mid-to-large service, DAU 50-200K |
-| 32 | ~3,000 | ~12,000 | Large-scale service, DAU 200K+ |
-
-> Warning: The figures above are for reference only. Depending on query complexity, index optimization, and read/write ratio, actual numbers can differ by 10x or more. Load testing before production deployment is essential.
-
-### ACU Scaling Configuration
-
-```
-Minimum ACU: 0.5 (approx. 1GB memory)
-Maximum ACU: 128 (approx. 256GB memory)
-
-Recommended Settings:
-- Development/Testing: 0.5 ~ 4 ACU
-- Small Production: 0.5 ~ 16 ACU
-- Mid-scale Production: 2 ~ 32 ACU
-- Large-scale Production: 8 ~ 128 ACU
-```
-
-### Cost Example (Seoul Region)
-
-```
-Per ACU: $0.12/hour
-
-Scenario 1: Almost no traffic at night
-- Daytime (12 hours): avg 8 ACU x $0.12 x 12 = $11.52/day
-- Nighttime (12 hours): avg 0.5 ACU x $0.12 x 12 = $0.72/day
-- Monthly: ~$367/month (~48만원) + storage
-
-Scenario 2: Event-driven traffic
-- Normal: 2 ACU x $0.12 x 700 hours = $168/month
-- Event (30 hours): 32 ACU x $0.12 x 30 = $115/month
-- Monthly: ~$283/month (~37만원) + storage
-
-vs Provisioned (always running db.r6g.xlarge)
-- $0.626/hour x 730 hours = ~$457/month (~60만원)
-```
-
-### Mixed Configuration with Provisioned
-
-```
-Writer: Provisioned (db.r6g.large) - Stable write processing
-Reader: Serverless v2 (0.5 ~ 16 ACU) - Auto-scales with read traffic
-
-Benefits:
-- Guaranteed write performance
-- Optimized read costs
-- Peak traffic handling
-```
-
-### Recommended Scenarios
-
-- Services with large traffic fluctuations (day/night, weekday/weekend differences)
-- Services with event-driven traffic spikes
-- New services (difficult to predict traffic)
-- Development/testing environments (cost optimization)
-- B2B SaaS (different usage patterns per client)
+- **Standardize on Graviton4 + `gp3`**: choosing `db.m8g`/`db.r8g` and `gp3` over legacy x86 and `gp2` cuts database bills by 15–25%.
+- **Apply Reserved Instances (1- or 3-year)**: steady 24/7 RDS Multi-AZ and Aurora Provisioned workloads save 30–55% with RIs.
+- **Private subnets + Secrets Manager**: keep databases in private subnets, allow inbound traffic solely from application Security Groups, and rotate credentials via Secrets Manager.
+- **Inspect Performance Insights before scaling up**: fix top wait events and missing indexes before paying for a larger instance class.
 
 ---
 
-## Scenario-Based Selection Guide
+## Recap
 
-### 1. Cost Is the Top Priority (Early-Stage Startup)
+Database selection on AWS comes down to **operational capacity** and **traffic variability**:
 
-```
-Recommendation: EC2 + Docker (or RDS Free Tier)
-
-Reason:
-- Can operate for under $50/month (~6.5만원)
-- Low traffic in the early stages means low operational burden
-- RDS Free Tier: db.t3.micro 750 hours/month free (12 months)
-```
-
-### 2. Stable Operations with Limited Staff
-
-```
-Recommendation: RDS (Multi-AZ)
-
-Reason:
-- Automated backups, patching, and failover
-- No night/weekend incident response burden
-- Manageable with just 1 operations person
-```
-
-### 3. Service with Heavy Read Traffic
-
-```
-Recommendation: Aurora + Read Replica
-
-Reason:
-- Add up to 15 Read Replicas
-- Millisecond replication lag (shared storage)
-- Automatic load balancing via Reader Endpoint
-- Effective when read:write ratio is 80:20 or higher
-
-Configuration Example:
-- Start with 1 Writer + 2 Readers
-- Add Readers as traffic increases
-```
-
-### 4. Service with Highly Variable Traffic
-
-```
-Recommendation: Aurora Serverless v2
-
-Reason:
-- Auto-scaling from 0.5 ACU to 128 ACU
-- Minimal cost during low traffic periods
-- Per-second billing
-- No need to worry about instance sizing
-
-Suitable Cases:
-- Large day/night traffic differences
-- Event-driven traffic spikes
-- New services (difficult to predict traffic)
-```
-
-### 5. Heavy Read Traffic + Highly Variable
-
-```
-Recommendation: Aurora Provisioned (Writer) + Serverless v2 (Reader)
-
-Reason:
-- Writer: Guaranteed stable write performance
-- Reader: Auto-scales with traffic
-- Costs increase only during peak times
-- Optimal cost-to-performance ratio
-```
-
-### 6. Global Service
-
-```
-Recommendation: Aurora Global Database
-
-Reason:
-- Read Replicas in up to 5 regions
-- Cross-region replication under 1 second
-- Automatic failover on regional failures
-```
-
-### 7. Development/Testing Environment
-
-```
-Recommendation: EC2 + Docker or RDS (Single-AZ)
-
-Reason:
-- Cost savings
-- High availability not needed
-- Quick creation/deletion
-```
+- **Baseline (§1–§2)**: use EC2 + Docker or 0-ACU Serverless v2 for non-production, and treat **RDS Multi-AZ** as the production floor.
+- **Scaling (§2–§3)**: step up to **Aurora + Read Replicas** for 80%+ read workloads or sub-30-second failover, and choose **Aurora Serverless v2** (or Hybrid) when traffic swings sharply.
+- **Optimization (§4)**: grow progressively from RDS to Aurora while combining Graviton4, `gp3`, I/O-Optimized (at the 25% I/O threshold), and RDS Proxy.
 
 ---
 
-## Decision Flowchart
+## Appendix
 
-```
-Start
-  |
-  v
-Is this a production environment? --- No --> EC2 + Docker or RDS Single-AZ
-  |
- Yes
-  |
-  v
-Monthly budget under $100? --- Yes --> RDS Single-AZ
-  |
- No
-  |
-  v
-Is high availability required? --- No --> RDS Single-AZ
-  |
- Yes
-  |
-  v
-Is traffic highly variable? --- Yes --+-> Heavy reads? --- Yes --> Provisioned + Serverless v2 Mixed
-  |                                   |
- No                                   +-- No --> Aurora Serverless v2
-  |
-  v
-Is read traffic heavy? --- Yes --> Aurora + Read Replica
-  |
- No
-  |
-  v
-Is it large-scale traffic? --- Yes --> Aurora (Provisioned)
-  |
- No
-  |
-  v
-RDS Multi-AZ
-```
+### Cross-Cloud Managed Database Equivalents
 
----
+| Category | AWS | Google Cloud | Microsoft Azure |
+|----------|-----|--------------|-----------------|
+| **Managed RDBMS** | Amazon RDS | Cloud SQL | Azure Database for MySQL / PostgreSQL |
+| **Cloud-Native High Performance** | Amazon Aurora | AlloyDB for PostgreSQL | Azure SQL Hyperscale |
+| **Globally Distributed SQL** | Aurora Global Database, Aurora DSQL | Cloud Spanner | Azure Cosmos DB |
 
-## Migration Paths
+### Related Guides and Official References
 
-### EC2 -> RDS
-
-```bash
-# 1. Backup with mysqldump
-mysqldump -h ec2-host -u user -p database > backup.sql
-
-# 2. Create RDS instance
-
-# 3. Restore to RDS
-mysql -h rds-endpoint -u user -p database < backup.sql
-
-# Or use AWS DMS (minimizes downtime)
-```
-
-### RDS -> Aurora
-
-```
-1. Create an RDS snapshot
-2. Restore an Aurora cluster from the snapshot (available in the console)
-3. Update application endpoints
-```
-
-### Direct Migration to Aurora
-
-```bash
-# Use AWS DMS (recommended)
-# - Online migration
-# - Minimizes downtime
-# - Real-time replication via CDC, then switch over
-```
-
----
-
-## Cost Optimization Tips
-
-### EC2 + Docker
-
-```
-- Use Spot Instances (development/testing)
-- Reserved Instances (1-year/3-year)
-- Use GP3 storage (20% cheaper than GP2)
-- Clean up unnecessary snapshots
-```
-
-### RDS
-
-```
-- Reserved Instances (1-year: 30%, 3-year: 50% discount)
-- Use Single-AZ for development environments
-- Choose the right instance size
-- Enable Storage Auto Scaling
-- Optimize with Performance Insights
-```
-
-### Aurora
-
-```
-- Reserved Instances (for Provisioned usage)
-- Aurora Serverless v2 (for variable traffic)
-- I/O-Optimized storage (I/O costs included)
-- Clean up unnecessary Reader instances
-```
-
----
-
-## Production Checklist
-
-### Security
-
-- [ ] Deploy in a private subnet within a VPC
-- [ ] Restrict access with security groups (allow only specific IPs/SGs)
-- [ ] Enable data-at-rest encryption
-- [ ] Enforce SSL/TLS connections
-- [ ] Consider IAM authentication (RDS/Aurora)
-- [ ] Store sensitive information in Secrets Manager
-
-### Operations
-
-- [ ] Set up CloudWatch alarms (CPU, memory, connections, storage)
-- [ ] Enable slow query logging
-- [ ] Configure backup retention period (minimum 7 days)
-- [ ] Set maintenance window (during low-traffic hours)
-- [ ] Tune parameter groups
-
-### Cost
-
-- [ ] Review instance size appropriateness (monthly)
-- [ ] Consider Reserved Instances (for stable workloads)
-- [ ] Consider stopping dev/test environments at night
-- [ ] Clean up unnecessary snapshots
-
----
-
-## Summary
-
-| Scenario | Recommendation |
-|----------|---------------|
-| Learning/Testing | EC2 + Docker |
-| Early-stage startup | RDS Single-AZ (Free Tier) |
-| Small-scale production | RDS Single-AZ |
-| Mid-scale production | RDS Multi-AZ |
-| Large-scale production | Aurora (Provisioned) |
-| Heavy read traffic | Aurora + Read Replica |
-| Highly variable traffic | Aurora Serverless v2 |
-| Heavy reads + variable | Provisioned + Serverless v2 Mixed |
-| Global service | Aurora Global Database |
-
-**EC2 + Docker**: When you have the time and expertise to manage it yourself, and cost is the top priority
-
-**RDS**: When you want to reduce management overhead and need stability at a reasonable cost
-
-**Aurora (Provisioned)**: When you need top-tier performance and availability, and traffic is stable
-
-**Aurora + Read Replica**: When read traffic far exceeds write traffic
-
-**Aurora Serverless v2**: When traffic is unpredictable or highly variable
-
-Ultimately, there is no single right answer. Choose based on your team's capabilities, budget, and service requirements.
-Starting with RDS and migrating to Aurora as traffic grows is also a solid strategy.
-Even within Aurora, you can progressively scale: Provisioned -> Add Read Replicas -> Mix in Serverless.
-
----
-
-## Reference: Other Cloud Platform Comparison
-
-If you are considering Azure or GCP in addition to AWS, refer to the corresponding services below.
-
-| Type | AWS | Azure | GCP |
-|------|-----|-------|-----|
-| **Managed RDBMS** | RDS | Azure SQL Database | Cloud SQL |
-| **Cloud-Native** | Aurora | Azure SQL Hyperscale | AlloyDB |
-| **Serverless** | Aurora Serverless | Azure SQL Serverless | Cloud SQL (auto storage) |
-| **Global Distributed** | Aurora Global Database | Azure Cosmos DB | Cloud Spanner |
-| **MySQL Compatible** | RDS MySQL, Aurora MySQL | Azure Database for MySQL | Cloud SQL for MySQL |
-| **PostgreSQL Compatible** | RDS PostgreSQL, Aurora PostgreSQL | Azure Database for PostgreSQL | Cloud SQL for PostgreSQL, AlloyDB |
-
-### Platform-Specific Strengths
-
-- **Azure**: Familiar for existing SQL Server users, excellent integration with the Microsoft ecosystem
-- **GCP**: Strong BigQuery integration, AlloyDB is a high-performance PostgreSQL-compatible DB
-- **AWS**: Widest variety of options, Aurora's performance/availability is a key strength
-
-> Tip: If you are already using a particular cloud provider, using that platform's managed DB service is generally the most operationally efficient choice.
+- [AWS EC2 Guide](/en/blog/aws-ec2-guide) — EC2 generations, EBS `gp3`, security, and cost baselines
+- [AWS Bastion Host Guide](/en/blog/aws-bastion-host-guide) — secure private RDS port forwarding via SSM Session Manager
+- [Spring Boot Practical Guide Part 5: Database Optimization](/en/blog/springboot-practical-guide-5) — indexing, Read Replica routing, Aurora, and RDS Proxy in practice
+- [Amazon RDS Documentation](https://docs.aws.amazon.com/rds/)
+- [Amazon Aurora Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/)
+- [Amazon Aurora Serverless v2 Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.html)
+- [Amazon RDS Proxy Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy.html)
