@@ -2,9 +2,21 @@
 title: "Oh My OpenCode 설정 가이드: 터미널 AI 코딩 에이전트 완전 정복"
 description: "OpenCode에 Oh My OpenCode 플러그인을 설치하고 멀티 에이전트, LSP/AST 도구, MCP 통합까지 설정하는 실무 가이드"
 pubDate: 2026-02-08T20:00:00+09:00
-tags: ["OpenCode", "Oh My OpenCode", "AI", "Coding Agent", "Terminal", "DevOps"]
+updatedDate: 2026-12-17T03:25:00+09:00
+tags:
+  - OpenCode
+  - Oh My OpenCode
+  - AI
+  - Coding Agent
+  - Terminal
+  - DevOps
+  - Archived
 heroImage: "../../assets/OhMyOpenCodeSetupGuide.png"
 ---
+
+> <strong>아카이브 안내 (Deprecated)</strong>:
+> 이 글은 2026년 2월 기준의 OpenCode 및 Oh My OpenCode 생태계 기록입니다.
+> AI 코딩 에이전트와 플러그인 생태계가 빠르게 바뀌어 현재 버전과 설정 방식·모델 구성이 다를 수 있습니다.
 
 ## 서론
 

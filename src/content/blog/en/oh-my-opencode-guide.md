@@ -1,11 +1,16 @@
 ---
 title: "Oh My OpenCode Setup Guide: Mastering the Terminal AI Coding Agent"
 description: "A practical guide to installing Oh My OpenCode plugin for OpenCode and configuring multi-agent orchestration, LSP/AST tools, and MCP integrations"
-pubDate: 2026-02-08T20:00:00+09:00
+pubDate: "2026-02-08T20:00:00+09:00"
+updatedDate: "2026-12-17T03:25:00+09:00"
 lang: en
-tags: ["OpenCode", "Oh My OpenCode", "AI", "Coding Agent", "Terminal", "DevOps"]
+tags: ["OpenCode", "Oh My OpenCode", "AI", "Coding Agent", "Terminal", "DevOps", "Archived"]
 heroImage: "../../../assets/OhMyOpenCodeSetupGuide.png"
 ---
+
+> <strong>Archive Notice (Deprecated)</strong>:
+> This post is an archived snapshot of OpenCode and Oh My OpenCode from February 2026.
+> Because terminal AI coding agents and their plugin ecosystems evolve rapidly, commands, configurations, and model lineups may differ in current releases.
 
 ## Introduction
 
