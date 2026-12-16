@@ -1,8 +1,8 @@
 ---
-title: "Spring Boot SSO 연동 가이드: OAuth2/OIDC와 SAML 실무 구현"
+title: "인증 · SSO 실전 가이드 3편: Spring Boot SSO 실무 통합 (Keycloak · Okta · Entra ID)"
 description: "Spring Boot와 Spring Security로 Keycloak, Okta, Microsoft Entra ID와 OAuth2/OIDC·SAML 2.0 SSO를 연동하고, 역할 매핑·Single Logout·프록시 리다이렉트·테스트까지 실무 기준으로 정리합니다."
-pubDate: 2026-03-12T09:00:00+09:00
-updatedDate: 2026-12-17T04:29:00+09:00
+pubDate: 2026-03-12T11:00:00+09:00
+updatedDate: 2026-12-17T04:55:00+09:00
 tags:
   - Spring Boot
   - Spring Security
@@ -22,8 +22,12 @@ heroImage: "../../assets/SpringSsoIntegrationGuide.png"
 Spring Security는 **OAuth2/OIDC**와 **SAML 2.0** 두 프로토콜을 공식 지원한다.
 신규 웹·모바일 애플리케이션은 JSON·JWT 기반 OIDC를 기본으로 선택하고, 사내 레거시 IdP가 SAML만 지원할 때 SAML 2.0을 붙인다.
 
-이 글은 Spring Boot(Kotlin) 기준으로 OIDC 핵심 흐름, Keycloak 로컬 실습, Okta·Microsoft Entra ID 연동, SAML 2.0 구성, Single Logout, 프록시 환경 트러블슈팅과 `MockMvc` 테스트까지 실무에 바로 쓰는 패턴만 간추려 정리한다.
+이 글은 Spring Boot(Kotlin) 기준으로 Keycloak 로컬 실습, Okta·Microsoft Entra ID 연동, SAML 2.0 구성, Single Logout, 프록시 환경 트러블슈팅과 `MockMvc` 테스트까지 실무 통합 패턴을 정리한다.
 AWS 환경의 OIDC·SAML 자격 증명 페더레이션 원리는 [AWS Credential & Federation 심화 가이드](/blog/aws-credential-federation-deep-dive)에서 이어서 볼 수 있다.
+
+- 1편 — [OAuth 2.0 · OIDC + PKCE 프로토콜 가이드](/blog/oauth2-oidc-pkce-guide)
+- 2편 — [SAML 2.0 인증 가이드 (Microsoft Entra ID · Spring Security)](/blog/saml-authentication-guide)
+- <strong>3편 — Spring Boot SSO 실무 통합 가이드 (Keycloak · Okta · Entra ID) (이 글)</strong>
 
 ---
 

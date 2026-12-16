@@ -1,5 +1,5 @@
 ---
-title: "SAML 2.0 Authentication Guide: Concepts, Microsoft Entra ID, and Spring Security"
+title: "Authentication & SSO Practical Guide Part 2: SAML 2.0 (Microsoft Entra ID & Spring Security)"
 description: "A practical guide to SAML 2.0 protocol mechanics, Spring Security RP/AP terminology, Microsoft Entra ID setup, Spring Boot (Kotlin) integration, Single Logout, and production troubleshooting."
 pubDate: 2026-03-12T10:00:00+09:00
 updatedDate: 2026-12-17T04:50:00+09:00
@@ -20,8 +20,11 @@ heroImage: "../../../assets/SamlAuthenticationGuide.png"
 New web and mobile applications default to JSON/JWT-based OAuth 2.0 and OIDC.
 Still, enterprise integrations with Microsoft 365, Salesforce, and corporate Okta or Entra ID tenants frequently require **SAML 2.0**.
 
-In [Spring Boot SSO Integration Guide](/en/blog/spring-sso-integration-guide), we covered protocol selection and multi-IdP SSO architecture.
-This guide zooms in on SAML 2.0: protocol concepts, Microsoft Entra ID configuration, Spring Boot (Kotlin) integration, Single Logout (SLO), and production troubleshooting.
+After covering modern OAuth 2.0 and PKCE in [Part 1](/en/blog/oauth2-oidc-pkce-guide), this guide focuses on SAML 2.0 protocol concepts, Microsoft Entra ID configuration, Spring Boot (Kotlin) integration, Single Logout (SLO), and production troubleshooting.
+
+- Part 1 — [OAuth 2.0, OIDC & PKCE Protocol Guide](/en/blog/oauth2-oidc-pkce-guide)
+- **Part 2 — SAML 2.0 Authentication Guide (Microsoft Entra ID & Spring Security) (This post)**
+- Part 3 — [Spring Boot SSO Integration Guide (Keycloak, Okta & Entra ID)](/en/blog/spring-sso-integration-guide)
 
 ---
 

@@ -1,5 +1,5 @@
 ---
-title: "SAML 2.0 인증 가이드: 개념부터 Microsoft Entra ID · Spring Security 연동까지"
+title: "인증 · SSO 실전 가이드 2편: SAML 2.0 인증 (Microsoft Entra ID · Spring Security)"
 description: "SAML 2.0 프로토콜 구조와 Spring Security 용어(RP·AP) 매핑부터 Microsoft Entra ID 설정, Spring Boot(Kotlin) SAML2 구현, Single Logout, 프록시·인증서 트러블슈팅까지 실무 기준으로 정리합니다."
 pubDate: 2026-03-12T10:00:00+09:00
 updatedDate: 2026-12-17T04:50:00+09:00
@@ -20,8 +20,11 @@ heroImage: "../../assets/SamlAuthenticationGuide.png"
 신규 웹·모바일 앱은 JSON·JWT 기반 OAuth 2.0 / OIDC를 기본으로 선택한다.
 하지만 대기업 사내 시스템, Microsoft 365, Salesforce, Okta 엔터프라이즈 테넌트와 연동할 때는 여전히 **SAML 2.0**을 요구하는 현장이 많다.
 
-앞선 [Spring Boot SSO 연동 가이드](/blog/spring-sso-integration-guide)에서는 OAuth2/OIDC와 SAML의 선택 기준 및 전체 SSO 아키텍처를 다뤘다.
-이번 글은 SAML 2.0에 집중해 프로토콜 동작 원리, Microsoft Entra ID 설정, Spring Boot(Kotlin) 연동 구현, Single Logout(SLO), 운영 트러블슈팅까지 실무에 필요한 내용만 압축해 정리한다.
+앞선 [1편 — OAuth 2.0 · OIDC + PKCE 프로토콜 가이드](/blog/oauth2-oidc-pkce-guide)에서 현대 표준을 다뤘고, 이번 2편은 SAML 2.0 프로토콜 동작 원리, Microsoft Entra ID 설정, Spring Boot(Kotlin) 연동 구현, Single Logout(SLO), 운영 트러블슈팅을 압축해 정리한다.
+
+- 1편 — [OAuth 2.0 · OIDC + PKCE 프로토콜 가이드](/blog/oauth2-oidc-pkce-guide)
+- <strong>2편 — SAML 2.0 인증 가이드 (Microsoft Entra ID · Spring Security) (이 글)</strong>
+- 3편 — [Spring Boot SSO 실무 통합 가이드 (Keycloak · Okta · Entra ID)](/blog/spring-sso-integration-guide)
 
 ---
 

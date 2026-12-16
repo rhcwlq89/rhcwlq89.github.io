@@ -1,8 +1,8 @@
 ---
-title: "Spring Boot SSO Integration Guide: OAuth2/OIDC and SAML in Production"
+title: "Authentication & SSO Practical Guide Part 3: Spring Boot SSO Integration (Keycloak, Okta & Entra ID)"
 description: "Integrate Spring Boot and Spring Security with Keycloak, Okta, and Microsoft Entra ID over OAuth2/OIDC and SAML 2.0, covering role mapping, Single Logout, reverse-proxy redirects, shared sessions, and MockMvc testing."
-pubDate: "2026-03-12T09:00:00+09:00"
-updatedDate: "2026-12-17T04:29:00+09:00"
+pubDate: "2026-03-12T11:00:00+09:00"
+updatedDate: "2026-12-17T04:55:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "SSO", "OAuth2", "OIDC", "SAML", "Keycloak"]
 heroImage: "../../../assets/SpringSsoIntegrationGuide.png"
@@ -14,8 +14,12 @@ As internal tools and customer portals grow, **Single Sign-On (SSO)** becomes es
 
 Spring Security provides first-class support for both **OAuth2/OIDC** and **SAML 2.0**. New web and mobile services should default to JSON/JWT-based OIDC, reserving SAML 2.0 for legacy enterprise Identity Providers.
 
-This guide covers Spring Boot (Kotlin) OIDC setup, local Keycloak integration, Okta and Microsoft Entra ID configuration, SAML 2.0, Single Logout, reverse-proxy and session troubleshooting, and `MockMvc` testing.
+This guide covers Spring Boot (Kotlin) multi-IdP integration with local Keycloak, Okta, and Microsoft Entra ID, Single Logout, reverse-proxy and session troubleshooting, and `MockMvc` testing.
 For cloud IAM federation concepts behind OIDC and SAML, see [AWS Credential & Federation Deep Dive](/en/blog/aws-credential-federation-deep-dive).
+
+- Part 1 — [OAuth 2.0, OIDC & PKCE Protocol Guide](/en/blog/oauth2-oidc-pkce-guide)
+- Part 2 — [SAML 2.0 Authentication Guide (Microsoft Entra ID & Spring Security)](/en/blog/saml-authentication-guide)
+- **Part 3 — Spring Boot SSO Integration Guide (Keycloak, Okta & Entra ID) (This post)**
 
 ---
 
