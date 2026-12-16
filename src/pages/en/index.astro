@@ -4,10 +4,10 @@ import { getCollection } from "astro:content";
 import Footer from "../../components/Footer.astro";
 import Header from "../../components/Header.astro";
 import FormattedDate from "../../components/FormattedDate.astro";
-import { Image } from "astro:assets";
+import HeroImage from "../../components/HeroImage.astro";
 import { SITE_TITLE } from "../../consts";
 import { useTranslations } from "../../i18n/utils";
-import { isPublished } from "../../utils/posts";
+import { isArchivedPost, isPublished } from "../../utils/posts";
 
 const t = useTranslations('en');
 const posts = (await getCollection("blog"))
@@ -99,11 +99,14 @@ const posts = (await getCollection("blog"))
               <li>
                 <a href={`/en/blog/${post.id.replace(/^en\//, '')}/`}>
                   {post.data.heroImage && (
-                    <Image
+                    <HeroImage
                       width={900}
                       height={450}
                       src={post.data.heroImage}
                       alt={post.data.title}
+                      archived={isArchivedPost(post.data.tags)}
+                      lang="en"
+                      variant="card"
                       loading={i === 0 ? "eager" : "lazy"}
                       fetchpriority={i === 0 ? "high" : "auto"}
                     />

@@ -1,14 +1,15 @@
 ---
-import { Image } from "astro:assets";
 import type { CollectionEntry } from "astro:content";
 import BaseHead from "../components/BaseHead.astro";
 import Footer from "../components/Footer.astro";
 import FormattedDate from "../components/FormattedDate.astro";
 import Header from "../components/Header.astro";
+import HeroImage from "../components/HeroImage.astro";
 import Comments from "../components/Comments.astro";
 import AffiliateAds from "../components/AffiliateAds.astro";
 import type { Lang } from "../i18n/languages";
 import { useTranslations } from "../i18n/utils";
+import { isArchivedPost } from "../utils/posts";
 import { slugifyTag } from "../utils/tags";
 
 type Props = CollectionEntry<"blog">["data"] & { lang?: Lang };
@@ -16,6 +17,7 @@ type Props = CollectionEntry<"blog">["data"] & { lang?: Lang };
 const { title, description, pubDate, updatedDate, heroImage, tags, lang = 'ko' } = Astro.props;
 const t = useTranslations(lang);
 const tagBase = lang === 'en' ? '/en/blog/tags' : '/blog/tags';
+const archived = isArchivedPost(tags);
 ---
 
 <html lang={lang}>
@@ -107,7 +109,15 @@ const tagBase = lang === 'en' ? '/en/blog/tags' : '/blog/tags';
         <div class="hero-image">
           {
             heroImage && (
-              <Image width={900} height={450} src={heroImage} alt={title} />
+              <HeroImage
+                width={900}
+                height={450}
+                src={heroImage}
+                alt={title}
+                archived={archived}
+                lang={lang}
+                variant="detail"
+              />
             )
           }
         </div>

@@ -1,12 +1,12 @@
 ---
-import { Image } from "astro:assets";
 import { getCollection } from "astro:content";
 import BaseHead from "../../../../components/BaseHead.astro";
 import Footer from "../../../../components/Footer.astro";
 import FormattedDate from "../../../../components/FormattedDate.astro";
 import Header from "../../../../components/Header.astro";
+import HeroImage from "../../../../components/HeroImage.astro";
 import { SITE_TITLE } from "../../../../consts";
-import { isPublished } from "../../../../utils/posts";
+import { isArchivedPost, isPublished } from "../../../../utils/posts";
 import { collectTags } from "../../../../utils/tags";
 
 export async function getStaticPaths() {
@@ -120,11 +120,14 @@ const { tag, posts } = Astro.props;
             <li>
               <a href={`/en/blog/${post.id.replace("en/", "")}/`}>
                 {post.data.heroImage && (
-                  <Image
+                  <HeroImage
                     width={320}
                     height={180}
                     src={post.data.heroImage}
                     alt={post.data.title}
+                    archived={isArchivedPost(post.data.tags)}
+                    lang="en"
+                    variant="thumb"
                     loading="lazy"
                   />
                 )}
