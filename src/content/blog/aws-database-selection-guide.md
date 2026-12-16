@@ -108,11 +108,11 @@ Aurora는 모든 노드가 동일한 공유 스토리지를 바라보므로 기�
 flowchart TB
     App["Spring Boot / API 서버"]
     Writer["Writer Endpoint (쓰기)"]
-    Reader["Reader Endpoint (자동 로드 밸런싱)"]
+    Reader["Reader Endpoint<br/>(자동 로드 밸런싱)"]
     WNode["Writer Instance"]
     R1["Reader Replica 1"]
     R2["Reader Replica 2"]
-    Storage[("Aurora 공유 분산 스토리지 (3 AZ · 6중 복제)")]
+    Storage[("Aurora 공유 분산 스토리지<br/>(3 AZ · 6중 복제)")]
 
     App -->|INSERT / UPDATE| Writer --> WNode
     App -->|SELECT| Reader --> R1
@@ -131,9 +131,9 @@ Aurora Serverless v2는 **ACU(Aurora Capacity Unit, 1 ACU ≈ 메모리 2GB + �
 
 ```mermaid
 flowchart LR
-    Idle["유휴 상태 (0 ACU · 자동 일시 중지)"] -->|첫 요청 시 수 초 내 재개| Normal["평시 트래픽 (0.5 ~ 4 ACU)"]
-    Normal -->|피크 자동 확장| Peak["이벤트·피크 (최대 256 ACU)"]
-    Peak -->|부하 감소 후 자동 축소| Normal
+    Idle["유휴 상태<br/>(0 ACU · 자동 일시 중지)"] -->|첫 요청 시 재개| Normal["평시 트래픽<br/>(0.5 ~ 4 ACU)"]
+    Normal -->|피크 자동 확장| Peak["이벤트·피크<br/>(최대 256 ACU)"]
+    Peak -->|부하 감소 후 축소| Normal
 ```
 
 | ACU 범위 | 대략적 메모리 | 대응 Provisioned 급 | 권장 적용 범위 |
@@ -162,9 +162,9 @@ flowchart TD
     Spiky -- 예 --> ReadHeavy1{"읽기 비율 80% 이상인가?"}
     ReadHeavy1 -- 예 --> Hybrid["Aurora Provisioned Writer +<br/>Serverless v2 Reader"]
     ReadHeavy1 -- 아니오 --> Sv2["Aurora Serverless v2"]
-    Spiky -- 아니오 --> Scale{"30초 페일오버·대규모 읽기 확장이 필요한가?"}
-    Scale -- 예 --> AuroraRR["Aurora Provisioned + Read Replica"]
-    Scale -- 아니오 --> RDSMulti["RDS Multi-AZ (db.m8g / db.r8g)"]
+    Spiky -- 아니오 --> Scale{"30초 페일오버·대규모<br/>읽기 확장이 필요한가?"}
+    Scale -- 예 --> AuroraRR["Aurora Provisioned +<br/>Read Replica"]
+    Scale -- 아니오 --> RDSMulti["RDS Multi-AZ<br/>(db.m8g / db.r8g)"]
 ```
 
 | 서비스 시나리오 | 1순위 추천 | 핵심 이유 |

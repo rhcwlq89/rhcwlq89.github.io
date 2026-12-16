@@ -110,6 +110,9 @@ The most common readability failure is wall-of-text prose. Enforce the following
 - **All diagrams — architecture, flow, sequence, ER, state, timeline — must use `\`\`\`mermaid` fenced blocks.** The `mermaid` package and rendering in `src/layouts/BlogPost.astro` are already wired up and existing posts (terraform, saml, deadlock, sso, etc.) all use Mermaid.
 - **Never draw topology or flow in `\`\`\`text` with ASCII box art** (`┌─┐│└┘`). ASCII breaks on font changes and CJK width, and reads poorly in dark mode. If you catch yourself starting a box in `\`\`\`text`, stop and switch to Mermaid.
 - Allowed Mermaid types: `flowchart TB/LR/TD`, `sequenceDiagram`, `classDiagram`, `erDiagram`, `stateDiagram`, `gantt`.
+- **Prevent Mermaid label overlaps and awkward CJK wraps:**
+  - Avoid cyclic `stateDiagram-v2` blocks with self-loops and long edge labels (Mermaid packs vertical state transitions tightly and labels collide). Use `flowchart LR` with short edge labels (≤ 18 chars) and fold steady-state notes inside node labels (`CLOSED<br/>(정상 통과)`).
+  - For Korean node labels longer than ~20 characters, insert explicit `<br/>` breaks at natural phrase boundaries so text does not wrap mid-word.
 - `\`\`\`text` is still fine for **non-diagram content**: CLI output, file trees, log snippets, config examples — anything that is real monospaced text rather than hand-drawn art.
 
 ### Collapsible Content (`<details>`)

@@ -136,10 +136,10 @@ aws ec2-instance-connect ssh \
 
 ```mermaid
 flowchart TB
-    User["웹 사용자"] -->|HTTPS 443| ALB["Public Subnet ALB (sg-alb)"]
-    Admin["운영자 (허용 IP)"] -->|SSH 22| Bastion["Public Subnet Bastion (sg-bastion)"]
-    ALB -->|HTTP 8080 from sg-alb| App["Private Subnet EC2 (sg-private)"]
-    Bastion -->|SSH 22 from sg-bastion| App
+    User["웹 사용자"] -->|HTTPS 443| ALB["Public Subnet ALB<br/>(sg-alb)"]
+    Admin["운영자 (허용 IP)"] -->|SSH 22| Bastion["Public Subnet Bastion<br/>(sg-bastion)"]
+    ALB -->|HTTP 8080| App["Private Subnet EC2<br/>(sg-private)"]
+    Bastion -->|SSH 22| App
 ```
 
 ### 3.1 보안 그룹 체이닝 규칙

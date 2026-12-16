@@ -49,13 +49,15 @@ When a downstream dependency slows from 50ms to 5s, worker threads and connectio
 ### 2.1 Three-State Machine
 
 ```mermaid
-stateDiagram-v2
-    [*] --> CLOSED
-    CLOSED --> CLOSED : failure rate < threshold
-    CLOSED --> OPEN : failure or slow-call rate >= threshold
-    OPEN --> HALF_OPEN : wait-duration elapsed
-    HALF_OPEN --> CLOSED : probe calls healthy
-    HALF_OPEN --> OPEN : probe calls failing
+flowchart LR
+    CLOSED["CLOSED<br/>(Normal traffic)"]
+    OPEN["OPEN<br/>(Fail fast · Fallback)"]
+    HALF["HALF_OPEN<br/>(Limited probe calls)"]
+
+    CLOSED -->|failure or slow rate >= threshold| OPEN
+    OPEN -->|wait-duration elapsed| HALF
+    HALF -->|probes healthy| CLOSED
+    HALF -->|probes failing| OPEN
 ```
 
 ### 2.2 Configuration (`minimum-number-of-calls` Matters)

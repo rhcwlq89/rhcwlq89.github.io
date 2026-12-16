@@ -110,11 +110,11 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph Normal["일반 방식 (3단계 — Race Condition 발생)"]
+    subgraph Normal["일반 방식 (3단계 · Race Condition)"]
         N1["1. SELECT stock"] --> N2["2. 앱에서 비교·계산"] --> N3["3. UPDATE stock"]
     end
-    subgraph Atomic["원자적 방식 (1단계 — DB가 원자성 보장)"]
-        A1["UPDATE ... WHERE stock >= qty"]
+    subgraph Atomic["원자적 방식 (1단계 · DB 원자성)"]
+        A1["UPDATE ...<br/>WHERE stock >= qty"]
     end
 ```
 

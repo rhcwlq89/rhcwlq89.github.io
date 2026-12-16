@@ -109,10 +109,10 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    subgraph P2P["Point-to-Point (1:1 — SQS / RabbitMQ Queue)"]
+    subgraph P2P["Point-to-Point (1:1 · SQS / RabbitMQ)"]
         P1[Producer] --> Q[Queue] --> C1[단일 Consumer]
     end
-    subgraph PubSub["Publish/Subscribe (1:N — Kafka Topic / SNS)"]
+    subgraph PubSub["Publish/Subscribe (1:N · Kafka / SNS)"]
         P2[Producer] --> T[Topic]
         T --> GA[Consumer Group A<br/>이메일]
         T --> GB[Consumer Group B<br/>푸시 알림]
@@ -182,7 +182,7 @@ flowchart TB
         O["orders 테이블<br/>INSERT 주문"]
         OB["outbox_events 테이블<br/>INSERT OrderCreated"]
     end
-    OB -->|별도 Relay: Polling 또는 CDC| K["Kafka 4.0 Topic"]
+    OB -->|Relay: Polling · CDC| K["Kafka 4.0 Topic"]
 ```
 
 Outbox 패턴은 <strong>At-least-once(최소 1회 발행)</strong>를 보장한다. 장애가 나도 유실하지 않지만 중복 발행은 가능하므로, 반드시 6절의 <strong>멱등 Consumer</strong>와 짝을 이뤄야 한다.

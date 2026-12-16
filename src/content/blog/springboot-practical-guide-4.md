@@ -50,8 +50,8 @@ heroImage: "../../assets/SpringBootPracticalGuide4.png"
 
 ```mermaid
 flowchart TB
-    S1["1. 외부 SMTP·PG API가 응답을 5초 이상 지연"] --> S2["2. 워커 스레드와 DB 커넥션이 전부 대기 상태로 고갈"]
-    S2 --> S3["3. 무관한 상품 조회·장바구니 요청까지 타임아웃 → 전체 서비스 마비"]
+    S1["1. 외부 SMTP·PG API 응답이<br/>5초 이상 지연"] --> S2["2. 워커 스레드와 DB 커넥션이<br/>대기 상태로 고갈"]
+    S2 --> S3["3. 상품 조회·장바구니까지 타임아웃<br/>전체 서비스 마비"]
 ```
 
 ### 1.2 Resilience의 4가지 목표
@@ -70,13 +70,15 @@ flowchart TB
 ### 2.1 3가지 상태 전이
 
 ```mermaid
-stateDiagram-v2
-    [*] --> CLOSED
-    CLOSED --> CLOSED : 실패율 < 임계값
-    CLOSED --> OPEN : 실패율 또는 느린 호출율 >= 임계값
-    OPEN --> HALF_OPEN : wait-duration 경과
-    HALF_OPEN --> CLOSED : 시험 요청 성공률 충분
-    HALF_OPEN --> OPEN : 시험 요청 실패 지속
+flowchart LR
+    CLOSED["CLOSED<br/>(정상 통과)"]
+    OPEN["OPEN<br/>(즉시 차단 · Fallback)"]
+    HALF["HALF_OPEN<br/>(제한적 시험 호출)"]
+
+    CLOSED -->|실패·지연율 >= 임계값| OPEN
+    OPEN -->|wait-duration 경과| HALF
+    HALF -->|시험 호출 성공| CLOSED
+    HALF -->|시험 호출 실패| OPEN
 ```
 
 ### 2.2 `application.yml` 설정 (`minimum-number-of-calls` 주의)

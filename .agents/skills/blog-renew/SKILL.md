@@ -30,6 +30,7 @@ Follow this procedure for every post renewal, deprecation, or new post in this r
   - Callouts use `> <strong>참고</strong>:` (never GFM `[!NOTE]`), one sentence per line.
 - **Diagrams & Code**:
   - Every diagram uses `mermaid` (never ASCII box art in `text` blocks).
+  - Avoid cyclic `stateDiagram-v2` with self-loops and long edge labels (labels overlap in Mermaid); use `flowchart LR` with short edge labels (≤ 18 chars) and add explicit `<br/>` breaks in Korean node labels longer than ~20 characters.
   - Self-documenting code with zero inline comments (`//`, `#`, `/* */`).
   - Copy-pasteable `bash` blocks with zero `#` comments (shebang allowed); put explanations in bullets below and use `<placeholder>` format.
 - **Links**: KO links `/blog/<slug>`, EN links `/en/blog/<slug>` (never `/blog/en/<slug>`).

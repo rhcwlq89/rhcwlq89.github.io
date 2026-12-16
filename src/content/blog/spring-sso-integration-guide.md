@@ -43,7 +43,7 @@ SSO는 인증을 전담하는 <strong>IdP(Identity Provider)</strong>와 실제 
 
 ```mermaid
 graph TD
-    IdP["Identity Provider (Keycloak · Okta · Microsoft Entra ID)"]
+    IdP["Identity Provider<br/>(Keycloak · Okta · Microsoft Entra ID)"]
     AppA["App A (SP)"]
     AppB["App B (SP)"]
     AppC["App C (SP)"]

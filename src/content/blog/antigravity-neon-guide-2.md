@@ -55,9 +55,9 @@ Antigravity는 현재 작업 디렉터리에서 Git 저장소 루트까지 거�
 
 ```mermaid
 flowchart TB
-    P1["1. 워크스페이스 프로젝트 (.agents/, AGENTS.md, GEMINI.md)"] --> P2["2. 워크스페이스 선언 설정 (skills.json, plugins.json)"]
-    P2 --> P3["3. 개인 전역 설정 (~/.gemini/config/)"]
-    P3 --> P4["4. 내장 번들 커스터마이징 (Built-in)"]
+    P1["1. 워크스페이스 프로젝트<br/>(.agents/, AGENTS.md, GEMINI.md)"] --> P2["2. 워크스페이스 선언 설정<br/>(skills.json, plugins.json)"]
+    P2 --> P3["3. 개인 전역 설정<br/>(~/.gemini/config/)"]
+    P3 --> P4["4. 내장 번들 커스터마이징<br/>(Built-in)"]
 ```
 
 - **Progressive Disclosure(점진적 로딩)**: 등록한 스킬이 수십 개라도 매 턴마다 전체 본문을 컨텍스트에 넣지 않는다. 평소에는 각 스킬의 `name`과 `description`만 주입하고, 에이전트가 필요하다고 판단하거나 사용자가 명시적으로 불렀을 때만 `SKILL.md` 전문을 읽는다.
