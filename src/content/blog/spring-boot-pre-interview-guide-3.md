@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 3편: Documentation & AOP — Spring Boot 4 · Kotlin 2.3 Swagger·MDC·Aspect 운용 기준"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 Swagger/SpringDoc 운용 기준, MDC 기반 요청 추적과 민감 정보 마스킹, AOP로 횡단 관심사를 분리하는 방법까지 — 사전과제에서 가점과 감점이 갈리는 문서화·로깅·AOP 영역을 평가자 시점으로 한 편에 정리한 시리즈 3편."
 pubDate: 2026-01-13T10:00:00+09:00
-updatedDate: 2026-12-14T23:45:00+09:00
+updatedDate: 2026-12-17T02:45:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -72,7 +72,7 @@ flowchart LR
 
 <strong>버전 — Spring Boot에 맞춰 SpringDoc 라인을 고른다</strong>
 
-SpringDoc은 Spring Boot 메이저 버전에 따라 별도 라인으로 배포된다. 과제 환경의 Spring Boot 버전을 먼저 확인하고 거기에 맞춰 잡는다.
+SpringDoc은 Spring Boot 메이저 버전에 맞춰 별도 라인을 배포한다. 과제 환경의 Spring Boot 버전을 먼저 확인하고 해당 라인을 선택한다.
 
 | Spring Boot | SpringDoc 라인 | 권장 버전 (2026 기준) | 비고 |
 |-------------|---------------|----------------------|------|
@@ -94,7 +94,7 @@ dependencies {
 ```
 
 <details>
-<summary><strong>More detail — Gradle 멀티 프로젝트 또는 버전 카탈로그 설정 예시</strong></summary>
+<summary><strong>더 자세히 — Gradle 멀티 프로젝트와 버전 카탈로그 설정 예시</strong></summary>
 
 ```kotlin
 // settings.gradle.kts (버전 카탈로그 사용 시)
@@ -141,7 +141,9 @@ springdoc:
 
 <strong>OpenApiConfig (Kotlin)</strong>
 
-API의 메타데이터(제목·버전·연락처·서버 URL)를 한 곳에 모아 두는 빈이다. 시작 시 컨테이너에 등록되면 SpringDoc이 자동으로 픽업해 OpenAPI 스펙에 박는다. 별도 설정이 없어도 SpringDoc은 동작하지만, 평가자가 Swagger UI를 열었을 때 비어 있는 제목·버전을 보면 "기본만 켜뒀다"는 인상을 주므로 이 빈 한 짝은 박아 두는 게 좋다.
+API의 메타데이터(제목·버전·연락처·서버 URL)를 한 곳에 모아 두는 빈이다. 컨테이너에 등록하면 SpringDoc이 자동으로 읽어 OpenAPI 스펙에 반영한다.
+
+별도 설정이 없어도 SpringDoc은 동작하지만, 평가자가 Swagger UI를 열었을 때 제목과 버전이 비어 있으면 기본 설정만 켰다는 인상을 준다. 이 빈 하나는 꼭 둔다.
 
 ```kotlin
 @Configuration
@@ -212,7 +214,7 @@ class ProductController(private val productService: ProductService) {
 
 <strong>Request DTO — 가격 타입 트레이드오프</strong>
 
-가격 필드 타입은 과제 상황에 따라 선택하면 된다.
+가격 필드 타입은 과제 요구사항에 맞춰 고른다.
 
 | 타입 | 장점 | 단점 | 권장 상황 |
 |------|------|------|----------|
@@ -269,7 +271,7 @@ class SecurityConfig {
 ```
 
 <details>
-<summary><strong>More detail — JWT 환경에서 bearerAuth 스키마 추가</strong></summary>
+<summary><strong>더 자세히 — JWT 환경에서 bearerAuth 스키마 추가</strong></summary>
 
 JWT 인증이 있는 경우 Swagger UI에서 토큰을 입력해 테스트할 수 있도록 bearerAuth 스키마를 추가한다.
 
@@ -299,8 +301,9 @@ class OpenApiConfig {
 </details>
 
 > <strong>주의 — 운영(`prod`) 환경에서는 Swagger를 반드시 끈다</strong>:
-> `SecurityConfig`에 Swagger 경로를 `permitAll()`로 열어 둔 채 운영에 배포하면 내부 API 스펙 전체가 외부에 노출된다.
-> `application-prod.yml`에 아래 두 줄을 넣어 운영 프로파일에서 스펙과 UI를 함께 비활성화한다(필요 시 `OpenApiConfig`에도 `@Profile("!prod")`를 붙인다).
+> `SecurityConfig`에 Swagger 경로를 `permitAll()`로 열어 둔 채 운영에 배포하면 내부 API 스펙 전체를 외부에 노출한다.
+> `application-prod.yml`에 아래 두 줄을 넣어 운영 프로파일에서 스펙과 UI를 함께 비활성화한다.
+> 운영 빈 등록 자체를 막으려면 `OpenApiConfig`에도 `@Profile("!prod")`를 붙인다.
 
 ```yaml
 # application-prod.yml
@@ -315,7 +318,7 @@ springdoc:
 
 <strong>과제는 SpringDoc이 정답이다.</strong> 설정이 간단하고 평가자가 Try it out으로 바로 API를 테스트할 수 있다.
 
-REST Docs는 테스트를 통과해야만 문서가 생성되므로 코드-문서 동기화가 강제된다. 문서 정확성이 핵심인 금융·공공 API 환경에서 의미 있다.
+REST Docs는 테스트를 통과해야만 문서를 생성하므로 코드와 문서의 동기화를 강제한다. 문서 정확성이 핵심인 금융·공공 API 환경에서 의미가 크다.
 
 | 비교 항목 | SpringDoc (Swagger) | REST Docs |
 |----------|---------------------|-----------|
@@ -327,7 +330,7 @@ REST Docs는 테스트를 통과해야만 문서가 생성되므로 코드-문�
 | 프로덕션 코드 침투 | 어노테이션 추가 필요 | 없음 (테스트 코드에만) |
 
 <details>
-<summary><strong>More detail — REST Docs 의존성·테스트 코드·AsciiDoc 템플릿</strong></summary>
+<summary><strong>더 자세히 — REST Docs 의존성·테스트 코드·AsciiDoc 템플릿</strong></summary>
 
 <strong>의존성 추가 (build.gradle.kts)</strong>
 
@@ -482,21 +485,22 @@ logging:
 </configuration>
 ```
 
-> <strong>실무 주의</strong>: `maxFileSize`와 `maxHistory`만 설정하고 `totalSizeCap`을 빼면 하루에 수십 GB가 쌓여도 30일 전에는 삭제되지 않는다.
-> 또한 실제 Docker/Kubernetes 운영 환경에서는 컨테이너 로컬 디스크에 파일을 남기지 않고 `FILE` appender를 빼고 stdout JSON 로그만 수집하는 구성이 표준이다.
+> <strong>실무 주의</strong>:
+> `maxFileSize`와 `maxHistory`만 설정하고 `totalSizeCap`을 빼면 하루에 수십 GB가 쌓여도 30일 전에는 오래된 파일을 지우지 않는다.
+> 실제 Docker·Kubernetes 운영 환경에서는 컨테이너 로컬 디스크에 파일을 남기지 않고 `FILE` appender를 뺀 뒤 stdout JSON 로그만 수집하는 구성이 표준이다.
 
 <strong>JSON 구조화 로그 — Spring Boot 3.4+ 네이티브 지원</strong>
 
-운영 환경에서 ELK/Loki 같은 로그 수집 파이프라인에 들어가려면 JSON 포맷이 표준이다. 예전에는 `logstash-logback-encoder` 같은 외부 encoder를 logback-spring.xml에 직접 끼워야 했지만, Spring Boot 3.4부터 별도 의존성 없이 한 줄로 켤 수 있다. 4.0에서는 포맷 옵션이 더 늘었다.
+운영 환경에서 ELK·Loki 같은 로그 수집 파이프라인에 연동하려면 JSON 포맷이 표준이다. Spring Boot 3.4부터는 `logstash-logback-encoder` 같은 외부 라이브러리 없이 설정 한 줄로 켤 수 있고, 4.0에서는 포맷 옵션이 더 늘었다.
 
 ```yaml
 logging:
   structured:
     format:
-      console: logstash   # 또는 ecs, gelf — 수집기 스펙에 맞춰 선택
+      console: logstash
 ```
 
-사전과제에서 굳이 켤 필요는 없지만, "운영 시 로그 수집 파이프라인을 고려했다"는 신호로 README에 한 줄 언급하는 정도는 가점 요소가 된다.
+`console` 값으로 수집기 스펙에 맞춰 `logstash`, `ecs`, `gelf` 중 하나를 지정한다. 사전과제에서 굳이 켤 필요는 없지만, README에 로그 수집 파이프라인 고려 사항으로 한 줄 적어두면 가점 요소로 작용한다.
 
 ### 2.2 로그 레벨 선택 기준
 
@@ -543,7 +547,10 @@ class ProductService(private val productRepository: ProductRepository) {
 }
 ```
 
-> <strong>참고</strong>: `JpaRepository.findById(id)`는 `Optional<T>`를 반환하므로 `?: run { … }`이 작동하지 않는다. Spring Data가 제공하는 Kotlin 확장 `findByIdOrNull(id)`을 쓰면 `T?`를 돌려받아 elvis 연산자(`?:`)와 자연스럽게 결합된다. Optional을 그대로 쓰고 싶다면 Java 예시처럼 `.orElseThrow { … }`를 쓴다.
+> <strong>참고</strong>:
+> `JpaRepository.findById(id)`는 `Optional<T>`를 반환하므로 `?: run { … }` 구문이 동작하지 않는다.
+> Spring Data Kotlin 확장 `findByIdOrNull(id)`를 쓰면 `T?`를 돌려받아 elvis 연산자(`?:`)와 자연스럽게 이어진다.
+> `Optional`을 그대로 쓰려면 `.orElseThrow { … }`를 호출한다.
 
 
 ### 2.3 MDC로 요청 추적
@@ -570,7 +577,9 @@ sequenceDiagram
     Note over MdcFilter: finally MDC.clear()
 ```
 
-아래 `MdcFilter`가 다이어그램의 두 번째 박스다. `OncePerRequestFilter`를 상속해 한 요청에 한 번만 실행되도록 보장하고, `@Order(HIGHEST_PRECEDENCE)`로 다른 모든 Filter보다 먼저 실행되게 해서 이후 단계의 모든 로그가 `requestId`를 갖게 한다. `try-finally`로 감싸 응답 후 반드시 `MDC.clear()`를 호출하는 것이 핵심이다 — 스레드 풀이 이 스레드를 재사용할 때 이전 요청의 ID가 남아 있으면 다른 요청 로그에 잘못된 ID가 찍힌다.
+아래 `MdcFilter`가 다이어그램의 두 번째 박스다. `OncePerRequestFilter`를 상속해 요청당 한 번만 실행하고, `@Order(HIGHEST_PRECEDENCE)`로 다른 모든 Filter보다 먼저 돌려 이후 로그 전체에 `requestId`를 붙인다.
+
+핵심은 `try-finally`로 감싸 응답 후 반드시 `MDC.clear()`를 호출하는 것이다. 스레드 풀이 스레드를 재사용할 때 이전 요청 ID가 남으면 다른 요청 로그에 잘못된 ID가 찍힌다.
 
 ```kotlin
 @Component
@@ -607,7 +616,7 @@ class MdcFilter : OncePerRequestFilter() {
 
 > <strong>실무 함정 2가지 — 외부 헤더 검증과 `@Async` 스레드 전파</strong>:
 > - <strong>Log Injection 방지</strong>: 클라이언트가 보낸 `X-Request-ID`에 개행 문자(`\r\n`)가 섞여 있으면 로그 줄을 위조할 수 있으므로 허용 문자·길이 검증 후 MDC에 넣는다.
-> - <strong>`@Async`·별도 스레드 풀 전파</strong>: MDC는 `ThreadLocal` 기반이라 `@Async` 자식 스레드로 자동 복사되지 않는다. 비동기 작업에서도 `requestId`를 이어받으려면 `TaskDecorator`에서 `MDC.getCopyOfContextMap()`을 복사해 넘겨야 한다.
+> - <strong>`@Async`·별도 스레드 풀 전파</strong>: MDC는 `ThreadLocal` 기반이라 `@Async` 자식 스레드로 자동 복사하지 않는다. 비동기 작업에서도 `requestId`를 이어받으려면 `TaskDecorator`에서 `MDC.getCopyOfContextMap()`을 복사해 넘겨야 한다.
 > - <strong>분산 추적 확장 (Spring Boot 4)</strong>: 여러 서비스에 걸친 추적이 필요하면 `spring-boot-starter-opentelemetry`(OTLP)로 `traceId`/`spanId`를 MDC와 자동 상관시킨다.
 >   단, 인프라가 필요하므로 사전과제 범위에서는 `MdcFilter`로 충분하다.
 
@@ -695,7 +704,9 @@ if (log.isDebugEnabled) {
 
 ## 3. AOP — 횡단 관심사 분리
 
-<strong>AOP(Aspect-Oriented Programming) = 본질이 다른 코드(로깅·트랜잭션·재시도·권한 체크)가 비즈니스 로직 메서드 앞뒤에 반복적으로 끼어드는 것을 별도 객체로 떼어내는 기법이다.</strong> 이렇게 "여러 메서드에 공통으로 끼어드는 코드"를 <strong>횡단 관심사(cross-cutting concern)</strong>라고 부른다.
+<strong>AOP(Aspect-Oriented Programming)는 로깅·트랜잭션·재시도·권한 체크처럼 비즈니스 로직 앞뒤에 반복해 끼어드는 코드를 별도 객체로 분리하는 기법이다.</strong>
+
+이렇게 여러 메서드에 공통으로 끼어드는 코드를 <strong>횡단 관심사(cross-cutting concern)</strong>라고 부른다.
 
 문제는 이런 코드의 발생 빈도다. 메서드 30개짜리 Service에 시작·종료 로그를 박으려면 각 메서드 첫 줄과 끝 줄에 `log.info(...)`가 들어간다. 60줄이 비즈니스 로직과 무관한 보일러플레이트로 채워지고, 로그 포맷을 한 번 바꾸려면 30곳을 동시에 고쳐야 한다.
 
@@ -722,19 +733,21 @@ fun registerProduct(...): Long {
 }
 ```
 
-`@Loggable`은 예시용 가상 어노테이션이지만, 3.2~3.5절에서 만들 실제 Aspect들(`RequestLoggingAspect`, `@ExecutionTime`, `@Retry`)이 정확히 이 형태다. 로그 포맷을 바꾸려면 Aspect 한 곳만 고치면 된다.
+`@Loggable`은 예시용 가상 어노테이션이지만, 3.2~3.5절에서 만들 실제 Aspect(`RequestLoggingAspect`, `@ExecutionTime`, `@Retry`)가 정확히 이 형태다. 로그 포맷을 바꾸려면 Aspect 한 곳만 고치면 끝난다.
 
 <strong>핵심 용어</strong>
 
 | 용어 | 정의 |
 |------|------|
 | <strong>Aspect</strong> | 횡단 관심사를 모은 클래스 (`@Aspect`로 선언) |
-| <strong>JoinPoint</strong> | Advice가 실행될 수 있는 지점. 스프링 AOP에서는 "메서드 실행"이 유일한 JoinPoint다 |
-| <strong>Pointcut</strong> | 어떤 JoinPoint에 Advice를 적용할지 고르는 표현식 (`@annotation(...)`, `within(...)` 등) |
-| <strong>Advice</strong> | JoinPoint에서 실행할 동작. `@Before` / `@Around` / `@AfterReturning` / `@AfterThrowing` |
+| <strong>JoinPoint</strong> | Advice가 실행할 수 있는 지점. 스프링 AOP에서는 "메서드 실행"이 유일한 JoinPoint다 |
+| <strong>Pointcut</strong> | 어떤 JoinPoint에 Advice를 적용할지 고르는 표현식 (`@annotation(...)`, `within(...)`) |
+| <strong>Advice</strong> | JoinPoint에서 실행할 동작 (`@Before` / `@Around` / `@AfterReturning` / `@AfterThrowing`) |
 | <strong>Weaving</strong> | Aspect를 대상 빈에 엮는 과정. 스프링은 런타임에 프록시를 만들어 weave한다 |
 
-<strong>스프링 AOP는 런타임 프록시 기반이다.</strong> 컨텍스트가 뜰 때 CGLIB(클래스) 또는 JDK Dynamic Proxy(인터페이스)로 대상 빈을 감싼 객체를 만들고, 다른 빈에 주입할 때 원본 대신 이 프록시를 넘긴다. Pointcut에 매칭되는 메서드 호출은 프록시가 가로채 Advice를 실행한 뒤 원본 메서드로 위임한다. 이 "프록시를 거쳐야만 동작한다"는 사실이 3.4절 self-invocation 함정의 근원이 된다.
+<strong>스프링 AOP는 런타임 프록시 기반이다.</strong> 컨텍스트 기동 시 CGLIB(클래스)이나 JDK Dynamic Proxy(인터페이스)로 대상 빈을 감싼 프록시를 만들고, 다른 빈에 원본 대신 이 프록시를 주입한다.
+
+Pointcut에 맞는 메서드 호출은 프록시가 가로채 Advice를 실행한 뒤 원본 메서드로 위임한다. 이 "프록시를 거쳐야만 동작한다"는 구조가 3.4절 self-invocation 함정의 근원이다.
 
 > <strong>참고 — Spring Boot 4 AOP 스타터 이름 변경</strong>:
 > Spring Boot 4의 모듈화로 기존 `spring-boot-starter-aop`가 <strong>`spring-boot-starter-aspectj`</strong>로 바뀌었다. `@Aspect`를 쓰려면 `implementation("org.springframework.boot:spring-boot-starter-aspectj")`를 추가한다.
@@ -770,9 +783,9 @@ flowchart TB
 | <strong>AOP</strong> | Spring Bean | 메서드 실행 전/후 | 트랜잭션, 실행 시간 측정, 재시도 |
 
 <strong>선택 기준 한 줄씩:</strong>
-- HTTP 요청/응답 자체를 다룬다면 → Filter
-- Controller 진입 전/후 처리라면 → Interceptor
-- Service/Repository 등 비즈니스 로직이라면 → AOP
+- <strong>Filter</strong> — HTTP 요청과 응답 자체를 다룬다.
+- <strong>Interceptor</strong> — Controller 진입 전·후를 처리한다.
+- <strong>AOP</strong> — Service와 Repository의 비즈니스 메서드 실행을 감싼다.
 
 ### 3.2 요청·응답 로깅 Aspect
 
@@ -977,7 +990,9 @@ class ExternalApiService {
 
 ### 3.5 참고: 트랜잭션 로깅 Aspect와 `@Transactional` 한계
 
-<strong>`@Transactional`은 트랜잭션을 시작·커밋·롤백 시키지만, 그 사실을 로그로 남기지는 않는다.</strong> 운영 환경에서 "이 요청이 트랜잭션을 열었는가, 커밋됐는가 롤백됐는가"를 확인하려면 직접 로그를 찍어야 한다. AOP로 `@Transactional`이 붙은 메서드 주변에 START/COMMIT/ROLLBACK 마커 로그를 추가하면 이 가시성을 얻을 수 있다.
+<strong>`@Transactional`은 트랜잭션을 시작·커밋·롤백하지만 그 사실을 로그로 남기지는 않는다.</strong> 운영 환경에서 트랜잭션이 열렸는지, 커밋했는지 롤백했는지 확인하려면 직접 로그를 찍어야 한다.
+
+AOP로 `@Transactional` 메서드 주변에 START·COMMIT·ROLLBACK 마커 로그를 남기면 이 가시성을 확보한다.
 
 `@Before`/`@AfterReturning`/`@AfterThrowing`을 조합해 트랜잭션 경계를 따라 로그를 찍는 Aspect는 다음과 같이 만든다.
 
@@ -1009,7 +1024,10 @@ class TransactionLoggingAspect {
 }
 ```
 
-> <strong>주의</strong>: 이 Aspect는 `@Transactional` 메서드를 감싸는 것일 뿐이다. 실제 커밋/롤백은 Spring의 `TransactionInterceptor`가 결정한다. 따라서 이 로그가 실제 DB 트랜잭션 경계와 항상 일치하지는 않는다. 정확한 TX 추적이 필요하다면 `TransactionSynchronizationManager`로 훅해야 한다.
+> <strong>주의</strong>:
+> 이 Aspect는 `@Transactional` 메서드를 바깥에서 감쌀 뿐이며, 실제 커밋과 롤백은 Spring의 `TransactionInterceptor`가 결정한다.
+> 따라서 이 로그가 실제 DB 트랜잭션 경계와 항상 일치하지는 않는다.
+> 정확한 트랜잭션 추적이 필요하면 `TransactionSynchronizationManager`에 훅을 건다.
 
 ---
 
@@ -1021,7 +1039,7 @@ class TransactionLoggingAspect {
 - <strong>AOP는 로깅·시간 측정·재시도에만 쓴다</strong> — 비즈니스 로직 분기에 AOP를 쓰면 코드가 어디서 실행되는지 추적이 불가능해진다.
 - <strong>self-invocation은 면접 단골 질문이다</strong> — "AOP가 왜 안 붙나요?"의 답은 프록시 패턴 이해다. 해결책은 의존성을 다른 빈으로 분리하는 것이다.
 
-다음 편(4편)에서는 N+1·페이징·캐싱·커넥션 풀 같은 성능 최적화 포인트를 다룬다. 운용·관측 기반이 탄탄하면 성능 병목을 수치로 검증하고 개선하는 과정이 훨씬 설득력 있게 전달된다.
+다음 편(4편)에서는 N+1, 페이징, 캐싱, 커넥션 풀 같은 성능 최적화 포인트를 다룬다. 관측 기반을 탄탄히 깔아두면 성능 병목을 수치로 검증하고 개선하는 과정이 훨씬 설득력 있게 읽힌다.
 
 ---
 
@@ -1029,12 +1047,12 @@ class TransactionLoggingAspect {
 
 ### 사전과제 제출 직전 Quick Checklist
 
-- [ ] Swagger UI가 접속 가능한가? (`/swagger-ui.html`)
+- [ ] Swagger UI(`/swagger-ui.html`)에 정상 접속하는가?
 - [ ] Security 환경이면 `/swagger-ui/**`, `/v3/api-docs/**` 경로를 허용하고, `prod` 프로파일에서는 Swagger를 비활성화했는가?
-- [ ] 로그에 요청 ID가 포함되어 추적 가능한가?
-- [ ] 민감 정보(비밀번호, 카드번호 등)가 로그에 노출되지 않는가?
-- [ ] 적절한 로그 레벨을 사용하고 있는가? (ERROR/WARN/INFO/DEBUG 혼용)
-- [ ] AOP를 사용했다면 README에 설명을 추가했는가?
+- [ ] 로그에 요청 ID(`requestId`)를 포함해 요청 단위로 추적할 수 있는가?
+- [ ] 비밀번호·카드번호 같은 민감 정보를 로그에 노출하지 않는가?
+- [ ] ERROR·WARN·INFO·DEBUG 로그 레벨을 기준에 맞게 구분해 쓰는가?
+- [ ] AOP를 도입했다면 README에 적용 범위와 이유를 적었는가?
 - [ ] self-invocation 케이스가 있다면 의존성 분리로 우회했는가?
 
 ### 가점 요소 vs "굳이 안 해도 되는 것"
@@ -1047,7 +1065,7 @@ class TransactionLoggingAspect {
 | API 버저닝 (`/v1/`) | 확장성 고려 | ✅ |
 | 모든 필드 `@Schema` 상세 기술 | 시간 대비 효과 없음 | ❌ |
 | REST Docs 도입 | 과제 범위 초과 | ❌ |
-| 분산 추적 시스템 (Zipkin 등) | 인프라 필요, 과제 범위 초과 | ❌ |
+| 분산 추적 시스템 (Zipkin, Jaeger) | 인프라 필요, 과제 범위 초과 | ❌ |
 | 100% 테스트 커버리지 | 핵심 기능 완성이 더 중요 | ❌ |
 
 ### 파일 구조 예시

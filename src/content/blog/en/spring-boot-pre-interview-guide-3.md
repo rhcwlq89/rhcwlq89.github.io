@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 3: Documentation & AOP — Spring Boot 4 · Kotlin 2.3 Swagger, MDC, Aspect Operations"
 description: "On a Spring Boot 4 + Kotlin 2.3 stack — SpringDoc/Swagger conventions, MDC-based request tracing with sensitive-data masking, and separating cross-cutting concerns with AOP. The Documentation, Logging, and AOP areas that decide pre-interview score swings, written from an evaluator's perspective. Series Part 3."
 pubDate: "2026-01-13T10:00:00+09:00"
-updatedDate: "2026-12-14T23:45:00+09:00"
+updatedDate: "2026-12-17T02:45:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "Swagger", "Logging", "AOP", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide3.png"
@@ -749,9 +749,9 @@ flowchart TB
 | <strong>AOP</strong> | Spring Bean | Before/after method | Transactions, execution timing, retry |
 
 Decision rules in one line each:
-- Dealing with the raw HTTP request/response → Filter
-- Pre/post processing around the Controller → Interceptor
-- Logic inside Service or Repository → AOP
+- <strong>Filter</strong> — handles the raw HTTP request and response.
+- <strong>Interceptor</strong> — runs pre- and post-processing around the Controller.
+- <strong>AOP</strong> — wraps business method execution in Service and Repository beans.
 
 ### 3.2 Request/Response Logging Aspect
 
