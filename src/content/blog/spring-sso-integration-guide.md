@@ -1,112 +1,106 @@
 ---
 title: "Spring Boot SSO 연동 가이드: OAuth2/OIDC와 SAML 실무 구현"
-description: "Spring Security로 Keycloak, Okta, Azure AD 등 IdP와 SSO 연동하는 실무 가이드"
+description: "Spring Boot와 Spring Security로 Keycloak, Okta, Microsoft Entra ID와 OAuth2/OIDC·SAML 2.0 SSO를 연동하고, 역할 매핑·Single Logout·프록시 리다이렉트·테스트까지 실무 기준으로 정리합니다."
 pubDate: 2026-02-05T15:00:00+09:00
-tags: ["Spring Boot", "Spring Security", "SSO", "OAuth2", "OIDC", "SAML", "Keycloak"]
+updatedDate: 2026-12-17T04:50:00+09:00
+tags:
+  - Spring Boot
+  - Spring Security
+  - SSO
+  - OAuth2
+  - OIDC
+  - SAML
+  - Keycloak
 heroImage: "../../assets/PracticalGuideSeries.png"
 ---
 
 ## 서론
 
-기업 환경에서 여러 시스템을 운영하다 보면 **Single Sign-On(SSO)** 요구사항을 자주 마주친다. 사용자는 한 번 로그인으로 여러 애플리케이션에 접근하고, 개발팀은 인증 로직 중복을 피할 수 있다.
+사내 서비스와 고객용 포털이 늘어나면 **SSO(Single Sign-On)** 연동이 필수다.
+사용자는 한 번의 로그인으로 여러 애플리케이션을 오가고, 개발팀은 각 서비스마다 비밀번호 저장·MFA·계정 잠금 로직을 중복 구현할 필요가 없다.
 
-이 가이드에서는 Spring Boot 애플리케이션에서 SSO를 구현하는 두 가지 주요 방식을 다룬다:
-- **OAuth2/OIDC** - 현대적이고 가장 널리 사용되는 방식
-- **SAML 2.0** - 엔터프라이즈 환경에서 여전히 많이 사용
+Spring Security는 **OAuth2/OIDC**와 **SAML 2.0** 두 프로토콜을 공식 지원한다.
+신규 웹·모바일 애플리케이션은 JSON·JWT 기반 OIDC를 기본으로 선택하고, 사내 레거시 IdP가 SAML만 지원할 때 SAML 2.0을 붙인다.
 
-### 목차
-
-- [SSO 기본 개념](#1-sso-기본-개념)
-- [OAuth2/OIDC 기반 SSO](#2-oauth2oidc-기반-sso)
-- [Keycloak 연동 실습](#3-keycloak-연동-실습)
-- [Okta/Azure AD 연동](#4-oktaazure-ad-연동)
-- [SAML 2.0 기반 SSO](#5-saml-20-기반-sso)
-- [세션 관리와 로그아웃](#6-세션-관리와-로그아웃)
-- [실무 팁과 트러블슈팅](#7-실무-팁과-트러블슈팅)
-- [FAQ](#8-faq)
+이 글은 Spring Boot(Kotlin) 기준으로 OIDC 핵심 흐름, Keycloak 로컬 실습, Okta·Microsoft Entra ID 연동, SAML 2.0 구성, Single Logout, 프록시 환경 트러블슈팅과 `MockMvc` 테스트까지 실무에 바로 쓰는 패턴만 간추려 정리한다.
+AWS 환경의 OIDC·SAML 자격 증명 페더레이션 원리는 [AWS Credential & Federation 심화 가이드](/blog/aws-credential-federation-deep-dive)에서 이어서 볼 수 있다.
 
 ---
 
-## 1. SSO 기본 개념
+## TL;DR
 
-### 1.1 SSO란?
+- <strong>신규 SSO 연동은 OAuth2/OIDC Authorization Code Flow를 기본값으로 쓴다</strong> — Spring Security에서 `issuer-uri` 한 줄만 지정하면 인증·토큰·JWKS 엔드포인트를 자동 탐색한다.
+- <strong>IdP 역할(Role)은 `GrantedAuthoritiesMapper`로 `ROLE_` 권한에 매핑하고, 로컬 사용자 테이블은 `OidcUserService`에서 `sub` 클레임으로 연결한다</strong> — 이메일은 바뀔 수 있으므로 불변 식별자 `sub`를 기본 키로 삼는다.
+- <strong>로그아웃은 RP-Initiated Logout(`OidcClientInitiatedLogoutSuccessHandler`)이나 OIDC Back-Channel Logout으로 IdP 세션까지 함께 끊는다</strong> — 앱 세션만 지우면 다음 요청 때 자동으로 재로그인한다.
+- <strong>ALB·Nginx 뒤의 `redirect_uri_mismatch` 원인은 대부분 `forward-headers-strategy` 누락이다</strong> — `server.forward-headers-strategy: framework`를 켜야 `{baseUrl}`이 `https://`로 정확히 생성한다.
+- <strong>다중 Pod 환경의 `oauth2Login()`은 `HttpSession`을 공유해야 한다</strong> — Spring Session + Redis/Valkey를 붙이지 않으면 OAuth2 `state` 검증이 실패한다.
 
-**Single Sign-On(SSO)** 은 한 번의 인증으로 여러 애플리케이션에 접근할 수 있게 하는 인증 방식이다.
+---
+
+## 1. SSO 기본 개념과 프로토콜 선택
+
+SSO는 인증을 전담하는 <strong>IdP(Identity Provider)</strong>와 실제 업무 기능을 제공하는 <strong>SP(Service Provider, 우리 Spring Boot 앱)</strong>로 역할을 분리한다.
 
 ```mermaid
 graph TD
-    IdP["Identity Provider (IdP)\n(Keycloak, Okta, Azure AD)"]
-    AppA["App A\n(SP)"]
-    AppB["App B\n(SP)"]
-    AppC["App C\n(SP)"]
+    IdP["Identity Provider (Keycloak · Okta · Microsoft Entra ID)"]
+    AppA["App A (SP)"]
+    AppB["App B (SP)"]
+    AppC["App C (SP)"]
 
     IdP --> AppA
     IdP --> AppB
     IdP --> AppC
-
-    note["SP = Service Provider (우리가 개발하는 애플리케이션)"]
 ```
 
-### 1.2 프로토콜 비교
-
-| 항목 | OAuth2/OIDC | SAML 2.0 |
-|------|-------------|----------|
+| 비교 항목 | OAuth2 / OIDC | SAML 2.0 |
+|----------|---------------|----------|
 | **토큰 형식** | JWT (JSON) | XML Assertion |
-| **전송 방식** | REST API | Browser Redirect/POST |
-| **복잡도** | 낮음 | 높음 |
-| **모바일 지원** | 우수 | 제한적 |
-| **사용처** | 현대 웹/모바일 앱 | 엔터프라이즈 레거시 |
-| **Spring 지원** | 매우 좋음 | 좋음 |
+| **전송 방식** | HTTPS REST + 브라우저 리다이렉트 | 브라우저 Redirect / HTTP POST |
+| **모바일 · SPA 친화성** | 높음 (PKCE 지원) | 제한적 |
+| **구현 복잡도** | 낮음 (`issuer-uri` 자동 구성) | 중간 (인증서·XML 메타데이터 관리) |
+| **주 사용처** | 현대 웹·모바일·SaaS 기본값 | 엔터프라이즈 레거시 IdP 연동 |
 
-**권장사항**: 신규 프로젝트는 **OAuth2/OIDC** 를 선택하라. SAML은 레거시 시스템 연동 시에만 고려한다.
-
-### 1.3 주요 용어
-
-| 용어 | 설명 |
-|------|------|
-| **IdP (Identity Provider)** | 사용자 인증을 담당 (Keycloak, Okta, Azure AD) |
-| **SP (Service Provider)** | 서비스를 제공하는 애플리케이션 (우리 앱) |
-| **Client ID** | IdP에 등록된 애플리케이션 식별자 |
-| **Client Secret** | 애플리케이션 인증용 비밀키 |
-| **Redirect URI** | 인증 후 돌아올 콜백 URL |
-| **Scope** | 요청하는 권한 범위 (openid, profile, email) |
+<strong>OAuth2 vs OIDC</strong>: OAuth2는 "이 앱이 리소스에 접근할 권한이 있는가"를 다루는 인가(Authorization) 프레임워크다.
+<strong>OIDC(OpenID Connect)</strong>는 그 위에 "이 사용자가 누구인가"를 증명하는 ID Token(JWT)을 얹은 인증(Authentication) 계층이다.
+Spring Security `oauth2Login()`에서 `scope`에 `openid`를 넣으면 자동으로 OIDC로 동작한다.
 
 ---
 
-## 2. OAuth2/OIDC 기반 SSO
+## 2. OAuth2/OIDC 기반 SSO 구현
 
-### 2.1 의존성 추가
+### 2.1 Authorization Code Flow 동작 순서
+
+서버 사이드 웹 앱과 BFF(Backend for Frontend) 구조에서는 Access Token을 브라우저에 직접 노출하지 않는 **Authorization Code Flow**를 쓴다.
+
+```mermaid
+sequenceDiagram
+    participant User as 브라우저
+    participant SP as Spring Boot (SP)
+    participant IdP as IdP (Keycloak / Okta)
+
+    User->>SP: 1. /dashboard 요청
+    SP-->>User: 2. 302 Redirect (IdP 로그인 URL + state/nonce)
+    User->>IdP: 3. 로그인 및 MFA 인증
+    IdP-->>User: 4. 302 Redirect (/login/oauth2/code/{id}?code=...)
+    User->>SP: 5. 인가 코드 전달
+    SP->>IdP: 6. 백채널에서 code + client_secret으로 토큰 교환
+    IdP-->>SP: 7. Access Token + ID Token (JWT) 반환
+    SP-->>User: 8. 세션 생성 후 /dashboard로 이동
+```
+
+### 2.2 의존성과 기본 `application.yml`
+
+`build.gradle.kts`에 OAuth2 Client와 Security 스타터를 추가한다.
 
 ```kotlin
-// build.gradle.kts
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-oauth2-client")
     implementation("org.springframework.boot:spring-boot-starter-security")
 }
 ```
 
-### 2.2 Authorization Code Flow
-
-가장 안전하고 권장되는 흐름이다:
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant SP
-    participant IdP
-
-    User->>SP: 1. /dashboard 접근
-    SP-->>User: 2. 302 Redirect to IdP
-    User->>IdP: 3. IdP 로그인 페이지
-    User->>IdP: 4. 로그인 (ID/PW 또는 SSO)
-    IdP-->>User: 5. 302 Redirect with code
-    User->>SP: 6. Redirect to SP (/callback)
-    SP->>IdP: 7. code → token 교환
-    IdP-->>SP: 8. Access Token + ID Token
-    SP-->>User: 9. 세션 생성, 원래 페이지 이동
-```
-
-### 2.3 기본 설정 (application.yml)
+`application.yml`에서는 `issuer-uri`만 지정하면 Spring Security가 `/.well-known/openid-configuration`에서 `authorization-uri`, `token-uri`, `jwk-set-uri`를 자동으로 불러온다.
 
 ```yaml
 spring:
@@ -114,7 +108,7 @@ spring:
     oauth2:
       client:
         registration:
-          keycloak:  # 등록 ID (원하는 이름)
+          keycloak:
             client-id: my-app
             client-secret: ${KEYCLOAK_CLIENT_SECRET}
             scope: openid, profile, email
@@ -123,11 +117,9 @@ spring:
         provider:
           keycloak:
             issuer-uri: https://auth.example.com/realms/my-realm
-            # issuer-uri만 설정하면 아래는 자동 설정됨
-            # authorization-uri, token-uri, user-info-uri, jwk-set-uri
 ```
 
-### 2.4 Security Config
+### 2.3 SecurityFilterChain과 사용자 정보 조회
 
 ```kotlin
 @Configuration
@@ -135,22 +127,22 @@ spring:
 class SecurityConfig {
 
     @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
+    fun securityFilterChain(
+        http: HttpSecurity,
+        oidcLogoutSuccessHandler: LogoutSuccessHandler
+    ): SecurityFilterChain {
         return http
             .authorizeHttpRequests { auth ->
                 auth
-                    .requestMatchers("/", "/public/**", "/health").permitAll()
+                    .requestMatchers("/", "/public/**", "/actuator/health").permitAll()
                     .anyRequest().authenticated()
             }
             .oauth2Login { oauth2 ->
-                oauth2
-                    .loginPage("/login")  // 커스텀 로그인 페이지 (선택)
-                    .defaultSuccessUrl("/dashboard", true)
-                    .failureUrl("/login?error=true")
+                oauth2.defaultSuccessUrl("/dashboard", true)
             }
             .logout { logout ->
                 logout
-                    .logoutSuccessUrl("/")
+                    .logoutSuccessHandler(oidcLogoutSuccessHandler)
                     .invalidateHttpSession(true)
                     .clearAuthentication(true)
             }
@@ -159,7 +151,7 @@ class SecurityConfig {
 }
 ```
 
-### 2.5 사용자 정보 접근
+컨트롤러에서는 `@AuthenticationPrincipal oidcUser: OidcUser`로 ID Token 클레임과 Spring Security 권한을 바로 꺼낸다.
 
 ```kotlin
 @RestController
@@ -167,26 +159,14 @@ class SecurityConfig {
 class UserController {
 
     @GetMapping("/me")
-    fun getCurrentUser(
-        @AuthenticationPrincipal oauth2User: OAuth2User
-    ): Map<String, Any?> {
-        return mapOf(
-            "name" to oauth2User.getAttribute<String>("name"),
-            "email" to oauth2User.getAttribute<String>("email"),
-            "sub" to oauth2User.getAttribute<String>("sub"),  // 고유 ID
-            "roles" to oauth2User.authorities.map { it.authority }
-        )
-    }
-
-    // OidcUser 사용 시 더 많은 정보 접근 가능
-    @GetMapping("/me/detailed")
-    fun getDetailedUser(
+    fun currentUser(
         @AuthenticationPrincipal oidcUser: OidcUser
     ): Map<String, Any?> {
         return mapOf(
-            "claims" to oidcUser.claims,
-            "idToken" to oidcUser.idToken.tokenValue,
-            "userInfo" to oidcUser.userInfo?.claims
+            "sub" to oidcUser.subject,
+            "name" to oidcUser.fullName,
+            "email" to oidcUser.email,
+            "roles" to oidcUser.authorities.map { it.authority }
         )
     }
 }
@@ -194,100 +174,100 @@ class UserController {
 
 ---
 
-## 3. Keycloak 연동 실습
+## 3. Keycloak 로컬 실습과 역할·사용자 매핑
 
-Keycloak은 오픈소스 IdP로, 로컬 개발과 프로덕션 모두에서 많이 사용된다.
+### 3.1 Docker로 Keycloak 26 실행
 
-### 3.1 Docker로 Keycloak 실행
+로컬 테스트용 `compose.yaml`을 작성해 Keycloak을 띄운다.
 
 ```yaml
-# docker-compose.yml
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:24.0
+    image: quay.io/keycloak/keycloak:26.1
     command: start-dev
     environment:
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
     ports:
       - "8180:8080"
 ```
 
 ```bash
-docker-compose up -d
-# http://localhost:8180 접속
+docker compose up -d
 ```
 
-### 3.2 Keycloak 설정
+- 기동 후 `http://localhost:8180` 관리 콘솔에서 `my-realm` Realm과 `my-app` Client(Client authentication 활성화, Valid redirect URIs `http://localhost:8080/login/oauth2/code/keycloak`)를 생성한다.
+- 발급한 Client Secret을 환경 변수 `KEYCLOAK_CLIENT_SECRET`에 넣고 `issuer-uri`를 `http://localhost:8180/realms/my-realm`으로 맞춘다.
 
-1. **Realm 생성**: `my-realm`
-2. **Client 생성**:
-   - Client ID: `my-app`
-   - Client authentication: ON
-   - Valid redirect URIs: `http://localhost:8080/*`
-   - Web origins: `http://localhost:8080`
-3. **User 생성**: 테스트용 사용자
+### 3.2 Keycloak 역할(Role) 매핑과 로컬 사용자 동기화
 
-### 3.3 application.yml 설정
-
-```yaml
-spring:
-  security:
-    oauth2:
-      client:
-        registration:
-          keycloak:
-            client-id: my-app
-            client-secret: ${KEYCLOAK_CLIENT_SECRET}
-            scope: openid, profile, email
-        provider:
-          keycloak:
-            issuer-uri: http://localhost:8180/realms/my-realm
-```
-
-### 3.4 역할(Role) 매핑
-
-Keycloak의 역할을 Spring Security 권한으로 매핑:
+Keycloak의 Realm 역할은 ID Token의 `realm_access.roles` 클레임에 들어 있다.
+`GrantedAuthoritiesMapper` 빈을 등록하면 `@PreAuthorize("hasRole('ADMIN')")`을 그대로 쓴다.
 
 ```kotlin
 @Configuration
-class OAuth2Config {
+@EnableMethodSecurity
+class OAuth2AuthorityConfig {
 
     @Bean
     fun keycloakGrantedAuthoritiesMapper(): GrantedAuthoritiesMapper {
         return GrantedAuthoritiesMapper { authorities ->
-            val mappedAuthorities = mutableSetOf<GrantedAuthority>()
-
+            val mapped = mutableSetOf<GrantedAuthority>()
             authorities.forEach { authority ->
-                mappedAuthorities.add(authority)
-
+                mapped.add(authority)
                 if (authority is OidcUserAuthority) {
-                    // realm_access.roles에서 역할 추출
-                    val realmAccess = authority.idToken
-                        .getClaim<Map<String, Any>>("realm_access")
-
+                    val realmAccess = authority.idToken.getClaim<Map<String, Any>>("realm_access")
                     val roles = realmAccess?.get("roles") as? List<*>
                     roles?.forEach { role ->
-                        mappedAuthorities.add(
-                            SimpleGrantedAuthority("ROLE_${role.toString().uppercase()}")
-                        )
+                        mapped.add(SimpleGrantedAuthority("ROLE_${role.toString().uppercase()}"))
                     }
                 }
             }
-
-            mappedAuthorities
+            mapped
         }
     }
 }
 ```
 
-이제 `@PreAuthorize("hasRole('ADMIN')")`으로 Keycloak 역할 기반 접근 제어가 가능하다.
+기존 사내 사용자 테이블과 연동해야 하면 `OidcUserService`를 확장해 IdP의 불변 식별자 **`sub` 클레임**으로 사용자를 조회·생성한다.
+
+```kotlin
+@Service
+class ProvisioningOidcUserService(
+    private val userRepository: UserRepository
+) : OidcUserService() {
+
+    override fun loadUser(userRequest: OidcUserRequest): OidcUser {
+        val oidcUser = super.loadUser(userRequest)
+        val user = userRepository.findByProviderSubject(oidcUser.subject)
+            ?: userRepository.save(
+                User(
+                    providerSubject = oidcUser.subject,
+                    email = oidcUser.email,
+                    name = oidcUser.fullName
+                )
+            )
+        return AuthenticatedOidcUser(oidcUser, user)
+    }
+}
+```
+
+- 이메일은 부서 이동이나 개명으로 바뀔 수 있으므로 반드시 `sub`(또는 `issuer + sub` 복합 키)를 외부 계정 매핑 키로 삼는다.
 
 ---
 
-## 4. Okta/Azure AD 연동
+## 4. Okta · Microsoft Entra ID 및 다중 IdP 연동
 
-### 4.1 Okta 설정
+OIDC 표준을 따르는 상용 SaaS IdP는 `issuer-uri`만 바꾸면 동일한 Spring Security 코드로 연동한다.
+
+| IdP | `issuer-uri` 형식 |
+|-----|-------------------|
+| **Keycloak** | `https://<host>/realms/<realm-name>` |
+| **Okta** | `https://<okta-domain>/oauth2/default` |
+| **Microsoft Entra ID** (구 Azure AD) | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| **Google** | `https://accounts.google.com` (Spring Security 기본 provider 내장) |
+
+여러 IdP를 동시에 지원할 때는 `registration` 아래에 항목을 나란히 추가하고, 로그인 화면에서 `/oauth2/authorization/{registrationId}` 링크를 노출한다.
 
 ```yaml
 spring:
@@ -299,105 +279,29 @@ spring:
             client-id: ${OKTA_CLIENT_ID}
             client-secret: ${OKTA_CLIENT_SECRET}
             scope: openid, profile, email
+          entra:
+            client-id: ${ENTRA_CLIENT_ID}
+            client-secret: ${ENTRA_CLIENT_SECRET}
+            scope: openid, profile, email
         provider:
           okta:
             issuer-uri: https://${OKTA_DOMAIN}/oauth2/default
-```
-
-### 4.2 Azure AD (Microsoft Entra ID) 설정
-
-```yaml
-spring:
-  security:
-    oauth2:
-      client:
-        registration:
-          azure:
-            client-id: ${AZURE_CLIENT_ID}
-            client-secret: ${AZURE_CLIENT_SECRET}
-            scope: openid, profile, email
-        provider:
-          azure:
-            issuer-uri: https://login.microsoftonline.com/${AZURE_TENANT_ID}/v2.0
-```
-
-### 4.3 다중 IdP 지원
-
-여러 IdP를 동시에 지원할 수 있다:
-
-```yaml
-spring:
-  security:
-    oauth2:
-      client:
-        registration:
-          keycloak:
-            client-id: ${KEYCLOAK_CLIENT_ID}
-            client-secret: ${KEYCLOAK_CLIENT_SECRET}
-            scope: openid, profile, email
-          google:
-            client-id: ${GOOGLE_CLIENT_ID}
-            client-secret: ${GOOGLE_CLIENT_SECRET}
-            scope: openid, profile, email
-          azure:
-            client-id: ${AZURE_CLIENT_ID}
-            client-secret: ${AZURE_CLIENT_SECRET}
-            scope: openid, profile, email
-        provider:
-          keycloak:
-            issuer-uri: https://auth.example.com/realms/my-realm
-```
-
-로그인 페이지에서 IdP 선택:
-
-```kotlin
-@Controller
-class LoginController {
-
-    @GetMapping("/login")
-    fun login(
-        model: Model,
-        clientRegistrationRepository: ClientRegistrationRepository
-    ): String {
-        val registrations = (clientRegistrationRepository as InMemoryClientRegistrationRepository)
-            .map { registration ->
-                mapOf(
-                    "id" to registration.registrationId,
-                    "name" to registration.clientName,
-                    "url" to "/oauth2/authorization/${registration.registrationId}"
-                )
-            }
-
-        model.addAttribute("registrations", registrations)
-        return "login"
-    }
-}
-```
-
-```html
-<!-- templates/login.html -->
-<div th:each="registration : ${registrations}">
-    <a th:href="${registration.url}" th:text="${registration.name}">Login</a>
-</div>
+          entra:
+            issuer-uri: https://login.microsoftonline.com/${ENTRA_TENANT_ID}/v2.0
 ```
 
 ---
 
-## 5. SAML 2.0 기반 SSO
+## 5. SAML 2.0 기반 SSO (엔터프라이즈 레거시 연동)
 
-레거시 시스템이나 SAML만 지원하는 IdP 연동 시 필요하다.
-
-### 5.1 의존성 추가
+거래처나 사내 레거시 IdP가 SAML 2.0만 지원할 때는 `spring-security-saml2-service-provider` 모듈을 붙인다.
 
 ```kotlin
-// build.gradle.kts
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-security")
     implementation("org.springframework.security:spring-security-saml2-service-provider")
 }
 ```
-
-### 5.2 SAML 설정
 
 ```yaml
 spring:
@@ -405,11 +309,11 @@ spring:
     saml2:
       relyingparty:
         registration:
-          my-idp:
+          corporate-idp:
             signing:
               credentials:
-                - private-key-location: classpath:saml/private.key
-                  certificate-location: classpath:saml/certificate.crt
+                - private-key-location: ${SAML_PRIVATE_KEY_LOCATION}
+                  certificate-location: ${SAML_CERT_LOCATION}
             assertingparty:
               metadata-uri: https://idp.example.com/metadata.xml
             singlelogout:
@@ -417,15 +321,13 @@ spring:
               url: "{baseUrl}/logout/saml2/slo"
 ```
 
-### 5.3 Security Config (SAML)
-
 ```kotlin
 @Configuration
 @EnableWebSecurity
 class SamlSecurityConfig {
 
     @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
+    fun samlFilterChain(http: HttpSecurity): SecurityFilterChain {
         return http
             .authorizeHttpRequests { auth ->
                 auth
@@ -433,8 +335,7 @@ class SamlSecurityConfig {
                     .anyRequest().authenticated()
             }
             .saml2Login { saml2 ->
-                saml2
-                    .defaultSuccessUrl("/dashboard", true)
+                saml2.defaultSuccessUrl("/dashboard", true)
             }
             .saml2Logout { }
             .build()
@@ -442,164 +343,91 @@ class SamlSecurityConfig {
 }
 ```
 
-### 5.4 인증서 생성
-
-개발용 자체 서명 인증서:
-
-```bash
-# Private Key 생성
-openssl genrsa -out private.key 2048
-
-# 인증서 생성
-openssl req -new -x509 -key private.key -out certificate.crt -days 365 \
-  -subj "/CN=my-app/O=My Company/C=KR"
-```
+- 운영 환경의 SAML 서명 개인키는 저장소에 넣지 말고 AWS Secrets Manager나 Kubernetes Secret 마운트 경로(`file:/run/secrets/saml.key`)로 주입한다.
 
 ---
 
-## 6. 세션 관리와 로그아웃
+## 6. Single Logout, 세션 공유, 토큰 갱신
 
 ### 6.1 Single Logout (SLO)
 
-IdP에서 로그아웃하면 모든 SP에서 로그아웃되어야 한다:
+애플리케이션 로컬 세션만 지우면 IdP 세션이 살아 있어 다음 요청 시 비밀번호 입력 없이 다시 로그인한다.
+`OidcClientInitiatedLogoutSuccessHandler`를 등록해 IdP의 `end_session_endpoint`까지 함께 호출한다.
 
 ```kotlin
 @Configuration
-class OAuth2LogoutConfig {
-
-    @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
-        return http
-            .oauth2Login { }
-            .logout { logout ->
-                logout.logoutSuccessHandler(oidcLogoutSuccessHandler())
-            }
-            .build()
-    }
+class OidcLogoutConfig(
+    private val clientRegistrationRepository: ClientRegistrationRepository
+) {
 
     @Bean
     fun oidcLogoutSuccessHandler(): LogoutSuccessHandler {
-        val handler = OidcClientInitiatedLogoutSuccessHandler(
-            clientRegistrationRepository
-        )
+        val handler = OidcClientInitiatedLogoutSuccessHandler(clientRegistrationRepository)
         handler.setPostLogoutRedirectUri("{baseUrl}/")
         return handler
     }
 }
 ```
 
-### 6.2 세션 타임아웃 동기화
+- IdP 관리 콘솔에서 사용자가 강제 로그아웃당했을 때 즉시 모든 SP 세션을 끊어야 하면 Spring Security의 **OIDC Back-Channel Logout**(`.oidcLogout { it.backChannel { } }`)을 함께 활성화한다.
 
-```kotlin
-@Component
-class SessionExpirationChecker(
-    private val authorizedClientService: OAuth2AuthorizedClientService
-) {
+### 6.2 다중 인스턴스 세션과 토큰 갱신
 
-    fun isTokenExpired(authentication: Authentication): Boolean {
-        if (authentication !is OAuth2AuthenticationToken) return false
+`oauth2Login()`은 인가 요청 검증용 `state`·`nonce`와 로그인 세션을 기본 `HttpSession`에 저장한다.
+ALB나 Kubernetes 뒤에 서버를 2대 이상 띄우면 요청이 다른 노드로 넘어가 `authorization_request_not_found` 오류가 터지므로 <strong>Spring Session Data Redis(Valkey)</strong>로 세션을 외부 공유한다.
+Redis/Valkey 운영 기준은 [스프링부트 실무 가이드 2편](/blog/springboot-practical-guide-2)을 참고한다.
 
-        val client = authorizedClientService.loadAuthorizedClient<OAuth2AuthorizedClient>(
-            authentication.authorizedClientRegistrationId,
-            authentication.name
-        )
-
-        val accessToken = client?.accessToken ?: return true
-        return accessToken.expiresAt?.isBefore(Instant.now()) ?: false
-    }
-}
-```
-
-### 6.3 토큰 자동 갱신
+외부 리소스 API를 호출할 때 Access Token을 자동 갱신하려면 `OAuth2AuthorizedClientManager`에 `refreshToken()`을 등록한다.
 
 ```kotlin
 @Configuration
-class OAuth2ClientConfig {
+class OAuth2ClientManagerConfig {
 
     @Bean
     fun authorizedClientManager(
-        clientRegistrationRepository: ClientRegistrationRepository,
-        authorizedClientRepository: OAuth2AuthorizedClientRepository
+        registrations: ClientRegistrationRepository,
+        authorizedClients: OAuth2AuthorizedClientRepository
     ): OAuth2AuthorizedClientManager {
-        val authorizedClientProvider = OAuth2AuthorizedClientProviderBuilder.builder()
+        val provider = OAuth2AuthorizedClientProviderBuilder.builder()
             .authorizationCode()
-            .refreshToken()  // Refresh Token 지원
+            .refreshToken()
             .build()
-
-        val authorizedClientManager = DefaultOAuth2AuthorizedClientManager(
-            clientRegistrationRepository,
-            authorizedClientRepository
-        )
-        authorizedClientManager.setAuthorizedClientProvider(authorizedClientProvider)
-
-        return authorizedClientManager
+        return DefaultOAuth2AuthorizedClientManager(registrations, authorizedClients).apply {
+            setAuthorizedClientProvider(provider)
+        }
     }
 }
 ```
 
 ---
 
-## 7. 실무 팁과 트러블슈팅
+## 7. 실무 트러블슈팅과 테스트
 
-### 7.1 흔한 문제들
+### 7.1 운영 장애 단골 3가지
 
-#### redirect_uri_mismatch 오류
+**`redirect_uri_mismatch` (ALB / Nginx 뒤에서 `http://`로 전달)**
 
-```
-OAuth2 Error: redirect_uri_mismatch
-```
-
-**원인**: IdP에 등록된 Redirect URI와 요청 URI 불일치
-
-**해결**:
-1. IdP 설정에서 정확한 URI 등록: `http://localhost:8080/login/oauth2/code/keycloak`
-2. 프로덕션에서는 HTTPS 필수
-
-#### invalid_token 오류
-
-**원인**: Clock skew (서버 시간 차이)
-
-**해결**:
-```yaml
-spring:
-  security:
-    oauth2:
-      resourceserver:
-        jwt:
-          clock-skew: 60s  # 허용 오차
-```
-
-### 7.2 프로덕션 체크리스트
+리버스 프록시가 TLS를 종료하면 Spring Boot는 자신이 `http://`로 요청을 받았다고 착각해 `{baseUrl}`을 `http://`로 조립한다.
+`application.yml`에 아래 한 줄을 추가하면 `X-Forwarded-Proto` 헤더를 읽어 `https://` Redirect URI를 정확히 만든다.
 
 ```yaml
-# ✅ 프로덕션 설정
-spring:
-  security:
-    oauth2:
-      client:
-        registration:
-          keycloak:
-            client-secret: ${KEYCLOAK_CLIENT_SECRET}  # 환경변수 사용
-            redirect-uri: https://app.example.com/login/oauth2/code/keycloak  # HTTPS
-
-# ❌ 개발용 설정 (프로덕션 금지)
-# client-secret: my-secret-123  # 하드코딩
-# redirect-uri: http://localhost:8080/...  # HTTP
+server:
+  forward-headers-strategy: framework
 ```
 
-### 7.3 로깅 설정
+**`authorization_request_not_found`**
 
-문제 디버깅 시 유용한 로그 설정:
+다중 인스턴스에서 세션 공유 없이 로그인 리다이렉트가 다른 서버로 떨어졌거나, 쿠키 `SameSite=Strict` 설정 때문에 IdP 콜백 시 세션 쿠키가 빠진 경우다.
+Spring Session(Redis/Valkey)을 붙이고 세션 쿠키 `SameSite`를 `Lax`로 유지한다.
 
-```yaml
-logging:
-  level:
-    org.springframework.security: DEBUG
-    org.springframework.security.oauth2: TRACE
-    org.springframework.security.saml2: TRACE
-```
+**`invalid_token` (JWT 만료·시계 오차)**
 
-### 7.4 테스트 코드
+서버 시스템 시계가 IdP보다 어긋나면 ID Token의 `nbf`/`exp` 검증이 실패한다.
+호스트 NTP(`chrony`) 동기화를 우선 확인하고, 부득이하게 오차를 허용해야 하면 `JwtTimestampValidator`에 허용 오차(기본 60초)를 명시적으로 설정한다.
+
+### 7.2 `MockMvc` OIDC 테스트
+
+`spring-security-test`가 기본 제공하는 `SecurityMockMvcRequestPostProcessors.oidcLogin()`을 쓰면 외부 IdP 없이도 OIDC 클레임과 역할을 정확히 검증한다.
 
 ```kotlin
 @WebMvcTest(UserController::class)
@@ -609,150 +437,62 @@ class UserControllerTest {
     private lateinit var mockMvc: MockMvc
 
     @Test
-    @WithMockUser  // 기본 인증 모킹
-    fun `인증된 사용자는 API 접근 가능`() {
-        mockMvc.get("/api/me")
-            .andExpect { status { isOk() } }
+    fun `OIDC 로그인 사용자는 내 정보를 조회한다`() {
+        mockMvc.get("/api/me") {
+            with(
+                oidcLogin()
+                    .authorities(SimpleGrantedAuthority("ROLE_ADMIN"))
+                    .idToken { token ->
+                        token.subject("user-123")
+                        token.claim("email", "test@example.com")
+                        token.claim("name", "Hojong")
+                    }
+            )
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.sub") { value("user-123") }
+            jsonPath("$.email") { value("test@example.com") }
+        }
     }
 
     @Test
-    fun `미인증 사용자는 리다이렉트`() {
+    fun `미인증 요청은 로그인으로 리다이렉트한다`() {
         mockMvc.get("/api/me")
             .andExpect { status { is3xxRedirection() } }
     }
-
-    @Test
-    @WithMockOidcUser(
-        claims = [
-            OidcIdTokenClaim(name = "sub", value = "user-123"),
-            OidcIdTokenClaim(name = "email", value = "test@example.com")
-        ]
-    )
-    fun `OIDC 사용자 정보 조회`() {
-        mockMvc.get("/api/me")
-            .andExpect {
-                status { isOk() }
-                jsonPath("$.email") { value("test@example.com") }
-            }
-    }
 }
 ```
 
----
-
-## 8. FAQ
-
-### Q1. OAuth2와 OIDC의 차이점은?
-
-**OAuth2** 는 인가(Authorization) 프레임워크로, "이 앱이 사용자 데이터에 접근해도 되는가?"를 다룬다.
-
-**OIDC (OpenID Connect)** 는 OAuth2 위에 인증(Authentication) 레이어를 추가한 것으로, "이 사용자가 누구인가?"를 다룬다. ID Token(JWT)을 통해 사용자 정보를 제공한다.
-
-**실무에서는**: OIDC를 사용하라. Spring Security의 `oauth2Login()`은 기본적으로 OIDC를 지원한다.
-
-### Q2. Access Token과 ID Token의 차이는?
-
-| 항목 | Access Token | ID Token |
-|------|-------------|----------|
-| **용도** | API 접근 권한 증명 | 사용자 신원 증명 |
-| **대상** | Resource Server (API) | Client Application |
-| **포함 정보** | scope, 권한 | 사용자 정보 (sub, email, name) |
-| **전송 대상** | 외부 API에 전송 | 클라이언트에서만 사용 |
-
-### Q3. Client Secret은 어디에 저장해야 하나?
-
-**권장 순서**:
-1. **Vault/AWS Secrets Manager** - 가장 안전
-2. **환경 변수** - CI/CD에서 주입
-3. **암호화된 설정 파일** - jasypt 등 사용
-
-**절대 금지**: Git 저장소에 평문 저장
-
-### Q4. SSO 연동 시 기존 사용자 테이블과 어떻게 연결하나?
-
-```kotlin
-@Service
-class CustomOidcUserService(
-    private val userRepository: UserRepository
-) : OidcUserService() {
-
-    override fun loadUser(userRequest: OidcUserRequest): OidcUser {
-        val oidcUser = super.loadUser(userRequest)
-
-        // IdP의 고유 ID (sub claim)
-        val providerId = oidcUser.subject
-        val email = oidcUser.email
-
-        // 기존 사용자 조회 또는 생성
-        val user = userRepository.findByProviderId(providerId)
-            ?: userRepository.save(
-                User(
-                    providerId = providerId,
-                    email = email,
-                    name = oidcUser.fullName
-                )
-            )
-
-        // 커스텀 정보를 포함한 OidcUser 반환
-        return CustomOidcUser(oidcUser, user)
-    }
-}
-```
-
-### Q5. 로컬 개발 시 IdP 없이 테스트하려면?
-
-**방법 1**: WireMock으로 IdP 모킹
-
-**방법 2**: 프로필 기반 설정
-
-```kotlin
-@Configuration
-@Profile("local")
-class LocalSecurityConfig {
-
-    @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
-        return http
-            .authorizeHttpRequests { it.anyRequest().permitAll() }
-            .build()
-    }
-}
-```
-
-**방법 3**: 테스트용 사용자 주입
-
-```kotlin
-@Component
-@Profile("local")
-class DevUserInjector : OncePerRequestFilter() {
-
-    override fun doFilterInternal(
-        request: HttpServletRequest,
-        response: HttpServletResponse,
-        filterChain: FilterChain
-    ) {
-        val devUser = // Mock User 생성
-        SecurityContextHolder.getContext().authentication = devUser
-        filterChain.doFilter(request, response)
-    }
-}
-```
+- 테스트 의존성은 `testImplementation("org.springframework.security:spring-security-test")` 하나면 충분하다.
+- 로컬 개발 시 IdP 없이 빠르게 화면을 확인해야 하면 `local` 프로필 전용 `SecurityFilterChain`이나 WireMock IdP 모킹을 분리한다.
 
 ---
 
 ## 정리
 
-| 상황 | 권장 방식 |
-|------|----------|
-| 신규 프로젝트 | OAuth2/OIDC |
-| 레거시 IdP 연동 | SAML 2.0 |
-| 자체 IdP 구축 | Keycloak |
-| SaaS IdP 사용 | Okta, Auth0, Azure AD |
-| 소셜 로그인 | Spring OAuth2 Client + Google/GitHub |
+Spring Boot SSO 연동은 설정 자체보다 **프록시·세션·로그아웃·식별자 매핑** 네 가지 운영 경계를 챙기는 일이 핵심이다.
 
-**핵심 포인트**:
-1. `issuer-uri`만 설정하면 대부분 자동 설정됨
-2. Client Secret은 환경 변수로 관리
-3. 프로덕션에서는 반드시 HTTPS 사용
-4. 역할 매핑으로 Spring Security 권한과 연결
-5. Single Logout 구현으로 보안 강화
+- **프로토콜·연동 (1~5절)**: 신규 연동은 OAuth2/OIDC(`issuer-uri`)를 기본으로 쓰고, 레거시 엔터프라이즈 IdP에만 SAML 2.0을 적용한다.
+- **권한·사용자 매핑 (3절)**: IdP 역할은 `GrantedAuthoritiesMapper`로 `ROLE_` 권한에 연결하고, 로컬 DB 매핑 키는 이메일이 아닌 불변 `sub` 클레임을 쓴다.
+- **세션·로그아웃·트러블슈팅 (6~7절)**: 다중 인스턴스에서는 Redis/Valkey 세션 공유와 `forward-headers-strategy: framework`를 켜고, Single Logout으로 IdP 세션까지 정리하며 `oidcLogin()`으로 검증한다.
+
+---
+
+## 부록
+
+### Access Token vs ID Token 비교
+
+| 구분 | Access Token | ID Token |
+|------|-------------|----------|
+| **목적** | 리소스 서버 API 접근 인가 | 클라이언트에서 사용자 신원 확인 |
+| **수신 대상** | Resource Server (외부·내부 API) | Client Application (우리 SP) |
+| **주요 내용** | `scope`, 만료 시각, 권한 | `sub`, `email`, `name`, `iss`, `aud` |
+
+### 관련 글과 공식 참고 자료
+
+- [AWS Credential & Federation 심화 가이드](/blog/aws-credential-federation-deep-dive) — OIDC·SAML 페더레이션과 임시 자격 증명 아키텍처
+- [스프링부트 실무 가이드 2편: 캐싱 전략과 Redis · Valkey 활용](/blog/springboot-practical-guide-2) — 다중 인스턴스 세션 저장소로 쓰는 Redis/Valkey 운영 기준
+- [스프링부트 실무 가이드 8편: 실무 검증 전략](/blog/springboot-practical-guide-8) — Testcontainers와 WireMock 기반 통합 테스트 패턴
+- [Spring Security OAuth2 Login 공식 문서](https://docs.spring.io/spring-security/reference/servlet/oauth2/login/index.html)
+- [Spring Security SAML 2.0 공식 문서](https://docs.spring.io/spring-security/reference/servlet/saml2/index.html)
+- [Keycloak 공식 문서](https://www.keycloak.org/documentation)
