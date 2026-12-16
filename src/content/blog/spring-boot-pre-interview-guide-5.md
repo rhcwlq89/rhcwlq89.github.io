@@ -47,7 +47,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 - <strong>oauth2-resource-server가 Spring Security 7의 표준</strong> — `BearerTokenAuthenticationFilter`가 토큰 추출·검증·SecurityContext 설정을 자동으로 처리한다. 직접 `OncePerRequestFilter`를 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 등록</strong> — `NimbusJwtDecoder`(검증)와 `NimbusJwtEncoder`(발급)를 Spring Security 추상화로 다룬다. HMAC과 RSA 모두 같은 API를 쓴다.
 - <strong>JwtAuthenticationConverter로 role claim을 `ROLE_` 권한으로 매핑</strong> — JWT의 `role` claim을 Spring Security `GrantedAuthority`로 변환한다. `@PreAuthorize("hasRole('SELLER')")`가 이 매핑에 의존한다.
-- <strong>@AuthenticationPrincipal Jwt로 Controller에서 현재 사용자</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>("email")`로 임의 claim을 꺼낸다. 타입 캐스팅 없이 깔끔하다.
+- <strong>Controller에서 현재 사용자 주입은 `@AuthenticationPrincipal`을 표준으로 쓴다</strong> — 간단한 과제에서는 `@AuthenticationPrincipal jwt: Jwt`로 빠르게 꺼내고, 실무에서는 `Converter`로 도메인 `AuthUser`를 Principal에 넣어 `@CurrentUser user: AuthUser`로 결합도를 낮춘다.
 - <strong>BCrypt는 기본, Argon2는 옵션</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 기본값으로 BCrypt를 쓴다. 보안 요구사항이 높으면 Argon2로 교체한다.
 
 ---
@@ -738,9 +738,16 @@ class OrderAuthorizationService(private val orderRepository: OrderRepository) {
 | <strong>디버깅</strong> | 일반 예외 추적 | SpEL 실패 메시지 불명확 |
 | <strong>과제 권장</strong> | 권장 | 심화 옵션 |
 
-### 4.4 현재 사용자 정보 접근 — @AuthenticationPrincipal Jwt
+### 4.4 현재 사용자 정보 접근 — `Jwt` 직접 주입 vs 도메인 `AuthUser` 변환
 
-`@AuthenticationPrincipal Jwt jwt` 패턴으로 Controller에서 현재 사용자의 정보를 꺼낸다.
+Controller에서 인증된 사용자를 꺼낼 때는 Spring Security가 자동 등록하는 `@AuthenticationPrincipal`을 쓴다.
+다만 <strong>컨트롤러마다 `jwt.subject.toLong()`을 반복하는 방식은 `Jwt` 타입에 직접 결합하고, 숫자가 아닌 `sub`가 들어왔을 때 401 대신 500(`NumberFormatException`)을 낸다</strong>는 한계가 있다.
+
+상황에 따라 두 가지 버전 중 하나를 고른다.
+
+<strong>버전 A — 빠른 구현용 (`@AuthenticationPrincipal jwt: Jwt`)</strong>
+
+엔드포인트가 몇 개 없는 소규모 과제에서 추가 설정 없이 바로 쓸 때 적합하다.
 
 ```kotlin
 @RestController
@@ -752,20 +759,59 @@ class MemberController(private val memberService: MemberService) {
         val userId = jwt.subject.toLong()
         return memberService.getMember(userId)
     }
-
-    @PatchMapping("/me")
-    fun updateProfile(
-        @AuthenticationPrincipal jwt: Jwt,
-        @Valid @RequestBody request: UpdateMemberRequest
-    ): MemberResponse {
-        val userId = jwt.subject.toLong()
-        return memberService.updateMember(userId, request)
-    }
 }
 ```
 
+<strong>버전 B — 실무 권장 (`Converter` + `@CurrentUser user: AuthUser`)</strong>
+
+보안 경계에서 `sub` 파싱과 클레임 검증을 한 번만 수행해 도메인 `AuthUser`를 Principal로 넣는다. 컨트롤러가 `Jwt`에 의존하지 않으며, 잘못된 `sub` 형식도 인증 실패(`BadCredentialsException`, 401)로 일관되게 처리한다.
+
+```kotlin
+data class AuthUser(val id: Long, val email: String)
+
+@Target(AnnotationTarget.VALUE_PARAMETER)
+@Retention(AnnotationRetention.RUNTIME)
+@AuthenticationPrincipal
+annotation class CurrentUser
+```
+
+```kotlin
+@Bean
+fun authUserJwtConverter(
+    authoritiesConverter: JwtGrantedAuthoritiesConverter
+): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
+    val userId = jwt.subject?.toLongOrNull()
+        ?: throw BadCredentialsException("Invalid subject claim")
+    val principal = AuthUser(
+        id = userId,
+        email = jwt.getClaimAsString("email").orEmpty()
+    )
+    val authorities = authoritiesConverter.convert(jwt).orEmpty()
+    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
+}
+```
+
+```kotlin
+@RestController
+@RequestMapping("/api/v1/members")
+class MemberController(private val memberService: MemberService) {
+
+    @GetMapping("/me")
+    fun getCurrentMember(@CurrentUser user: AuthUser): MemberResponse =
+        memberService.getMember(user.id)
+
+    @PatchMapping("/me")
+    fun updateProfile(
+        @CurrentUser user: AuthUser,
+        @Valid @RequestBody request: UpdateMemberRequest
+    ): MemberResponse = memberService.updateMember(user.id, request)
+}
+```
+
+- `SecurityFilterChain`에서 `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }`로 연결한다.
+
 <details>
-<summary>더 자세히 — 커스텀 `HandlerMethodArgumentResolver`와의 비교 및 도메인 `AuthUser` 변환</summary>
+<summary>더 자세히 — 커스텀 `HandlerMethodArgumentResolver` 비교 및 JWT 클레임 자동 변환 범위</summary>
 
 `@AuthenticationPrincipal` 자체도 내부적으로는 Spring Security가 자동 등록하는 `AuthenticationPrincipalArgumentResolver`(`HandlerMethodArgumentResolver` 구현체)로 동작한다.
 
@@ -778,32 +824,6 @@ class MemberController(private val memberService: MemberService) {
 <strong>JWT 클레임 자동 변환 범위</strong>:
 - `sub`, `iss`, `aud`, `iat`, `exp` 같은 RFC 7519 표준 클레임은 `jwt.subject`·`jwt.expiresAt` 전용 메서드로 자동 파싱하고, 커스텀 클레임(`email`, `tenantId`)은 `jwt.getClaimAsString(...)`으로 읽는다.
 - 권한(Authorities)은 기본 컨버터가 `scope`·`scp` 키만 자동으로 `SCOPE_` 권한으로 바꾸므로, `role` 키는 2.2절처럼 `setAuthoritiesClaimName("role")`을 직접 지정해야 한다.
-- 컨트롤러가 `Jwt` 타입에 직접 의존하지 않고 `AuthUser(id, email)` 도메인 객체로 받고 싶다면 `Converter<Jwt, AbstractAuthenticationToken>`을 등록해 도메인 객체를 Principal로 넣는다.
-
-```kotlin
-data class AuthUser(val id: Long, val email: String)
-
-@Bean
-fun authUserJwtConverter(
-    authoritiesConverter: JwtGrantedAuthoritiesConverter
-): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
-    val principal = AuthUser(
-        id = jwt.subject.toLong(),
-        email = jwt.getClaimAsString("email")
-    )
-    val authorities = authoritiesConverter.convert(jwt).orEmpty()
-    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
-}
-```
-
-```kotlin
-@Target(AnnotationTarget.VALUE_PARAMETER)
-@Retention(AnnotationRetention.RUNTIME)
-@AuthenticationPrincipal
-annotation class CurrentUser
-```
-
-- 위 컨버터를 `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }`에 연결하면 컨트롤러에서 `@CurrentUser user: AuthUser`로 바로 받는다.
 
 </details>
 
@@ -908,7 +928,7 @@ class PublicController {
 - <strong>oauth2-resource-server가 Spring Security 7 표준</strong> — `JwtDecoder` Bean 하나로 BearerTokenAuthenticationFilter에서 자동 검증이 돌아간다. 필터를 직접 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 관리</strong> — 검증(`decode`)과 발급(`encode`)이 같은 API 레벨에서 움직인다. HMAC과 RSA 모두 설정 차이만 있을 뿐 사용 방법이 같다.
 - <strong>JwtAuthenticationConverter로 role claim을 `ROLE_` 권한으로 변환</strong> — `setAuthoritiesClaimName("role")` 한 줄을 빠뜨리면 `@PreAuthorize`가 전부 실패한다.
-- <strong>@AuthenticationPrincipal Jwt가 표준 패턴</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>()`으로 임의 claim. 타입 캐스팅 없이 깔끔하다.
+- <strong>`@AuthenticationPrincipal` + `AuthUser` Principal 변환이 실무 표준</strong> — 소규모는 `Jwt`를 바로 받아도 되지만, 실무에서는 `Converter`로 `sub` 파싱을 보안 경계에 모아 `@CurrentUser user: AuthUser`로 주입한다.
 - <strong>BCrypt 기본, CORS는 Security와 반드시 연결</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 알고리즘 전환을 하위 호환으로 처리한다. CORS는 Security에 연결하지 않으면 preflight가 401이다.
 
 <strong>체크리스트</strong>:

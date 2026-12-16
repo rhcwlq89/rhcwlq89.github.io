@@ -39,7 +39,7 @@ See the [previous post](/en/blog/spring-boot-pre-interview-guide-4) for Performa
 - <strong>oauth2-resource-server is the Spring Security 7 standard</strong> — `BearerTokenAuthenticationFilter` handles token extraction, verification, and `SecurityContext` population automatically. No custom `OncePerRequestFilter` needed.
 - <strong>Register JwtDecoder + JwtEncoder as beans</strong> — `NimbusJwtDecoder` (verify) and `NimbusJwtEncoder` (issue) are managed through the Spring Security abstraction. HMAC and RSA use the same API.
 - <strong>JwtAuthenticationConverter maps the role claim to ROLE_ authorities</strong> — Converts the JWT `role` claim to a Spring Security `GrantedAuthority`. `@PreAuthorize("hasRole('SELLER')")` depends on this mapping.
-- <strong>@AuthenticationPrincipal Jwt delivers the current user in Controllers</strong> — `jwt.subject` for userId, `jwt.getClaim<String>("email")` for any arbitrary claim. Clean, no casting.
+- <strong>Use `@AuthenticationPrincipal` for the current user in Controllers</strong> — inject `Jwt` directly for small assignments, or map claims once into a domain `AuthUser` principal via a `Converter` and inject `@CurrentUser user: AuthUser` in production.
 - <strong>BCrypt by default, Argon2 as an option</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()` defaults to BCrypt. Switch to Argon2 for higher security requirements.
 
 ---
@@ -718,9 +718,14 @@ Comparing the two:
 | <strong>Debugging</strong> | Standard exception traces | SpEL failure messages unclear |
 | <strong>Assignment recommendation</strong> | Recommended | Advanced option |
 
-### §4.4 Accessing the Current User — @AuthenticationPrincipal Jwt
+### §4.4 Accessing the Current User — Direct `Jwt` vs. Domain `AuthUser` Principal
 
-Use `@AuthenticationPrincipal Jwt jwt` in Controllers to access the current user's information.
+Inject the authenticated user with Spring Security's built-in `@AuthenticationPrincipal`.
+Repeating `jwt.subject.toLong()` in every controller couples endpoints to `Jwt` and turns malformed non-numeric `sub` values into HTTP 500 (`NumberFormatException`) instead of 401. Choose between two versions depending on scope.
+
+<strong>Version A — Minimal setup (`@AuthenticationPrincipal jwt: Jwt`)</strong>
+
+Suitable for small assignments with a handful of endpoints and zero extra setup:
 
 ```kotlin
 @RestController
@@ -732,20 +737,59 @@ class MemberController(private val memberService: MemberService) {
         val userId = jwt.subject.toLong()
         return memberService.getMember(userId)
     }
-
-    @PatchMapping("/me")
-    fun updateProfile(
-        @AuthenticationPrincipal jwt: Jwt,
-        @Valid @RequestBody request: UpdateMemberRequest
-    ): MemberResponse {
-        val userId = jwt.subject.toLong()
-        return memberService.updateMember(userId, request)
-    }
 }
 ```
 
+<strong>Version B — Production recommended (`Converter` + `@CurrentUser user: AuthUser`)</strong>
+
+Parse and validate claims once at the security boundary into a domain `AuthUser` principal so controllers stay decoupled from `Jwt` and malformed subjects fail cleanly with `BadCredentialsException` (401):
+
+```kotlin
+data class AuthUser(val id: Long, val email: String)
+
+@Target(AnnotationTarget.VALUE_PARAMETER)
+@Retention(AnnotationRetention.RUNTIME)
+@AuthenticationPrincipal
+annotation class CurrentUser
+```
+
+```kotlin
+@Bean
+fun authUserJwtConverter(
+    authoritiesConverter: JwtGrantedAuthoritiesConverter
+): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
+    val userId = jwt.subject?.toLongOrNull()
+        ?: throw BadCredentialsException("Invalid subject claim")
+    val principal = AuthUser(
+        id = userId,
+        email = jwt.getClaimAsString("email").orEmpty()
+    )
+    val authorities = authoritiesConverter.convert(jwt).orEmpty()
+    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
+}
+```
+
+```kotlin
+@RestController
+@RequestMapping("/api/v1/members")
+class MemberController(private val memberService: MemberService) {
+
+    @GetMapping("/me")
+    fun getCurrentMember(@CurrentUser user: AuthUser): MemberResponse =
+        memberService.getMember(user.id)
+
+    @PatchMapping("/me")
+    fun updateProfile(
+        @CurrentUser user: AuthUser,
+        @Valid @RequestBody request: UpdateMemberRequest
+    ): MemberResponse = memberService.updateMember(user.id, request)
+}
+```
+
+- Wire this converter in `SecurityFilterChain` via `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }`.
+
 <details>
-<summary>More detail — `@AuthenticationPrincipal` vs. custom `HandlerMethodArgumentResolver` and domain `AuthUser` conversion</summary>
+<summary>More detail — `@AuthenticationPrincipal` vs. custom `HandlerMethodArgumentResolver` and automatic JWT claim conversion</summary>
 
 Under the hood, `@AuthenticationPrincipal` is already backed by Spring Security's built-in `AuthenticationPrincipalArgumentResolver` (an implementation of `HandlerMethodArgumentResolver`).
 
@@ -758,32 +802,6 @@ Under the hood, `@AuthenticationPrincipal` is already backed by Spring Security'
 <strong>What JWT keys convert automatically</strong>:
 - Standard RFC 7519 claims (`sub`, `iss`, `aud`, `iat`, `exp`) map automatically to typed getters such as `jwt.subject` and `jwt.expiresAt`, while arbitrary custom claims (`email`, `tenantId`) are read via `jwt.getClaimAsString(...)`.
 - For authorities, the default `JwtGrantedAuthoritiesConverter` reads only `scope` and `scp` into `SCOPE_` authorities—so custom `role` claims require `setAuthoritiesClaimName("role")` (§2.2).
-- To keep `Jwt` out of controllers and inject a domain `AuthUser` directly, register a `Converter<Jwt, AbstractAuthenticationToken>` that places `AuthUser` as the principal:
-
-```kotlin
-data class AuthUser(val id: Long, val email: String)
-
-@Bean
-fun authUserJwtConverter(
-    authoritiesConverter: JwtGrantedAuthoritiesConverter
-): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
-    val principal = AuthUser(
-        id = jwt.subject.toLong(),
-        email = jwt.getClaimAsString("email")
-    )
-    val authorities = authoritiesConverter.convert(jwt).orEmpty()
-    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
-}
-```
-
-```kotlin
-@Target(AnnotationTarget.VALUE_PARAMETER)
-@Retention(AnnotationRetention.RUNTIME)
-@AuthenticationPrincipal
-annotation class CurrentUser
-```
-
-- Wire this converter into `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }` so controllers receive `@CurrentUser user: AuthUser` cleanly.
 
 </details>
 
@@ -887,7 +905,7 @@ If you need wildcard origins while sending cookies or `Authorization` headers, u
 - <strong>oauth2-resource-server is the Spring Security 7 standard</strong> — A single `JwtDecoder` bean powers automatic verification in `BearerTokenAuthenticationFilter`. No custom filter needed.
 - <strong>Manage JwtDecoder + JwtEncoder as beans</strong> — Verification (`decode`) and issuance (`encode`) operate at the same API level. The configuration differs between HMAC and RSA, but the usage is identical.
 - <strong>JwtAuthenticationConverter maps the role claim to ROLE_</strong> — The single line `setAuthoritiesClaimName("role")` is the most commonly missed piece. Without it, every `@PreAuthorize` check fails.
-- <strong>@AuthenticationPrincipal Jwt is the standard pattern</strong> — `jwt.subject` for userId, `jwt.getClaim<String>()` for any claim. No casting, clean.
+- <strong>`@AuthenticationPrincipal` + `AuthUser` principal conversion is the production standard</strong> — small projects can read `Jwt` directly, while production services parse `sub` once in a `Converter` and inject `@CurrentUser user: AuthUser`.
 - <strong>BCrypt by default, wire CORS into Security</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()` keeps algorithm migrations backward-compatible. CORS not connected to Security returns 401 on preflight.
 
 <strong>Checklist</strong>:
