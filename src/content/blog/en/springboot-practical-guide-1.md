@@ -537,7 +537,7 @@ class OrderLockFacade(
 
 When `spring.threads.virtual.enabled=true` is enabled in Spring Boot 4, every HTTP request runs on a lightweight Virtual Thread, introducing new nuances:
 
-- **Java 21 `synchronized` pinning**: Performing DB queries, Redis I/O, or `Thread.sleep()` inside a `synchronized` block pins the underlying OS carrier thread on Java 21, collapsing throughput under burst traffic. Prefer `ReentrantLock` for local mutual exclusion on Java 21.
+- **Java 21 `synchronized` pinning**: Performing DB queries, Redis I/O, or `Thread.sleep()` inside a `synchronized` block pins the underlying OS carrier thread on Java 21, collapsing throughput under burst traffic. Prefer `ReentrantLock` for local mutual exclusion on Java 21 (see [Java Locks Under the Hood](/en/blog/java-lock-reentrantlock-deep-dive) for AQS and pinning internals).
 - **Java 24 / 25 LTS update (JEP 491)**: JEP 491 (*Synchronize Virtual Threads without Pinning*) eliminates `synchronized` pinning when blocking inside monitors. Even so, teams still running Java 21 LTS must keep avoiding I/O inside `synchronized`.
 - **Bounded HikariCP pools**: Virtual Threads let thousands of requests enter concurrently, while your DB connection pool remains fixed (e.g., 10–30 connections). Long lock `waitTime` settings pile up latency rather than protecting the database—keep wait timeouts short and fail fast (`409` / `429`).
 

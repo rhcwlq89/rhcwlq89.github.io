@@ -62,7 +62,7 @@ Spring Boot 4 automatically switches Tomcat/Jetty request handling, `@Async`, `@
 
 ## 3. Java 21 Pinning vs. Java 24/25 JEP 491
 
-- **Java 21 LTS**: Blocking I/O inside a `synchronized` block pins the carrier thread. Detect pinning via JFR (`jdk.VirtualThreadPinned`) or `-Djdk.tracePinnedThreads=short`, replace I/O-wrapping `synchronized` blocks with `ReentrantLock`, and keep JDBC/HikariCP/Redisson updated.
+- **Java 21 LTS**: Blocking I/O inside a `synchronized` block pins the carrier thread. Detect pinning via JFR (`jdk.VirtualThreadPinned`) or `-Djdk.tracePinnedThreads=short`, replace I/O-wrapping `synchronized` blocks with `ReentrantLock` (see [Java Locks Under the Hood](/en/blog/java-lock-reentrantlock-deep-dive)), and keep JDBC/HikariCP/Redisson updated.
 - **Java 24 / 25 LTS (JEP 491)**: *Synchronize Virtual Threads without Pinning* eliminates monitor pinning completely, removing the main migration friction for legacy libraries.
 
 ---

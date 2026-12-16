@@ -705,7 +705,7 @@ When there's no clear baseline, find it through testing.
 
 ### Why Do You Need It?
 
-`synchronized` is simple but lacks **timeouts**, **fairness guarantees**, and **conditional waiting**. `ReentrantLock` fills these gaps.
+`synchronized` is simple but lacks **timeouts**, **fairness guarantees**, and **conditional waiting**. `ReentrantLock` fills these gaps. For AQS internals, `ReadWriteLock` vs. `StampedLock`, and Virtual Threads pinning, see [Java Locks Under the Hood](/en/blog/java-lock-reentrantlock-deep-dive).
 
 ### Pattern: Lock with Timeout
 

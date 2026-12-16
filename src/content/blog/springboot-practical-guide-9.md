@@ -99,7 +99,7 @@ spring:
 Java 21에서는 Virtual Thread가 <strong>`synchronized` 블록 내부에서 블로킹 I/O</strong>를 만나면 Carrier Thread에서 Unmount하지 못하고 묶여 버린다(<strong>Pinning</strong>).
 
 - <strong>진단 방법</strong>: 스테이징 부하 테스트 시 JFR(`jdk.VirtualThreadPinned` 이벤트)이나 JVM 옵션 `-Djdk.tracePinnedThreads=short`로 피닝 위치를 확인한다.
-- <strong>해결 방법</strong>: 자체 코드의 `synchronized`는 `ReentrantLock`으로 교체하고, JDBC 드라이버(MySQL Connector/J 9.x, PostgreSQL JDBC 42.7+)·HikariCP·Redisson을 최신 버전으로 유지한다.
+- <strong>해결 방법</strong>: 자체 코드의 `synchronized`는 `ReentrantLock`으로 교체하고, JDBC 드라이버(MySQL Connector/J 9.x, PostgreSQL JDBC 42.7+)·HikariCP·Redisson을 최신 버전으로 유지한다(`ReentrantLock` AQS 내부 동작과 `StampedLock` 비교는 [Java 락 내부 동작과 선택 기준](/blog/java-lock-reentrantlock-deep-dive) 참고).
 
 ### 3.2 Java 24 / 25 LTS의 결정적 변화 (JEP 491)
 

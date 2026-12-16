@@ -543,7 +543,7 @@ class OrderLockFacade(
 
 Spring Boot 4에서 `spring.threads.virtual.enabled=true`를 켜면 요청마다 경량 Virtual Thread가 붙는다. 이때 기존 습관대로 동시성 코드를 짜면 의외의 병목이 생긴다.
 
-- <strong>Java 21의 `synchronized` 피닝(Pinning) 문제</strong> — `synchronized` 안에서 DB 쿼리·Redis I/O·`Thread.sleep()`을 호출하면 Virtual Thread가 OS Carrier Thread를 점유해 처리량이 급락한다. 로컬 락은 `ReentrantLock`을 쓴다.
+- <strong>Java 21의 `synchronized` 피닝(Pinning) 문제</strong> — `synchronized` 안에서 DB 쿼리·Redis I/O·`Thread.sleep()`을 호출하면 Virtual Thread가 OS Carrier Thread를 점유해 처리량이 급락한다. 로컬 락은 `ReentrantLock`을 쓴다(AQS 내부 동작과 피닝 원리는 [Java 락 내부 동작과 선택 기준](/blog/java-lock-reentrantlock-deep-dive) 참고).
 - <strong>Java 24 / 25 LTS의 변화 (JEP 491)</strong> — Java 24에서 JEP 491이 반영해 `synchronized` 블로킹 시 피닝 문제를 없앴다. 팀 런타임이 Java 21 LTS라면 여전히 `ReentrantLock` 원칙을 지킨다.
 - <strong>Redisson과 DB 커넥션 풀</strong> — Virtual Threads로 수천 요청을 받아도 HikariCP 커넥션 풀(10~30개)이 한계선이다. 락 대기 시간을 짧게 두고 빠르게 실패(`409` / `429`)시키는 설계가 중요하다.
 

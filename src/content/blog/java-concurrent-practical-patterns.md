@@ -704,7 +704,7 @@ DB 커넥션 풀: 20개
 
 ### 왜 필요한가?
 
-`synchronized`는 단순하지만 **타임아웃**, **공정성 보장**, **조건 분기 대기** 같은 기능이 없다. `ReentrantLock`은 이런 부분을 지원한다.
+`synchronized`는 단순하지만 **타임아웃**, **공정성 보장**, **조건 분기 대기** 같은 기능이 없다. `ReentrantLock`은 이런 부분을 지원한다. AQS 내부 동작, `ReadWriteLock`·`StampedLock` 비교, Virtual Threads 피닝 원리까지 깊게 보려면 [Java 락 내부 동작과 선택 기준](/blog/java-lock-reentrantlock-deep-dive)을 참고한다.
 
 ### 실무 패턴: 타임아웃이 있는 락
 
