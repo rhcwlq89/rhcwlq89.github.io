@@ -2,37 +2,39 @@
 title: "Spring Boot Practical Guide Part 4: Resilience Patterns and Fault Isolation"
 description: "Production resilience on Spring Boot 4 covering accurate Resilience4j aspect ordering, Spring Framework 7 native @Retryable & @ConcurrencyLimit, fallback exception traps, and AWS WAF/Envoy/Datadog boundaries"
 pubDate: "2026-01-25T13:00:00+09:00"
+updatedDate: "2026-12-17T03:30:00+09:00"
 lang: en
 tags: ["Spring Boot", "Resilience4j", "Circuit Breaker", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide4.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 3: Event-Driven](/en/blog/springboot-practical-guide-3) | **Part 4: Resilience Patterns** | [Part 5: DB Optimization](/en/blog/springboot-practical-guide-5) |
+Network hiccups, slow payment gateways, and transient database outages are guaranteed in distributed systems. The difference between a minor blip and a site-wide outage is <strong>fault isolation and fast failure</strong>.
+
+This guide covers <strong>Resilience4j</strong> alongside <strong>Spring Framework 7 / Spring Boot 4 native resilience (`@Retryable`, `@ConcurrencyLimit`)</strong>, highlighting the real production traps—default aspect ordering, fallback exception swallowing, and retry storms—plus where <strong>AWS WAF, API Gateway, Envoy, and Datadog</strong> fit.
+
+See the [previous post](/en/blog/springboot-practical-guide-3) for Event-Driven Architecture and Transactional Outbox.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- <strong>Part 4 — Resilience Patterns and Fault Isolation (this post)</strong>
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- Part 9 — [Virtual Threads and Spring Boot 4 Concurrency](/en/blog/springboot-practical-guide-9)
 
 ---
 
-## Introduction
+## TL;DR
 
-Network hiccups, slow payment gateways, and transient database outages are guaranteed in distributed systems. The difference between a minor blip and a site-wide outage is **fault isolation and fast failure**.
-
-This guide covers **Resilience4j** alongside **Spring Framework 7 / Spring Boot 4 native resilience (`@Retryable`, `@ConcurrencyLimit`)**, highlighting the real production traps—default aspect ordering, fallback exception swallowing, and retry storms—plus where **AWS WAF, API Gateway, Envoy, and Datadog** fit.
-
-### Table of Contents
-
-- [1. Why Resilience Patterns Matter](#1-why-resilience-patterns-matter)
-- [2. Circuit Breaker Pattern](#2-circuit-breaker-pattern)
-- [3. Rate Limiter](#3-rate-limiter)
-- [4. Bulkhead Pattern and Virtual Threads](#4-bulkhead-pattern-and-virtual-threads)
-- [5. Retry Pattern and Spring Framework 7 Native Resilience](#5-retry-pattern-and-spring-framework-7-native-resilience)
-- [6. Pattern Composition and Accurate Aspect Order](#6-pattern-composition-and-accurate-aspect-order)
-- [7. Fallback Strategies and Exception Traps](#7-fallback-strategies-and-exception-traps)
-- [8. Monitoring and Cloud / Infrastructure Boundaries](#8-monitoring-and-cloud--infrastructure-boundaries)
-- [9. FAQ (Interview Prep)](#9-faq-interview-prep)
-- [Summary](#summary)
+- <strong>Circuit breakers require tight HTTP timeouts</strong> — set `minimum-number-of-calls` and exclude domain exceptions so normal validation errors never trip the breaker.
+- <strong>Resilience4j puts Retry outside CircuitBreaker by default</strong> — add `CallNotPermittedException` to Retry's ignore list or customize aspect order explicitly.
+- <strong>Use Semaphore Bulkhead with Virtual Threads</strong> — bound downstream concurrency with `SemaphoreBulkhead` or `@ConcurrencyLimit` rather than separate platform thread pools.
+- <strong>Never swallow domain exceptions in `Throwable` fallbacks</strong> — narrow fallback parameters to `CallNotPermittedException` or rethrow `BusinessException`.
+- <strong>Split edge and application boundaries cleanly</strong> — enforce global quotas in AWS WAF or API Gateway and never stack retries in both a service mesh and application code.
 
 ---
 
@@ -46,27 +48,14 @@ When a downstream dependency slows from 50ms to 5s, worker threads and connectio
 
 ### 2.1 Three-State Machine
 
-```
-                 Failure rate < threshold
-              ┌───────────────────┐
-              │                   ▼
-              │              ┌─────────┐
-              └──────────────┤ CLOSED  │ (normal traffic)
-                             └────┬────┘
-                                  │ failure / slow-call rate >= threshold
-                                  ▼
-                             ┌─────────┐
-                             │  OPEN   │ (immediate CallNotPermittedException)
-                             └────┬────┘
-                                  │ wait-duration elapsed
-                                  ▼
-                             ┌─────────┐
-                             │HALF-OPEN│ (probe subset of calls)
-                             └────┬────┘
-                          ┌───────┴───────┐
-                       healthy          failing
-                          ▼               ▼
-                       CLOSED           OPEN
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> CLOSED : failure rate < threshold
+    CLOSED --> OPEN : failure or slow-call rate >= threshold
+    OPEN --> HALF_OPEN : wait-duration elapsed
+    HALF_OPEN --> CLOSED : probe calls healthy
+    HALF_OPEN --> OPEN : probe calls failing
 ```
 
 ### 2.2 Configuration (`minimum-number-of-calls` Matters)
@@ -238,13 +227,9 @@ class ExternalCatalogClient(
 
 The official default Resilience4j Spring Boot aspect order (outermost to innermost) is:
 
-```
-Retry (outermost)
-  └── CircuitBreaker
-        └── RateLimiter
-              └── TimeLimiter
-                    └── Bulkhead (innermost)
-                          └── Target Method
+```mermaid
+flowchart LR
+    R["1. Retry (outermost)"] --> CB["2. CircuitBreaker"] --> RL["3. RateLimiter"] --> TL["4. TimeLimiter"] --> BH["5. Bulkhead"] --> Target["Target Method"]
 ```
 
 - Because **Retry wraps CircuitBreaker by default**, each retry attempt records a call inside the CircuitBreaker. Always add `CallNotPermittedException` to Retry's `ignore-exceptions` so an open circuit fails immediately without wasted retries.

@@ -2,44 +2,45 @@
 title: "스프링부트 실무 가이드 4편: Resilience 패턴과 장애 격리"
 description: "Resilience4j 정확한 실행 순서, Spring Framework 7 네이티브 @Retryable·@ConcurrencyLimit, Fallback 예외 함정, AWS WAF·Envoy·Datadog 경계까지 정리하는 장애 대응 가이드"
 pubDate: 2026-01-25T13:00:00+09:00
-tags: ["Spring Boot", "Resilience4j", "Circuit Breaker", "Backend", "실무가이드"]
+updatedDate: 2026-12-17T03:30:00+09:00
+tags:
+  - Spring Boot
+  - Resilience4j
+  - Circuit Breaker
+  - Backend
+  - 실무가이드
 heroImage: "../../assets/SpringBootPracticalGuide4.png"
----
-
-## 시리즈 네비게이션
-
-| 이전 | 현재 | 다음 |
-|:---:|:---:|:---:|
-| [3편: 이벤트 드리븐](/blog/springboot-practical-guide-3) | **4편: Resilience 패턴** | [5편: DB 최적화](/blog/springboot-practical-guide-5) |
-
 ---
 
 ## 서론
 
-분산 시스템에서 네트워크 지연, 외부 PG 타임아웃, 일시적 DB 장애는 피할 수 없다. 중요한 점은 한 구간이 느려졌을 때 **장애가 서비스 전체로 번지지 않도록 격리하고 빠르게 실패(Fast Fail)**하는 설계다.
+분산 시스템에서 네트워크 지연, 외부 PG 타임아웃, 일시적 DB 장애는 피할 수 없다. 중요한 점은 한 구간이 느려졌을 때 <strong>장애가 서비스 전체로 번지지 않도록 격리하고 빠르게 실패(Fast Fail)</strong>하는 설계다.
 
-이번 편에서는 **Resilience4j**와 **Spring Framework 7 / Spring Boot 4 네이티브 Resilience(`@Retryable`, `@ConcurrencyLimit`)**를 중심으로, 실무에서 가장 자주 틀리는 **애노테이션 실행 순서·Fallback 예외 삼킴·Retry Storm** 함정과 **AWS WAF · API Gateway · Envoy · Datadog**의 역할 분담까지 정리한다.
+이번 편에서는 <strong>Resilience4j</strong>와 <strong>Spring Framework 7 / Spring Boot 4 네이티브 Resilience(`@Retryable`, `@ConcurrencyLimit`)</strong>를 중심으로 정리한다.
 
-**4편에서 다루는 내용:**
-- Circuit Breaker 상태 머신과 `minimum-number-of-calls` · `ignore-exceptions` 함정
-- Rate Limiter 알고리즘 비교와 다중 Pod / OOM 주의점
-- Bulkhead(Semaphore vs ThreadPool)와 Virtual Threads 환경 선택 기준
-- Retry의 Exponential Backoff + Jitter 및 Spring Framework 7 네이티브 `@Retryable`
-- Resilience4j 공식 기본 실행 순서와 커스텀 Aspect Order 조정
-- Fallback에서 비즈니스 예외를 삼키지 않는 패턴과 AWS · Envoy · Datadog 실무 경계
+실무에서 자주 틀리는 애노테이션 실행 순서, Fallback 예외 삼킴, Retry Storm 함정과 AWS WAF·API Gateway·Envoy·Datadog 역할 분담까지 함께 다룬다.
 
-### 목차
+[이전 글](/blog/springboot-practical-guide-3)에서 이벤트 드리븐 아키텍처와 Outbox 패턴을 다뤘다.
 
-- [1. 왜 Resilience 패턴이 필요한가?](#1-왜-resilience-패턴이-필요한가)
-- [2. Circuit Breaker 패턴](#2-circuit-breaker-패턴)
-- [3. Rate Limiter (처리율 제한)](#3-rate-limiter-처리율-제한)
-- [4. Bulkhead 패턴 (격벽)과 Virtual Threads](#4-bulkhead-패턴-격벽과-virtual-threads)
-- [5. Retry 패턴과 Spring Framework 7 네이티브 Resilience](#5-retry-패턴과-spring-framework-7-네이티브-resilience)
-- [6. 패턴 조합과 정확한 실행 순서 (Aspect Order)](#6-패턴-조합과-정확한-실행-순서-aspect-order)
-- [7. Fallback 전략과 예외 함정](#7-fallback-전략과-예외-함정)
-- [8. 모니터링과 실무 클라우드·인프라 경계](#8-모니터링과-실무-클라우드인프라-경계)
-- [9. FAQ (면접 대비)](#9-faq-면접-대비)
-- [정리](#정리)
+- 1편 — [동시성 제어와 재고 관리](/blog/springboot-practical-guide-1)
+- 2편 — [캐싱 전략과 Redis · Valkey 활용](/blog/springboot-practical-guide-2)
+- 3편 — [이벤트 드리븐 아키텍처](/blog/springboot-practical-guide-3)
+- <strong>4편 — Resilience 패턴과 장애 격리 (이 글)</strong>
+- 5편 — [데이터베이스 최적화와 쿼리 전략](/blog/springboot-practical-guide-5)
+- 6편 — [옵저버빌리티 (Metrics · Traces · Health)](/blog/springboot-practical-guide-6)
+- 7편 — [구조화된 로깅과 파이프라인](/blog/springboot-practical-guide-7)
+- 8편 — [실무 검증 전략 (Testcontainers · 장애 주입 · 부하 테스트)](/blog/springboot-practical-guide-8)
+- 9편 — [Virtual Threads와 Spring Boot 4 동시성 실무](/blog/springboot-practical-guide-9)
+
+---
+
+## TL;DR
+
+- <strong>서킷 브레이커는 짧은 HTTP 타임아웃과 함께 동작한다</strong> — 최소 호출 수(`minimum-number-of-calls`)를 지정하고 비즈니스 예외는 실패율에서 제외해야 오동작을 막는다.
+- <strong>Resilience4j 기본 실행 순서는 Retry가 CircuitBreaker 바깥쪽이다</strong> — `CallNotPermittedException`을 재시도 제외 목록에 넣거나, 의도에 맞게 Aspect 우선순위를 직접 지정한다.
+- <strong>가상 스레드 환경의 격벽(Bulkhead)은 Semaphore 방식을 쓴다</strong> — 별도 스레드 풀을 만드는 ThreadPool 방식 대신 동시 실행 수만 제한하는 `SemaphoreBulkhead`나 `@ConcurrencyLimit`가 맞다.
+- <strong>Fallback에서 `Throwable`을 통째로 잡지 않는다</strong> — 무시한 비즈니스 예외까지 503으로 둔갑하므로 예외 타입을 좁히거나 비즈니스 예외를 다시 던진다.
+- <strong>전역 처리율 제한은 인프라 경계에 맡기고 이중 재시도를 막는다</strong> — AWS WAF·API Gateway가 앞단 제한을 맡고, 서비스 메시와 앱 코드에서 재시도를 겹쳐 켜지 않는다.
 
 ---
 
@@ -47,15 +48,10 @@ heroImage: "../../assets/SpringBootPracticalGuide4.png"
 
 ### 1.1 장애 전파 (Cascading Failure)
 
-```
-1. 외부 SMTP/PG API가 응답을 5초 이상 지연
-
-2. OrderService 워커 스레드(또는 DB 커넥션)가 전부 응답 대기 상태로 고갈
-   ┌─────────────────────────────────────────┐
-   │ [대기] [대기] [대기] [대기] [대기] ...    │
-   └─────────────────────────────────────────┘
-
-3. 무관한 상품 조회·장바구니 요청까지 타임아웃 → 전체 서비스 마비
+```mermaid
+flowchart TB
+    S1["1. 외부 SMTP·PG API가 응답을 5초 이상 지연"] --> S2["2. 워커 스레드와 DB 커넥션이 전부 대기 상태로 고갈"]
+    S2 --> S3["3. 무관한 상품 조회·장바구니 요청까지 타임아웃 → 전체 서비스 마비"]
 ```
 
 ### 1.2 Resilience의 4가지 목표
@@ -73,27 +69,14 @@ heroImage: "../../assets/SpringBootPracticalGuide4.png"
 
 ### 2.1 3가지 상태 전이
 
-```
-                  실패율 < 임계값
-              ┌───────────────────┐
-              │                   ▼
-              │              ┌─────────┐
-              └──────────────┤ CLOSED  │ (정상 호출)
-                             └────┬────┘
-                                  │ 실패율/느린호출율 >= 임계값
-                                  ▼
-                             ┌─────────┐
-                             │  OPEN   │ (즉시 CallNotPermittedException)
-                             └────┬────┘
-                                  │ wait-duration 경과
-                                  ▼
-                             ┌─────────┐
-                             │HALF-OPEN│ (일부 요청만 시험 통과)
-                             └────┬────┘
-                          ┌───────┴───────┐
-                       성공률 충분      실패 지속
-                          ▼               ▼
-                       CLOSED           OPEN
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> CLOSED : 실패율 < 임계값
+    CLOSED --> OPEN : 실패율 또는 느린 호출율 >= 임계값
+    OPEN --> HALF_OPEN : wait-duration 경과
+    HALF_OPEN --> CLOSED : 시험 요청 성공률 충분
+    HALF_OPEN --> OPEN : 시험 요청 실패 지속
 ```
 
 ### 2.2 `application.yml` 설정 (`minimum-number-of-calls` 주의)
@@ -245,7 +228,7 @@ resilience4j:
 
 ### 5.1 Exponential Backoff + Jitter (Retry Storm 방지)
 
-고정 간격(`500ms`)으로 재시도하면 장애 복구 직후 모든 클라이언트가 동시에 재요청을 쏟아내는 **Retry Storm**을 일으킨다. 반드시 **지수 백오프(Exponential Backoff) + 랜덤 지터(Jitter)**를 켜고, **멱등한 작업**에만 재시도를 건다.
+고정 간격(`500ms`)으로 재시도하면 장애 복구 직후 모든 클라이언트가 동시에 재요청을 쏟아내는 <strong>Retry Storm</strong>을 일으킨다. 반드시 <strong>지수 백오프(Exponential Backoff)와 랜덤 지터(Jitter)</strong>를 켜고, <strong>멱등한 작업</strong>에만 재시도를 건다.
 
 ```yaml
 resilience4j:
@@ -307,17 +290,11 @@ class ExternalCatalogClient(
 
 ## 6. 패턴 조합과 정확한 실행 순서 (Aspect Order)
 
-실무에서 가장 많이 오해하는 부분이다. Resilience4j Spring Boot의 **공식 기본 실행 순서(바깥쪽 → 안쪽)**는 아래와 같다.
+실무에서 가장 많이 오해하는 부분이다. Resilience4j Spring Boot의 <strong>공식 기본 실행 순서(바깥쪽에서 안쪽)</strong>는 아래와 같다.
 
-```
-공식 기본 Aspect Order (Ordered.LOWEST_PRECEDENCE 기준):
-
-Retry (가장 바깥쪽)
-  └── CircuitBreaker
-        └── RateLimiter
-              └── TimeLimiter
-                    └── Bulkhead (가장 안쪽)
-                          └── 실제 비즈니스 메서드
+```mermaid
+flowchart LR
+    R["1. Retry (가장 바깥쪽)"] --> CB["2. CircuitBreaker"] --> RL["3. RateLimiter"] --> TL["4. TimeLimiter"] --> BH["5. Bulkhead"] --> Target["실제 비즈니스 메서드"]
 ```
 
 즉 기본 설정에서는 **Retry가 CircuitBreaker를 감싼다.**
@@ -395,7 +372,7 @@ resilience4j_retry_calls_total{name="paymentGateway", kind="failed_with_retry"} 
 
 ### 8.2 실무에서는? 앱 레벨(Resilience4j) vs 클라우드·인프라 계층 경계
 
-모든 방어를 Spring Boot 앱 코드 하나에 몰아넣지 않는다. 인프라와 앱의 책임을 명확히 나눠야 **이중 재시도 폭탄(`Envoy 3회 × 앱 Retry 3회 = 9배 증폭`)**을 막는다.
+모든 방어를 Spring Boot 앱 코드 하나에 몰아넣지 않는다. 인프라와 앱의 책임을 명확히 나눠야 <strong>이중 재시도 폭탄(`Envoy 3회 × 앱 Retry 3회 = 9배 증폭`)</strong>을 막는다.
 
 | 영역 | 앱 레벨 (Spring / Resilience4j) | 클라우드·인프라 레벨 대안 | 실무 역할 분담 |
 |------|------|------|------|
@@ -419,13 +396,15 @@ resilience4j_retry_calls_total{name="paymentGateway", kind="failed_with_retry"} 
 ### Q3. Retry 적용 시 반드시 지켜야 할 4가지는?
 
 1. **멱등성 보장** (1편 Idempotency Key 필수)
-2. **일시적 오류만 선별** (`IOException`, `503` 등 — `400`, `BusinessException` 제외)
-3. **Exponential Backoff + Jitter** (Retry Storm 차단)
-4. **인프라/앱 중복 재시도 금지** 및 `CallNotPermittedException` 제외
+2. <strong>일시적 오류만 선별</strong> (`IOException`, `503 Service Unavailable`만 포함하고 `400`, `BusinessException`은 제외)
+3. <strong>Exponential Backoff + Jitter</strong> (Retry Storm 차단)
+4. <strong>인프라/앱 중복 재시도 금지</strong> 및 `CallNotPermittedException` 제외
 
 ### Q4. Spring Boot 4에서 Resilience4j가 여전히 필요한가?
 
-단순 재시도와 동시성 제한만 필요하면 Spring Framework 7 네이티브 `@Retryable`과 `@ConcurrencyLimit`로 충분하다. 반면 **Circuit Breaker 상태 머신(`CLOSED`/`OPEN`/`HALF-OPEN`), 슬라이딩 윈도우 기반 느린 호출 차단, Actuator 상태 모니터링**이 필요하면 Resilience4j가 여전히 표준이다.
+단순 재시도와 동시성 제한만 필요하면 Spring Framework 7 네이티브 `@Retryable`과 `@ConcurrencyLimit`로 충분하다.
+
+반면 <strong>Circuit Breaker 상태 머신(`CLOSED`·`OPEN`·`HALF-OPEN`), 슬라이딩 윈도우 기반 느린 호출 차단, Actuator 상태 모니터링</strong>이 필요하면 Resilience4j가 여전히 표준이다.
 
 ---
 
@@ -444,13 +423,13 @@ resilience4j_retry_calls_total{name="paymentGateway", kind="failed_with_retry"} 
 
 - [ ] 외부 HTTP 클라이언트(`RestClient`)의 Connect/Read Timeout을 짧게 지정했는가?
 - [ ] Circuit Breaker에 `minimum-number-of-calls`와 `ignore-exceptions(BusinessException)`을 설정했는가?
-- [ ] Resilience4j 기본 Aspect Order(`Retry → CB → RateLimiter → TimeLimiter → Bulkhead`)를 이해하고 의도에 맞게 조정했는가?
+- [ ] Resilience4j 기본 Aspect Order(Retry, CircuitBreaker, RateLimiter, TimeLimiter, Bulkhead 순)를 이해하고 의도에 맞게 조정했는가?
 - [ ] Retry에 Exponential Backoff + Jitter를 켜고 멱등한 호출에만 적용했는가?
 - [ ] Fallback 메서드가 `BusinessException`을 503으로 삼키지 않도록 타입을 제한하거나 재전파하는가?
 - [ ] 전역 Rate Limiting은 AWS WAF/API Gateway·Redis로 분리하고, CB `OPEN` 상태에 Datadog/Grafana 알람을 걸었는가?
 
 ---
 
-다음 편에서는 **데이터베이스 최적화 (인덱스, 커서 페이지네이션, Read Replica, QueryDSL 7 & jOOQ)**를 다룬다.
+다음 편에서는 <strong>데이터베이스 최적화 (인덱스, 커서 페이지네이션, Read Replica, QueryDSL 7 & jOOQ)</strong>를 다룬다.
 
 👉 [다음: 5편 - 데이터베이스 최적화](/blog/springboot-practical-guide-5)
