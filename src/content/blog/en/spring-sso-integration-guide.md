@@ -5,7 +5,7 @@ pubDate: "2026-02-05T15:00:00+09:00"
 updatedDate: "2026-12-17T04:50:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "SSO", "OAuth2", "OIDC", "SAML", "Keycloak"]
-heroImage: "../../../assets/PracticalGuideSeries.png"
+heroImage: "../../../assets/SpringSsoIntegrationGuide.png"
 ---
 
 ## Introduction

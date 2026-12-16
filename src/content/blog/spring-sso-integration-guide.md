@@ -11,7 +11,7 @@ tags:
   - OIDC
   - SAML
   - Keycloak
-heroImage: "../../assets/PracticalGuideSeries.png"
+heroImage: "../../assets/SpringSsoIntegrationGuide.png"
 ---
 
 ## 서론
