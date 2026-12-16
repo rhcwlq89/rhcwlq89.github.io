@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 2: Database & Testing — Spring Boot 4 · Kotlin Environment Separation, Test Pyramid, Testcontainers"
 description: "On a Spring Boot 4 + Kotlin stack — picking the right DB per environment, the ddl-auto policy, gotchas when implementing a Memory Repository, choosing annotations along the Test Pyramid, when to reach for Dummy/Stub/Spy/Mock/Fake, and using Testcontainers to surface the bugs H2's dialect differences hide. Written with data classes and val/var instead of Lombok. Series Part 2."
 pubDate: "2026-01-11T10:00:00+09:00"
-updatedDate: "2026-12-14T22:15:00+09:00"
+updatedDate: "2026-12-17T02:40:00+09:00"
 lang: en
 tags: ["Spring Boot", "Kotlin", "JPA", "Testing", "Backend", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide2.png"
@@ -408,7 +408,7 @@ The most common mistake in pre-interview submissions is writing every test with 
 
 > <strong>Note — Spring Boot 4 modularized test changes</strong>:
 > - <strong>Dedicated slice starters &amp; packages</strong>: Boot 4 splits slice starters (`spring-boot-starter-webmvc-test`, `spring-boot-starter-data-jpa-test`) and relocates annotations (`org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest`, `org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest`).
-> - <strong>`@MockBean` removed → `@MockitoBean`</strong>: Legacy `@MockBean` and `@SpyBean` are removed in Boot 4. Use Spring Test's `@MockitoBean` / `@MockitoSpyBean` (or `@MockkBean` via SpringMockK 5).
+> - <strong>`@MockBean` replaced by `@MockitoBean`</strong>: Legacy `@MockBean` and `@SpyBean` are removed in Boot 4. Use Spring Test's `@MockitoBean` / `@MockitoSpyBean` (or `@MockkBean` via SpringMockK 5).
 
 ### 3.3 Test Doubles — Dummy, Stub, Spy, Mock, Fake
 
@@ -426,8 +426,8 @@ The first principle of testing: <strong>use the real object whenever you can.</s
 
 Mockito's `mock()` does not distinguish between Stub and Mock at the library level. The distinction comes from whether you call `verify()`.
 
-- Define the return value but do not assert on calls → <strong>Stub</strong>
-- Use `verify()` to assert call count and arguments → <strong>Mock</strong>
+- <strong>Stub</strong> — defines the return value without asserting on calls.
+- <strong>Mock</strong> — asserts call count and arguments with `verify()`.
 
 ```kotlin
 // Stub — freezes time. We don't care that it was called.
@@ -541,9 +541,9 @@ class ProductServiceTest {
 
 What the test actually exercises:
 
-1. `service.create(request)` → calls `repository.save(product)` → the Fake assigns an ID, puts the entity in `store`, returns the saved Product → Service hands the ID back to the caller.
-2. `service.findById(savedId)` → calls `repository.findById(savedId)` → the Fake pulls the same entry out of `store`.
-3. The retrieved Product's `name` is asserted to match the original `"Product"`.
+1. `service.create(request)` calls `repository.save(product)`. The Fake assigns an ID, puts the entity into `store`, and returns the saved `Product`, and the Service returns that ID to the caller.
+2. `service.findById(savedId)` calls `repository.findById(savedId)`, and the Fake pulls the same entry out of `store`.
+3. The test asserts that the retrieved `Product`'s `name` matches the original `"Product"`.
 
 For the assertion to pass, `ProductService` has to do all three of the following correctly:
 

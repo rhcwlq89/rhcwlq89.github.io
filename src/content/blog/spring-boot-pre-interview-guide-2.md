@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 2편: Database & Testing — Spring Boot 4 · Kotlin 환경 분리·테스트 피라미드·Testcontainers"
 description: "Spring Boot 4 + Kotlin 환경에서 환경별 DB 선택과 ddl-auto 정책, Memory Repository 구현 시 주의사항, Test Pyramid에 따른 어노테이션 선택 기준, 테스트 대역(Dummy·Stub·Spy·Mock·Fake) 선택 기준, Testcontainers로 H2 방언 차이가 가리는 버그를 잡는 법까지 — data class·val/var로 Lombok 없이 풀이한 시리즈 2편."
 pubDate: 2026-01-11T10:00:00+09:00
-updatedDate: 2026-12-14T22:15:00+09:00
+updatedDate: 2026-12-17T02:40:00+09:00
 tags:
   - Spring Boot
   - Kotlin
@@ -19,13 +19,13 @@ heroImage: "../../assets/SpringBootPreInterviewGuide2.png"
 
 계층 설계 다음으로 평가자가 가장 많이 지적하는 영역은 <strong>Database 설정과 테스트 전략</strong>이다.
 
-기능은 동작하는데 환경별 DB가 분리되지 않거나, 테스트가 전부 `@SpringBootTest`로 도배되거나, Mock을 무분별하게 남용하면 감점이 이어진다.
+기능은 동작하는데 환경별 DB를 분리하지 않거나, 테스트를 전부 `@SpringBootTest`로 도배하거나, Mock을 무분별하게 남용하면 감점이 이어진다.
 
 2편은 그 두 번째 축을 다룬다. 어떤 환경에 어떤 DB를 쓸지, `ddl-auto`는 환경마다 어떻게 달라야 하는지를 먼저 살핀다.
 
-그 다음으로 테스트 어노테이션 선택 기준, Mock·Fake·실제 객체의 트레이드오프를 다루고, H2가 숨기는 버그를 Testcontainers로 잡는 방법으로 마무리한다.
+그다음으로 테스트 어노테이션 선택 기준, Mock·Fake·실제 객체의 트레이드오프를 다루고, H2가 숨기는 버그를 Testcontainers로 잡는 방법으로 마무리한다.
 
-대상 독자는 1편을 읽었거나 4계층 구조는 이미 아는 주니어 백엔드 개발자다. 읽고 나면 환경별 DB 설정과 테스트 계층 선택에서 망설이지 않게 된다.
+대상 독자는 1편을 읽었거나 4계층 구조를 이미 아는 주니어 백엔드 개발자다. 읽고 나면 환경별 DB 설정과 테스트 계층 선택에서 망설이지 않는다.
 
 [이전 글](/blog/spring-boot-pre-interview-guide-1)에서 4계층 설계를 먼저 익히고 오면 더 좋다.
 
@@ -43,9 +43,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide2.png"
 
 - <strong>환경별 DB 선택과 ddl-auto는 글로벌 설정이 아니다</strong> — 로컬은 `create-drop` + H2, 테스트는 `create-drop` + H2, 스테이징은 `validate`, 운영은 `none` + Flyway/Liquibase. 환경마다 `application-{profile}.yml`로 분리한다.
 - <strong>Memory Repository ≠ JPA Repository</strong> — `AtomicLong`으로 ID를 생성하고, `findById()` 반환 시 방어적 복사를 해야 외부 수정이 저장소에 영향을 주지 않는다. 페이징도 직접 구현해야 한다.
-- <strong>Test Pyramid — `@SpringBootTest`는 예외, 슬라이스 테스트가 기본</strong> — Repository는 `@DataJpaTest`, Controller는 `@WebMvcTest`, 순수 단위는 `@ExtendWith(MockitoExtension.class)`. `@SpringBootTest`는 E2E 시나리오 한두 개에만 쓴다.
-- <strong>Mock은 경계에만, 내부 의존은 Fake나 실제 객체로</strong> — 외부 API·시간처럼 제어 불가능한 것만 Mock하고, Repository 의존이 많은 Service는 Fake Repository로 테스트한다. 과도한 Mock은 테스트가 구현 세부사항만 검증하게 만든다.
-- <strong>H2 방언 차이가 버그를 가린다면 Testcontainers</strong> — 네이티브 쿼리·DB 전용 함수·JSON 컬럼 등을 쓸 때는 실제 MySQL/PostgreSQL 컨테이너로 검증한다. CRUD만 있는 과제에서는 H2로 충분하다.
+- <strong>Test Pyramid — `@SpringBootTest`는 예외, 슬라이스 테스트가 기본</strong> — Repository는 `@DataJpaTest`, Controller는 `@WebMvcTest`, 순수 단위는 Mockito를 쓴다. `@SpringBootTest`는 E2E 한두 개로 제한한다.
+- <strong>Mock은 경계에만, 내부 의존은 Fake나 실제 객체로</strong> — 외부 API·시간처럼 제어할 수 없는 의존성만 Mock하고, Repository 의존이 많은 Service는 Fake Repository로 검증한다.
+- <strong>H2 방언 차이가 버그를 가린다면 Testcontainers</strong> — 네이티브 쿼리, DB 전용 함수, JSON 컬럼을 쓸 때는 실제 MySQL·PostgreSQL 컨테이너로 검증한다. CRUD만 있는 과제에서는 H2로 충분하다.
 
 ---
 
@@ -259,11 +259,11 @@ fun findAll(pageable: Pageable): Page<Product> {
 
 ---
 
-## 2. JPA & Querydsl 설정
+## 2. JPA & QueryDSL 설정
 
 ### 2.1 application.yml 핵심 옵션
 
-공통 `application.yml`에 들어가는 JPA 옵션들이다. 각 옵션을 왜 설정하는지가 중요하다.
+공통 `application.yml`에 들어가는 JPA 옵션이다. 각 옵션을 왜 설정하는지가 중요하다.
 
 | 옵션 | 권장값 | 이유 |
 |------|--------|------|
@@ -271,19 +271,20 @@ fun findAll(pageable: Pageable): Page<Product> {
 | `format_sql` | `true` | 쿼리 가독성 |
 | `default_batch_fetch_size` | `100` | N+1 문제 완화 (IN 쿼리로 일괄 로딩) |
 | `open-in-view` | `false` | OSIV를 끄면 트랜잭션 범위 밖 지연 로딩 예외가 즉시 드러남 |
-| `naming.physical-strategy` | 기본값(snake_case) 유지 | 엔티티 필드명과 컬럼명이 자동으로 매핑됨 |
+| `naming.physical-strategy` | 기본값(snake_case) 유지 | 엔티티 필드명과 컬럼명을 자동으로 매핑 |
 
-> <strong>참고</strong>: `open-in-view`의 기본값은 `true`다.
-> `true`이면 HTTP 요청 전 구간에서 영속성 컨텍스트가 열려 지연 로딩이 자유롭지만, DB 커넥션을 오래 점유한다.
-> 사전과제에서는 `false`로 설정하고, Service 계층 안에서 Fetch 조인으로 필요한 연관 엔티티를 처리하는 패턴이 더 나은 평가를 받는다.
+> <strong>참고</strong>:
+> `open-in-view`의 기본값은 `true`다.
+> `true`이면 HTTP 요청 전 구간에서 영속성 컨텍스트가 열려 지연 로딩이 자유롭지만 DB 커넥션을 오래 점유한다.
+> 사전과제에서는 `false`로 두고 Service 계층 안에서 Fetch 조인으로 필요한 연관 엔티티를 로딩하는 편이 더 나은 평가를 받는다.
 
-### 2.2 Querydsl 도입 시점과 Q-Class 생성
+### 2.2 QueryDSL 도입 시점과 Q-Class 생성
 
-<strong>Querydsl</strong>은 타입 안전한 JPQL을 빌더 패턴으로 작성할 수 있게 해 주는 라이브러리다.
+<strong>QueryDSL</strong>은 타입 안전한 JPQL을 빌더 패턴으로 작성하는 라이브러리다.
 
-Querydsl을 도입하는 시점의 기준은 다음과 같다.
+QueryDSL을 도입하는 기준은 다음과 같다.
 
-| 기준 | Spring Data JPA 메서드만 | Querydsl 필요 |
+| 기준 | Spring Data JPA 메서드만 | QueryDSL 필요 |
 |------|:---:|:---:|
 | 조건이 1~2개인 단순 쿼리 | ✅ | — |
 | 조건이 3개 이상이거나 동적 | — | ✅ |
@@ -316,55 +317,60 @@ dependencies {
 ```
 
 > <strong>주의 — 원본 `com.querydsl:5.0.0`과 `kapt`를 쓰지 않는 이유</strong>:
-> 원본 `com.querydsl`은 유지보수가 중단(CVE-2024-49203 포함)됐고 Hibernate 7 / Spring Boot 4와 호환되지 않는다.
+> 원본 `com.querydsl`은 유지보수를 중단했고(CVE-2024-49203 포함) Hibernate 7과 Spring Boot 4를 지원하지 않는다.
 > 현재 표준은 커뮤니티 포크인 <strong>OpenFeign QueryDSL 7.x</strong>이며, Kotlin 2.x에서는 느린 `kapt` 대신 <strong>KSP</strong>(`build/generated/ksp/main`, `.gitignore` 등록)로 Q-Class를 생성한다.
 
 ### 2.3 참고: `@Configuration(proxyBeanMethods = false)`의 의미
 
-> <strong>결론</strong>: 새로 작성하는 설정 클래스는 기본적으로 `proxyBeanMethods = false`로 둔다. default(`true`)는 "한 `@Bean` 메서드 본문이 같은 클래스의 다른 `@Bean` 메서드를 직접 호출"할 때만 필요한데, 그런 코드 자체가 안티패턴이다. 의존성은 매개변수로 주입받는 게 정답이고, 그렇게 쓰면 `false`가 항상 안전하면서 더 가볍다. Spring Boot의 모든 auto-configuration이 `false`를 쓰는 이유다.
+> <strong>결론</strong>:
+> 새로 작성하는 설정 클래스는 기본으로 `proxyBeanMethods = false`로 둔다.
+> 기본값(`true`)은 한 `@Bean` 메서드 본문이 같은 클래스의 다른 `@Bean` 메서드를 직접 호출할 때만 필요하지만, 그런 구조 자체가 안티패턴이다.
+> 의존성을 매개변수로 주입받으면 `false`가 항상 안전하고 가볍다. Spring Boot의 모든 auto-configuration이 `false`를 쓰는 이유다.
 
-<strong>`proxyBeanMethods`</strong>는 Spring이 `@Configuration` 클래스를 CGLIB으로 감쌀지를 결정하는 플래그다. 기본값은 `true`(Full mode)이고, `false`로 끄면 Lite mode로 동작한다. 이름은 단순한 최적화 스위치 같지만, 실제로는 `@Bean` 메서드 호출의 의미 자체를 바꾸는 설정이다. 아래에서 그 의미를 따라가 본다.
+<strong>`proxyBeanMethods`</strong>는 Spring이 `@Configuration` 클래스를 CGLIB으로 감쌀지를 결정하는 플래그다. 기본값은 `true`(Full mode)이고 `false`로 끄면 Lite mode로 동작한다.
+
+이름은 단순한 최적화 스위치 같지만 실제로는 `@Bean` 메서드 호출의 의미 자체를 바꾼다. 아래에서 그 차이를 따라가 본다.
 
 <strong>Full mode(기본) — CGLIB 프록시가 하는 일</strong>
 
-`@Configuration` 클래스는 컨텍스트 기동 시 CGLIB이 런타임에 동적으로 상속받은 서브클래스를 만든다. 이 서브클래스가 모든 `@Bean` 메서드를 오버라이드해서 호출을 가로챈다. 오버라이드된 메서드는 다음과 같이 동작한다.
+`@Configuration` 클래스는 컨텍스트 기동 시 CGLIB이 런타임에 상속 서브클래스를 만든다. 이 서브클래스가 모든 `@Bean` 메서드를 오버라이드해 호출을 가로챈다. 오버라이드한 메서드는 다음 순서로 동작한다.
 
-1. BeanFactory에 같은 이름의 싱글톤이 이미 등록돼 있으면, 원본을 호출하지 않고 캐시된 인스턴스를 반환한다.
-2. 등록돼 있지 않으면 `super.<beanMethod>()`로 원본을 한 번 호출하고, 결과를 BeanFactory에 등록한 뒤 반환한다.
+1. `BeanFactory`에 같은 이름의 싱글톤이 이미 있으면 원본을 호출하지 않고 캐시한 인스턴스를 반환한다.
+2. 없으면 `super.<beanMethod>()`로 원본을 한 번 호출하고 결과를 `BeanFactory`에 등록한 뒤 반환한다.
 
 덕분에 `@Bean` 메서드끼리 서로를 호출해도(inter-bean method reference) 싱글톤이 깨지지 않는다.
 
 ```kotlin
-@Configuration  // proxyBeanMethods = true (기본값)
+@Configuration
 class AppConfig {
     @Bean fun repo(): Repo = Repo()
-    @Bean fun service(): Service = Service(repo())  // ← 프록시가 가로채서 캐시된 Repo 반환
+    @Bean fun service(): Service = Service(repo())
 }
 ```
 
-`service()` 안의 `repo()`는 일반 메서드 호출처럼 보이지만, 실제로는 CGLIB 서브클래스의 오버라이드된 `repo()`로 라우팅된다. 그래서 `repo()`를 몇 번 호출하든 같은 인스턴스가 돌아온다.
+`service()` 안의 `repo()`는 일반 메서드 호출처럼 보이지만 실제로는 CGLIB 서브클래스가 오버라이드한 `repo()`로 라우팅한다. 그래서 `repo()`를 몇 번 호출하든 같은 인스턴스를 돌려준다.
 
 <strong>Lite mode(`proxyBeanMethods = false`) — 프록시를 만들지 않는다</strong>
 
-`@Bean` 메서드는 그냥 정적 팩토리 메서드처럼 컨테이너가 한 번씩 호출할 뿐이다. 클래스 안에서 다른 `@Bean` 메서드를 직접 호출하면, 그건 진짜 자기 자신의 메서드 호출이고 매번 새 인스턴스가 만들어진다.
+`@Bean` 메서드는 정적 팩토리 메서드처럼 컨테이너가 한 번씩 호출할 뿐이다. 클래스 안에서 다른 `@Bean` 메서드를 직접 호출하면 자기 자신의 일반 메서드를 실행해 매번 새 인스턴스를 만든다.
 
 ```kotlin
 @Configuration(proxyBeanMethods = false)
 class AppConfig {
     @Bean fun repo(): Repo = Repo()
-    @Bean fun service(): Service = Service(repo())  // ← 프록시 없음 → 새 Repo 생성!
+    @Bean fun service(): Service = Service(repo())
 }
 ```
 
-이 코드는 컨테이너가 등록하는 `repo` 빈과, `service()` 내부에서 직접 호출돼 만들어진 또 다른 `Repo`가 공존하게 된다. inter-bean 호출이 있을 때 Lite mode를 쓰면 안 되는 이유다.
+이 코드는 컨테이너가 등록한 `repo` 빈과 `service()` 안에서 직접 만든 또 다른 `Repo`가 공존하는 버그를 만든다. inter-bean 호출이 있을 때 Lite mode를 쓰면 안 되는 이유다.
 
-대신 의존성은 매개변수로 주입받으면 안전하다.
+대신 의존성을 매개변수로 주입받으면 컨테이너가 싱글톤 빈을 넘겨주므로 안전하다.
 
 ```kotlin
 @Configuration(proxyBeanMethods = false)
 class AppConfig {
     @Bean fun repo(): Repo = Repo()
-    @Bean fun service(repo: Repo): Service = Service(repo)  // ← 컨테이너가 주입
+    @Bean fun service(repo: Repo): Service = Service(repo)
 }
 ```
 
@@ -389,7 +395,9 @@ class AppConfig {
 
 <strong>한 줄 판정</strong>: 같은 클래스 안에서 `@Bean` 메서드끼리 본문에서 직접 호출하는 줄이 있는가? 없으면(=거의 모든 경우) `false`. 있으면 default 또는 리팩터링.
 
-위 `QuerydslConfig`는 `@Bean`이 하나뿐이라 자명하게 안전하다. Spring Boot의 auto-configuration이 거의 전부 `proxyBeanMethods = false`를 쓰는 이유도 같다 — 각 설정 클래스가 보통 한두 개 빈만 등록하고, 의존성은 매개변수로 받기 때문이다. 시작 시간 단축 효과는 클래스 하나로는 미미하지만, 수백 개의 auto-configuration 클래스가 누적되면 의미 있는 차이가 된다.
+위 `QuerydslConfig`는 `@Bean`이 하나뿐이라 `false`가 안전하다. Spring Boot의 auto-configuration이 대부분 `proxyBeanMethods = false`를 쓰는 이유도 같다. 각 설정 클래스가 한두 개 빈만 등록하고 의존성을 매개변수로 받기 때문이다.
+
+클래스 하나로는 기동 시간 차이가 미미하지만, 수백 개의 auto-configuration 클래스가 쌓이면 체감할 만한 차이를 만든다.
 
 ---
 
@@ -418,35 +426,37 @@ flowchart TB
 | 어노테이션 | 로드 범위 | 속도 | 사용 시점 |
 |-----------|----------|------|----------|
 | `@ExtendWith(MockitoExtension.class)` | 없음 (순수 JUnit) | 가장 빠름 | 의존성이 없는 순수 로직 |
-| `@DataJpaTest` | JPA 관련 빈만 | 빠름 | Repository 쿼리 검증 |
-| `@WebMvcTest` | MVC 관련 빈만 | 빠름 | Controller HTTP 응답 검증 |
+| `@DataJpaTest` | JPA 빈만 | 빠름 | Repository 쿼리 검증 |
+| `@WebMvcTest` | MVC 빈만 | 빠름 | Controller HTTP 응답 검증 |
 | `@SpringBootTest` | 전체 컨텍스트 | 느림 | E2E, 여러 계층 통합 |
 
-`@DataJpaTest`는 `@Transactional`이 기본 적용되어 각 테스트 종료 후 자동 롤백된다. 반면 `@WebMvcTest`는 웹 계층만 로드하는 슬라이스이므로 DB·트랜잭션 자체가 없다.
+`@DataJpaTest`는 `@Transactional`을 기본 적용해 각 테스트가 끝나면 자동으로 롤백한다. 반면 `@WebMvcTest`는 웹 계층만 로드하는 슬라이스이므로 DB와 트랜잭션 자체가 없다.
 
 > <strong>참고 — Spring Boot 4 테스트 모듈화 변경점</strong>:
-> - <strong>전용 테스트 스타터</strong>: Boot 4에서는 슬라이스별 스타터(`spring-boot-starter-webmvc-test`, `spring-boot-starter-data-jpa-test`)가 분리됐다.
->   패키지도 `org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest`, `org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest`로 이동했다.
-> - <strong>`@MockBean` 제거 → `@MockitoBean`</strong>: Boot 4에서 구 `@MockBean`·`@SpyBean`이 제거됐다. Spring Test 공식 `@MockitoBean`·`@MockitoSpyBean`(또는 Kotlin SpringMockK 5의 `@MockkBean`)을 사용한다.
+> - <strong>전용 테스트 스타터</strong> — Boot 4는 슬라이스별 스타터(`spring-boot-starter-webmvc-test`, `spring-boot-starter-data-jpa-test`)를 분리했다.
+>   패키지도 `org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest`, `org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest`로 옮겼다.
+> - <strong>`@MockBean`에서 `@MockitoBean`으로 교체</strong> — Boot 4는 구 `@MockBean`과 `@SpyBean`을 제거했다. Spring Test 공식 `@MockitoBean`·`@MockitoSpyBean`(또는 Kotlin SpringMockK 5의 `@MockkBean`)을 쓴다.
 
 ### 3.3 테스트 대역(Test Double) — Dummy·Stub·Spy·Mock·Fake
 
-테스트의 첫 원칙: <strong>가능하면 실제 객체를 쓴다.</strong> 실제 객체로 다룰 수 없는 의존성(외부 API, 시간, 메시지 큐, 메일 발송 등)을 위해 가짜 객체를 쓰며, 이 가짜 객체들을 통틀어 <strong>테스트 대역(Test Double)</strong>이라고 한다. 흔히 "Mock"으로 뭉뚱그려 부르지만 실제로는 다섯 종류로 나뉘고 쓰임이 다르다.
+테스트의 첫 원칙은 <strong>가능하면 실제 객체를 쓰는 것</strong>이다. 외부 API, 현재 시각, 메시지 큐, 메일 발송처럼 실제 객체로 다루기 어려운 의존성은 가짜 객체로 대체한다.
+
+이 가짜 객체를 통틀어 <strong>테스트 대역(Test Double)</strong>이라고 부른다. 흔히 "Mock"으로 뭉뚱그려 말하지만 실제로는 다섯 종류로 나뉘며 쓰임이 다르다.
 
 | 종류 | 한 줄 정의 | 대표 예시 |
 |------|-----------|----------|
-| Dummy | 호출되지 않을 인자 자리만 채우는 객체 | `null`, 빈 더미 객체 |
+| Dummy | 실행 시 호출하지 않는 인자 자리만 채우는 객체 | `null`, 빈 더미 객체 |
 | Stub | 정해진 값만 돌려주는 단순 대역 | Mockito `when().thenReturn()` |
-| Spy | 실제 객체를 감싸 호출 기록·일부만 가로챔 | Mockito `@Spy`, `spy()` |
+| Spy | 실제 객체를 감싸 호출을 기록하고 일부만 가로챔 | Mockito `@Spy`, `spy()` |
 | Mock | 호출 자체(횟수·인자)를 검증하는 대역 | Mockito `@Mock` + `verify()` |
-| Fake | 단순화된 진짜 구현체 (메모리 등) | 직접 구현한 `FakeProductRepository` |
+| Fake | 메모리 저장소처럼 단순화한 실제 구현체 | 직접 구현한 `FakeProductRepository` |
 
 <strong>Stub vs Mock — 라이브러리는 같지만 의도가 다르다</strong>
 
-Mockito의 `mock()`은 라이브러리 레벨에서 Stub과 Mock을 구분하지 않는다. 둘을 가르는 건 사용자가 `verify()`를 쓰느냐다.
+Mockito의 `mock()`은 라이브러리 레벨에서 Stub과 Mock을 구분하지 않는다. 둘을 가르는 기준은 `verify()` 호출 여부다.
 
-- 호출 결과만 정의하고 호출 여부를 검증하지 않으면 → <strong>Stub</strong>
-- `verify()`로 호출 횟수·인자를 단언하면 → <strong>Mock</strong>
+- <strong>Stub</strong> — 호출 결과만 정의하고 호출 여부는 검증하지 않는다.
+- <strong>Mock</strong> — `verify()`로 호출 횟수와 전달 인자를 단언한다.
 
 ```kotlin
 // Stub — 시간 고정. 호출 자체는 신경 쓰지 않음
@@ -560,21 +570,23 @@ class ProductServiceTest {
 }
 ```
 
-테스트 흐름은 다음과 같다.
+테스트는 다음 순서로 동작한다.
 
-1. `service.create(request)` → 내부에서 `repository.save(product)`를 호출 → Fake가 ID를 부여하고 `store`에 넣은 뒤 저장된 Product를 반환 → Service가 그 ID를 호출자에게 돌려준다.
-2. `service.findById(savedId)` → `repository.findById(savedId)` 호출 → Fake가 `store`에서 같은 인스턴스를 꺼내 온다.
-3. 돌아온 Product의 `name`이 처음 요청한 `"상품"`과 같은지 검증.
+1. `service.create(request)`가 `repository.save(product)`를 호출하면 Fake가 ID를 부여해 `store`에 넣고 저장한 `Product`를 반환한다. Service는 그 ID를 호출자에게 돌려준다.
+2. `service.findById(savedId)`가 `repository.findById(savedId)`를 호출하면 Fake가 `store`에서 같은 인스턴스를 꺼내 온다.
+3. 돌아온 `Product`의 `name`이 처음 요청한 `"상품"`과 같은지 검증한다.
 
-이 테스트가 통과하려면 ProductService가 다음 세 가지를 모두 제대로 해야 한다.
+이 테스트가 통과하려면 `ProductService`가 다음 세 가지를 모두 지켜야 한다.
 
-- (a) `request.name`을 새 Product에 옮겨 담기.
-- (b) `save`의 결과에서 ID를 추출해 호출자에게 반환.
-- (c) `findById`에 같은 ID를 그대로 전달.
+- `request.name`을 새 `Product`에 정확히 옮겨 담기
+- `save` 결과에서 ID를 꺼내 호출자에게 반환하기
+- `findById`에 같은 ID를 그대로 넘기기
 
-셋 중 하나라도 빠지면 테스트가 깨진다. 예컨대 Service가 실수로 빈 문자열을 이름으로 넣어 저장한다면 마지막 `assertThat`이 실패한다.
+셋 중 하나라도 어긋나면 테스트가 깨진다. 예컨대 Service가 실수로 빈 문자열을 이름으로 저장하면 마지막 `assertThat`이 실패한다.
 
-반면 위쪽 Mock 버전은 `save()`와 `findById()`가 모두 사전에 만들어 둔 `product` 객체를 그대로 돌려주도록 stub돼 있어서, ProductService가 request를 통째로 무시하고 빈 Product를 만들어도 테스트는 그대로 통과한다. <strong>"구현 세부사항만 검증한다"는 말의 구체적 의미가 이것이다 — Mock이 돌려주는 값이 이미 정답이므로, 실제 로직이 무엇을 하든 테스트는 항상 같은 답에 도달한다.</strong>
+반면 위쪽 Mock 버전은 `save()`와 `findById()`가 미리 만든 `product` 객체를 그대로 돌려주도록 stub해 둔 상태다. `ProductService`가 `request`를 통째로 무시하고 빈 `Product`를 만들어도 테스트는 통과한다.
+
+<strong>"구현 세부사항만 검증한다"는 말의 구체적 의미가 바로 이것이다.</strong> Mock이 돌려주는 값이 이미 정답이므로 실제 로직이 무엇을 하든 테스트는 늘 같은 답에 도달한다.
 
 | 테스트 대상 | 권장 방식 |
 |------------|----------|
@@ -740,7 +752,7 @@ class ProductControllerKotestTest(
 
 Kotest를 도입하는 시점은 주로 <strong>Kotlin 프로젝트에서 BDD 스타일의 표현력이 필요할 때</strong>다.
 
-`@DataJpaTest`와 `@WebMvcTest`는 Kotest Spec과도 잘 통합된다.
+`@DataJpaTest`와 `@WebMvcTest`는 Kotest Spec과도 매끄럽게 통합한다.
 
 ---
 
@@ -802,7 +814,7 @@ class ProductIntegrationTest(
 
 > <strong>주의 — Testcontainers 실전 팁 2가지</strong>:
 > - <strong>`@TestConfiguration` + `@ServiceConnection`</strong>: URL·계정 수동 매핑(`@DynamicPropertySource`)이 사라지고, Spring 컨텍스트 캐싱 덕분에 여러 통합 테스트가 MySQL 컨테이너 1대를 재사용해 CI가 빨라진다.
-> - <strong>통합 테스트에서 `@Transactional` 롤백 주의</strong>: `WebTestClient`/`TestRestTemplate` 같은 별도 스레드 요청이나 `REQUIRES_NEW` 트랜잭션에서는 테스트에 건 `@Transactional`이 커밋되지 않아 데이터를 못 보거나 롤백이 깨진다.
+> - <strong>통합 테스트에서 `@Transactional` 롤백 주의</strong>: `WebTestClient`나 `TestRestTemplate` 같은 별도 스레드 요청, 혹은 `REQUIRES_NEW` 트랜잭션에서는 테스트 메서드의 `@Transactional`이 커밋을 보류해 다른 스레드가 데이터를 못 보거나 롤백이 깨진다.
 >   통합 테스트는 `@AfterEach`에서 `deleteAllInBatch()`나 `TRUNCATE`로 정리하는 편이 안전하다.
 
 ### 5.3 적용 기준 — 항상 vs 핵심만
@@ -887,7 +899,7 @@ fun `재고가 부족하면 예외가 발생한다`() {
 사전과제에서 시간이 제한적이라면 다음 우선순위를 따른다.
 
 1. <strong>필수</strong>: Service 레이어의 핵심 비즈니스 로직 (예외 경로 포함)
-2. <strong>권장</strong>: 복잡한 Querydsl 쿼리, 예외 상황 처리
+2. <strong>권장</strong>: 복잡한 QueryDSL 쿼리, 예외 상황 처리
 3. <strong>선택</strong>: Controller, 단순 CRUD Repository
 
 </details>
