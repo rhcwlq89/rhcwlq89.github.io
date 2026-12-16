@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 5: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT (oauth2-resource-server), BCrypt vs Argon2, RBAC"
 description: "On Spring Boot 4 with Kotlin 2.3, how to implement standard JWT authentication using Spring Security 7 and spring-boot-starter-oauth2-resource-server — JwtDecoder/JwtEncoder bean pair for verify and issue, JwtAuthenticationConverter mapping the role claim to ROLE_ authorities, @AuthenticationPrincipal Jwt for extracting the current user in controllers, picking between BCrypt and Argon2, @PreAuthorize plus service-layer resource ownership checks, and the common CORS traps — written from an evaluator's perspective on the security pieces of pre-interview assignments."
 pubDate: "2026-01-17T10:00:00+09:00"
-updatedDate: "2026-12-15T00:00:00+09:00"
+updatedDate: "2026-12-17T02:55:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "JWT", "OAuth2", "Kotlin", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide5.png"
@@ -461,7 +461,7 @@ fun createProduct(
 }
 ```
 
-`jwt.subject` → userId (sub claim), `jwt.getClaim<String>("email")` → any custom claim, `jwt.getClaim<String>("role")` → role claim.
+`jwt.subject` returns the `userId` (`sub` claim), `jwt.getClaim<String>("email")` returns any custom claim, and `jwt.getClaim<String>("role")` returns the role claim.
 
 ### §2.6 Aside: JJWT direct implementation vs oauth2-resource-server
 

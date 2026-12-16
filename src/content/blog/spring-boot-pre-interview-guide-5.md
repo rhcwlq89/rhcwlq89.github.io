@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 5편: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT(oauth2-resource-server), BCrypt·Argon2, RBAC"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 Spring Security 7과 spring-boot-starter-oauth2-resource-server로 JWT 인증을 표준대로 구현하는 법. JwtDecoder/JwtEncoder Bean 한 짝으로 검증·발급, JwtAuthenticationConverter로 role claim → ROLE_ 매핑, @AuthenticationPrincipal Jwt로 Controller에서 사용자 정보 추출, BCrypt/Argon2 선택 기준, @PreAuthorize와 Service에서의 리소스 소유자 검증, CORS 흔한 함정까지 — 사전과제 보안 영역에서 가점과 감점이 갈리는 포인트를 평가자 시점으로 정리."
 pubDate: 2026-01-17T10:00:00+09:00
-updatedDate: 2026-12-15T00:00:00+09:00
+updatedDate: 2026-12-17T02:55:00+09:00
 tags:
   - Spring Boot
   - Spring Security
@@ -18,7 +18,9 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 
 "보안 설정, 어디까지 해야 평가자가 고개를 끄덕일까?"
 
-사전과제에서 Security 영역은 두 갈래다. JJWT를 직접 다루며 `OncePerRequestFilter`를 손으로 짠 것과, Spring Security가 제공하는 `oauth2-resource-server` 추상화를 쓴 것. 평가자는 후자를 보면 "Spring Security를 알고 있구나"라고 읽는다. 전자는 "동작하지만 표준과 다르다"는 인상을 남긴다.
+사전과제에서 Security 구현은 두 갈래로 나뉜다. JJWT를 직접 다루며 `OncePerRequestFilter`를 손으로 짠 경우와, Spring Security의 `oauth2-resource-server` 추상화를 쓴 경우다.
+
+평가자는 후자를 보면 Spring Security 표준을 이해했다고 읽고, 전자는 동작하지만 표준에서 벗어났다는 인상을 받는다.
 
 4편에서 N+1·캐시·페이지네이션을 다뤘다. 5편은 그 위에서 인증·인가 레이어를 쌓는다. 핵심은 세 가지다.
 
@@ -44,7 +46,7 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 
 - <strong>oauth2-resource-server가 Spring Security 7의 표준</strong> — `BearerTokenAuthenticationFilter`가 토큰 추출·검증·SecurityContext 설정을 자동으로 처리한다. 직접 `OncePerRequestFilter`를 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 등록</strong> — `NimbusJwtDecoder`(검증)와 `NimbusJwtEncoder`(발급)를 Spring Security 추상화로 다룬다. HMAC과 RSA 모두 같은 API를 쓴다.
-- <strong>JwtAuthenticationConverter로 role claim → ROLE_ 매핑</strong> — JWT의 `role` claim을 Spring Security `GrantedAuthority`로 변환한다. `@PreAuthorize("hasRole('SELLER')")` 가 이 매핑에 의존한다.
+- <strong>JwtAuthenticationConverter로 role claim을 `ROLE_` 권한으로 매핑</strong> — JWT의 `role` claim을 Spring Security `GrantedAuthority`로 변환한다. `@PreAuthorize("hasRole('SELLER')")`가 이 매핑에 의존한다.
 - <strong>@AuthenticationPrincipal Jwt로 Controller에서 현재 사용자</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>("email")`로 임의 claim을 꺼낸다. 타입 캐스팅 없이 깔끔하다.
 - <strong>BCrypt는 기본, Argon2는 옵션</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 기본값으로 BCrypt를 쓴다. 보안 요구사항이 높으면 Argon2로 교체한다.
 
@@ -52,9 +54,11 @@ heroImage: "../../assets/SpringBootPreInterviewGuide5.png"
 
 ## 1. Spring Security 7 — 평가의 출발선
 
-### 1.1 의존성과 Spring Security 6 → 7 주요 변경
+### 1.1 의존성과 Spring Security 6에서 7로의 주요 변경
 
-> <strong>참고</strong>: Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(kotlin-spring·kotlin-jpa plugin 등) 자체는 1편 1.1절에서 다뤘다. 5편은 그 위에서 도는 Security 영역에 집중한다. Kotlin 2.x 시리즈는 백워드 호환이라 같은 코드가 2.0~2.3 모두 작동한다.
+> <strong>참고</strong>:
+> Spring Boot 4 + Kotlin 2.3 프로젝트 셋업(`kotlin-spring`, `kotlin-jpa` 플러그인)은 1편 1.1절에서 다뤘다.
+> 5편은 그 위에서 동작하는 Security 영역에 집중하며, Kotlin 2.0~2.3 모두 같은 코드가 작동한다.
 
 Spring Security 7에서는 `spring-boot-starter-oauth2-resource-server`를 함께 추가하는 것이 표준이다. 이 스타터는 Nimbus JOSE+JWT를 transitive 의존성으로 가져오기 때문에 JJWT 라이브러리를 별도로 추가할 필요가 없다.
 
@@ -93,7 +97,9 @@ Spring Security 6에서 7로 올라오면서 평가자가 자주 확인하는 �
 
 ### 1.2 SecurityFilterChain 한 장으로 보기
 
-Spring Security 7에서 `oauth2ResourceServer`를 설정하면 `BearerTokenAuthenticationFilter`가 자동으로 필터 체인에 등록된다. 이 필터가 `Authorization: Bearer ...` 헤더를 추출하고, `JwtDecoder`에게 검증을 위임하고, `JwtAuthenticationConverter`로 Authority를 변환한 뒤 `SecurityContext`에 저장한다.
+Spring Security 7에서 `oauth2ResourceServer`를 설정하면 Spring이 `BearerTokenAuthenticationFilter`를 필터 체인에 자동 등록한다.
+
+이 필터가 `Authorization: Bearer ...` 헤더를 꺼내 `JwtDecoder`에 검증을 위임하고, `JwtAuthenticationConverter`로 권한을 변환한 뒤 `SecurityContext`에 저장한다.
 
 ```mermaid
 sequenceDiagram
@@ -115,7 +121,7 @@ sequenceDiagram
     F->>Ctrl: @AuthenticationPrincipal Jwt 주입
 ```
 
-SecurityConfig 전체 코드다. JJWT 기반 구현과의 차이는 `addFilterBefore(JwtAuthenticationFilter(...))` 줄이 `oauth2ResourceServer(...)` 한 줄로 대체된다는 점이다.
+SecurityConfig 전체 코드다. JJWT 직접 구현과 다른 점은 `addFilterBefore(JwtAuthenticationFilter(...))` 줄을 `oauth2ResourceServer(...)` 설정으로 대체한 부분이다.
 
 ```kotlin
 @Configuration
@@ -195,7 +201,7 @@ class SecurityConfig(
 | `@EnableWebSecurity` | 웹 보안 자동 설정 활성화 | Spring Boot가 자동 적용 → 생략 가능 |
 | `@EnableMethodSecurity` | `@PreAuthorize`·`@PostAuthorize` 활성화 | 명시적으로 선언 필요 |
 
-`@EnableMethodSecurity`가 없으면 `@PreAuthorize("hasRole('SELLER')")`를 붙여도 무시된다. `@Configuration` 클래스 어딘가에 반드시 선언해야 한다.
+`@EnableMethodSecurity`가 없으면 `@PreAuthorize("hasRole('SELLER')")`를 붙여도 Spring이 무시한다. `@Configuration` 클래스에 반드시 선언한다.
 
 ---
 
@@ -239,11 +245,11 @@ fun jwtEncoder(privateKey: RSAPrivateKey, publicKey: RSAPublicKey): JwtEncoder {
 }
 ```
 
-과제에서는 HMAC이 충분하다. RSA는 "MSA에서 공개키만 배포해 검증한다"는 개념만 알면 된다.
+과제에서는 HMAC으로 충분하다. RSA는 MSA에서 공개키만 배포해 검증하는 구조로 개념만 이해해 두면 충분하다.
 
 </details>
 
-### 2.3 JwtAuthenticationConverter — role claim → ROLE_ Authority 매핑
+### 2.3 JwtAuthenticationConverter — role claim을 `ROLE_` 권한으로 매핑
 
 Spring Security의 `hasRole('SELLER')` SpEL은 내부적으로 `ROLE_SELLER`라는 이름의 `GrantedAuthority`를 찾는다. JWT의 `role` claim 값이 `SELLER`라면 자동으로 `ROLE_SELLER`로 변환해 주는 것이 `JwtAuthenticationConverter`다.
 
@@ -488,8 +494,8 @@ fun createProduct(
 | Spring Security 7 권장도 | 비표준 | 표준 |
 
 oauth2-resource-server 방식의 실질적 장점은 두 가지다.
-- <strong>검증과 파싱이 분리되지 않는다</strong> — `decode()` 한 번에 서명 검증 + 파싱을 같이 한다. JJWT 방식은 `validateToken()` + `getClaims()` 두 번 호출하는 패턴이 자주 나온다.
-- <strong>Filter 보일러플레이트가 없다</strong> — 200줄짜리 `JwtAuthenticationFilter`가 SecurityConfig 설정 몇 줄로 대체된다.
+- <strong>검증과 파싱을 분리하지 않는다</strong> — `decode()` 한 번으로 서명 검증과 파싱을 끝낸다. JJWT 방식은 `validateToken()`과 `getClaims()`를 두 번 호출하는 패턴이 자주 나온다.
+- <strong>Filter 보일러플레이트가 없다</strong> — 200줄짜리 `JwtAuthenticationFilter`를 SecurityConfig 설정 몇 줄로 대체한다.
 
 </details>
 
@@ -514,7 +520,7 @@ oauth2-resource-server 방식의 실질적 장점은 두 가지다.
 | HttpOnly Cookie | XSS 방어 | CSRF 대응 필요 |
 | 메모리 | 가장 안전 | 새로고침 시 소멸 |
 
-프로덕션 권장: Access Token → 메모리, Refresh Token → HttpOnly + Secure + SameSite Cookie. 백엔드만 있는 과제라면 응답 Body로 반환해도 무방하다.
+프로덕션에서는 Access Token을 메모리에, Refresh Token을 `HttpOnly`·`Secure`·`SameSite` 쿠키에 둔다. 백엔드만 있는 과제라면 응답 Body로 반환해도 무방하다.
 
 </details>
 
@@ -524,7 +530,7 @@ oauth2-resource-server 방식의 실질적 장점은 두 가지다.
 
 ### 3.1 PasswordEncoderFactories.createDelegatingPasswordEncoder() — 기본
 
-<strong>`PasswordEncoderFactories.createDelegatingPasswordEncoder()`는 저장된 해시의 알고리즘 prefix(`{bcrypt}`, `{argon2}` 등)를 보고 자동으로 적절한 인코더를 선택하는 팩토리다.</strong>
+<strong>`PasswordEncoderFactories.createDelegatingPasswordEncoder()`는 저장한 해시의 알고리즘 prefix(`{bcrypt}`, `{argon2}`)를 보고 맞는 인코더를 자동 선택하는 팩토리다.</strong>
 
 Spring Security 7의 기본 알고리즘은 `{bcrypt}`다. SecurityConfig에서 이미 등록했다.
 
@@ -553,7 +559,7 @@ fun changePassword(memberId: Long, currentPassword: String, newPassword: String)
 
 ### 3.2 비밀번호 정책 Validation
 
-Request DTO에서 `@Pattern`으로 입력 정책을 강제한다. Kotlin에서 Bean Validation 어노테이션은 `@field:` site target으로 붙여야 underlying field에 적용된다.
+Request DTO에서 `@Pattern`으로 입력 정책을 강제한다. Kotlin에서는 Bean Validation 어노테이션에 `@field:` site target을 붙여야 실제 필드에 적용한다.
 
 ```kotlin
 data class SignupRequest(
@@ -597,9 +603,10 @@ fun passwordEncoder(): PasswordEncoder =
     Argon2PasswordEncoder(16, 32, 1, 65536, 3)
 ```
 
-> <strong>참고</strong>: 과제에서는 BCrypt가 사실상 표준이다. 위 예시처럼 단일 `Argon2PasswordEncoder` Bean으로 통째 교체하면 기존 `{bcrypt}` prefix 해시는 검증 실패한다.
-> 점진 마이그레이션은 `DelegatingPasswordEncoder` 인코더 맵에 Argon2를 추가하고 `idForEncode`만 `"argon2"`로 바꾸면 된다.
-> 참고로 Spring Security 7은 BouncyCastle 의존성 없이 쓸 수 있는 Password4j 기반 인코더(`Argon2Password4jPasswordEncoder` 등)도 공식 지원한다.
+> <strong>참고</strong>:
+> 과제에서는 BCrypt가 사실상 표준이다. 위 예시처럼 단일 `Argon2PasswordEncoder` Bean으로 통째 교체하면 기존 `{bcrypt}` prefix 해시는 검증에 실패한다.
+> 점진 마이그레이션은 `DelegatingPasswordEncoder` 인코더 맵에 Argon2를 추가하고 `idForEncode`만 `"argon2"`로 바꾼다.
+> Spring Security 7은 BouncyCastle 의존성 없이 쓰는 Password4j 기반 인코더(`Argon2Password4jPasswordEncoder`, `BcryptPassword4jPasswordEncoder`)도 공식 지원한다.
 
 ---
 
@@ -760,7 +767,7 @@ class MemberController(private val memberService: MemberService) {
 <details>
 <summary>커스텀 어노테이션 방식 (선택사항)</summary>
 
-`@AuthenticationPrincipal`이 너무 길거나, userId 추출 코드가 반복된다면 커스텀 어노테이션으로 감쌀 수 있다.
+`@AuthenticationPrincipal`이 너무 길거나 `userId` 추출 코드가 겹치면 커스텀 어노테이션으로 감싼다.
 
 ```kotlin
 @Target(AnnotationTarget.VALUE_PARAMETER)
@@ -769,7 +776,7 @@ class MemberController(private val memberService: MemberService) {
 annotation class CurrentUser
 ```
 
-`@AuthenticationPrincipal`을 메타 어노테이션으로 붙이면 Spring이 동일하게 처리한다. Controller에서는 `@CurrentUser jwt: Jwt`로 쓰면 된다.
+`@AuthenticationPrincipal`을 메타 어노테이션으로 붙이면 Spring이 동일하게 처리한다. Controller에서는 `@CurrentUser jwt: Jwt`로 간단히 쓴다.
 
 </details>
 
@@ -839,7 +846,7 @@ fun filterChain(http: HttpSecurity): SecurityFilterChain =
         .build()
 ```
 
-> <strong>참고</strong>: `corsConfigurationSource`를 같은 `@Configuration` 클래스에 두거나, `@Autowired`로 주입해서 `SecurityConfig`에서 참조하면 된다.
+> <strong>참고</strong>: `corsConfigurationSource`를 같은 `@Configuration` 클래스에 두거나 생성자로 주입해 `SecurityConfig`에서 참조한다.
 
 ### 5.2 Controller 수준 — @CrossOrigin
 
@@ -873,7 +880,7 @@ class PublicController {
 
 - <strong>oauth2-resource-server가 Spring Security 7 표준</strong> — `JwtDecoder` Bean 하나로 BearerTokenAuthenticationFilter에서 자동 검증이 돌아간다. 필터를 직접 만들 필요 없다.
 - <strong>JwtDecoder + JwtEncoder를 Bean으로 관리</strong> — 검증(`decode`)과 발급(`encode`)이 같은 API 레벨에서 움직인다. HMAC과 RSA 모두 설정 차이만 있을 뿐 사용 방법이 같다.
-- <strong>JwtAuthenticationConverter로 role claim → ROLE_ 변환</strong> — `setAuthoritiesClaimName("role")` 한 줄이 없으면 `@PreAuthorize`가 전부 실패한다. 빠뜨리기 쉬운 부분이다.
+- <strong>JwtAuthenticationConverter로 role claim을 `ROLE_` 권한으로 변환</strong> — `setAuthoritiesClaimName("role")` 한 줄을 빠뜨리면 `@PreAuthorize`가 전부 실패한다.
 - <strong>@AuthenticationPrincipal Jwt가 표준 패턴</strong> — `jwt.subject`로 userId, `jwt.getClaim<String>()`으로 임의 claim. 타입 캐스팅 없이 깔끔하다.
 - <strong>BCrypt 기본, CORS는 Security와 반드시 연결</strong> — `PasswordEncoderFactories.createDelegatingPasswordEncoder()`가 알고리즘 전환을 하위 호환으로 처리한다. CORS는 Security에 연결하지 않으면 preflight가 401이다.
 
