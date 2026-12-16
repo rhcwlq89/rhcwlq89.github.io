@@ -2,7 +2,7 @@
 title: "Spring Boot Pre-Interview Guide Part 5: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT (oauth2-resource-server), BCrypt vs Argon2, RBAC"
 description: "On Spring Boot 4 with Kotlin 2.3, how to implement standard JWT authentication using Spring Security 7 and spring-boot-starter-oauth2-resource-server — JwtDecoder/JwtEncoder bean pair for verify and issue, JwtAuthenticationConverter mapping the role claim to ROLE_ authorities, @AuthenticationPrincipal Jwt for extracting the current user in controllers, picking between BCrypt and Argon2, @PreAuthorize plus service-layer resource ownership checks, and the common CORS traps — written from an evaluator's perspective on the security pieces of pre-interview assignments."
 pubDate: "2026-01-17T10:00:00+09:00"
-updatedDate: "2026-12-17T02:55:00+09:00"
+updatedDate: "2026-12-17T04:00:00+09:00"
 lang: en
 tags: ["Spring Boot", "Spring Security", "JWT", "OAuth2", "Kotlin", "Interview", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPreInterviewGuide5.png"
@@ -745,9 +745,36 @@ class MemberController(private val memberService: MemberService) {
 ```
 
 <details>
-<summary>Custom annotation approach (optional)</summary>
+<summary>More detail — `@AuthenticationPrincipal` vs. custom `HandlerMethodArgumentResolver` and domain `AuthUser` conversion</summary>
 
-If `@AuthenticationPrincipal` feels too verbose or the userId extraction is repetitive, wrap it in a custom annotation.
+Under the hood, `@AuthenticationPrincipal` is already backed by Spring Security's built-in `AuthenticationPrincipalArgumentResolver` (an implementation of `HandlerMethodArgumentResolver`).
+
+| Criterion | `@AuthenticationPrincipal` | Custom `HandlerMethodArgumentResolver` |
+|-----------|----------------------------|----------------------------------------|
+| **Setup cost** | Zero lines (auto-registered by Spring Security) | Custom resolver + `WebMvcConfigurer` registration |
+| **Test compatibility** | Works out of the box with `jwt()` and `@WithMockUser` | Requires extra resolver or mock wiring per test |
+| **Best fit** | Standard Spring Security apps | Security-free `Interceptor` auth or composite `RequestContext` (headers, IP, tenant) |
+
+<strong>What JWT keys convert automatically</strong>:
+- Standard RFC 7519 claims (`sub`, `iss`, `aud`, `iat`, `exp`) map automatically to typed getters such as `jwt.subject` and `jwt.expiresAt`, while arbitrary custom claims (`email`, `tenantId`) are read via `jwt.getClaimAsString(...)`.
+- For authorities, the default `JwtGrantedAuthoritiesConverter` reads only `scope` and `scp` into `SCOPE_` authorities—so custom `role` claims require `setAuthoritiesClaimName("role")` (§2.2).
+- To keep `Jwt` out of controllers and inject a domain `AuthUser` directly, register a `Converter<Jwt, AbstractAuthenticationToken>` that places `AuthUser` as the principal:
+
+```kotlin
+data class AuthUser(val id: Long, val email: String)
+
+@Bean
+fun authUserJwtConverter(
+    authoritiesConverter: JwtGrantedAuthoritiesConverter
+): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
+    val principal = AuthUser(
+        id = jwt.subject.toLong(),
+        email = jwt.getClaimAsString("email")
+    )
+    val authorities = authoritiesConverter.convert(jwt).orEmpty()
+    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
+}
+```
 
 ```kotlin
 @Target(AnnotationTarget.VALUE_PARAMETER)
@@ -756,7 +783,7 @@ If `@AuthenticationPrincipal` feels too verbose or the userId extraction is repe
 annotation class CurrentUser
 ```
 
-Using `@AuthenticationPrincipal` as a meta-annotation lets Spring handle it identically. Controllers then use `@CurrentUser jwt: Jwt`.
+- Wire this converter into `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }` so controllers receive `@CurrentUser user: AuthUser` cleanly.
 
 </details>
 

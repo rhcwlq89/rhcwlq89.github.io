@@ -2,7 +2,7 @@
 title: "스프링 사전과제 가이드 5편: Security & Authentication — Spring Boot 4 · Kotlin 2.3 · Spring Security 7, JWT(oauth2-resource-server), BCrypt·Argon2, RBAC"
 description: "Spring Boot 4 + Kotlin 2.3 환경에서 Spring Security 7과 spring-boot-starter-oauth2-resource-server로 JWT 인증을 표준대로 구현하는 법. JwtDecoder/JwtEncoder Bean 한 짝으로 검증·발급, JwtAuthenticationConverter로 role claim → ROLE_ 매핑, @AuthenticationPrincipal Jwt로 Controller에서 사용자 정보 추출, BCrypt/Argon2 선택 기준, @PreAuthorize와 Service에서의 리소스 소유자 검증, CORS 흔한 함정까지 — 사전과제 보안 영역에서 가점과 감점이 갈리는 포인트를 평가자 시점으로 정리."
 pubDate: 2026-01-17T10:00:00+09:00
-updatedDate: 2026-12-17T02:55:00+09:00
+updatedDate: 2026-12-17T04:00:00+09:00
 tags:
   - Spring Boot
   - Spring Security
@@ -765,9 +765,36 @@ class MemberController(private val memberService: MemberService) {
 ```
 
 <details>
-<summary>커스텀 어노테이션 방식 (선택사항)</summary>
+<summary>더 자세히 — 커스텀 `HandlerMethodArgumentResolver`와의 비교 및 도메인 `AuthUser` 변환</summary>
 
-`@AuthenticationPrincipal`이 너무 길거나 `userId` 추출 코드가 겹치면 커스텀 어노테이션으로 감싼다.
+`@AuthenticationPrincipal` 자체도 내부적으로는 Spring Security가 자동 등록하는 `AuthenticationPrincipalArgumentResolver`(`HandlerMethodArgumentResolver` 구현체)로 동작한다.
+
+| 기준 | `@AuthenticationPrincipal` | 커스텀 `HandlerMethodArgumentResolver` |
+|------|---------------------------|--------------------------------------|
+| **설정·보일러플레이트** | 0줄 (Spring Security 기본 제공) | Resolver 구현 + `WebMvcConfigurer` 등록 |
+| **테스트 호환성** | `spring-security-test`의 `jwt()`·`@WithMockUser`와 바로 동작 | 테스트마다 별도 Resolver·Mock 구성 필요 |
+| **적합한 경우** | Spring Security 기반 프로젝트 전반 | Spring Security 없이 `Interceptor`로 인증하거나 헤더·IP·테넌트까지 합친 `RequestContext` 조립 |
+
+<strong>JWT 클레임 자동 변환 범위</strong>:
+- `sub`, `iss`, `aud`, `iat`, `exp` 같은 RFC 7519 표준 클레임은 `jwt.subject`·`jwt.expiresAt` 전용 메서드로 자동 파싱하고, 커스텀 클레임(`email`, `tenantId`)은 `jwt.getClaimAsString(...)`으로 읽는다.
+- 권한(Authorities)은 기본 컨버터가 `scope`·`scp` 키만 자동으로 `SCOPE_` 권한으로 바꾸므로, `role` 키는 2.2절처럼 `setAuthoritiesClaimName("role")`을 직접 지정해야 한다.
+- 컨트롤러가 `Jwt` 타입에 직접 의존하지 않고 `AuthUser(id, email)` 도메인 객체로 받고 싶다면 `Converter<Jwt, AbstractAuthenticationToken>`을 등록해 도메인 객체를 Principal로 넣는다.
+
+```kotlin
+data class AuthUser(val id: Long, val email: String)
+
+@Bean
+fun authUserJwtConverter(
+    authoritiesConverter: JwtGrantedAuthoritiesConverter
+): Converter<Jwt, AbstractAuthenticationToken> = Converter { jwt ->
+    val principal = AuthUser(
+        id = jwt.subject.toLong(),
+        email = jwt.getClaimAsString("email")
+    )
+    val authorities = authoritiesConverter.convert(jwt).orEmpty()
+    UsernamePasswordAuthenticationToken(principal, jwt.tokenValue, authorities)
+}
+```
 
 ```kotlin
 @Target(AnnotationTarget.VALUE_PARAMETER)
@@ -776,7 +803,7 @@ class MemberController(private val memberService: MemberService) {
 annotation class CurrentUser
 ```
 
-`@AuthenticationPrincipal`을 메타 어노테이션으로 붙이면 Spring이 동일하게 처리한다. Controller에서는 `@CurrentUser jwt: Jwt`로 간단히 쓴다.
+- 위 컨버터를 `.oauth2ResourceServer { it.jwt { jwt -> jwt.jwtAuthenticationConverter(authUserJwtConverter) } }`에 연결하면 컨트롤러에서 `@CurrentUser user: AuthUser`로 바로 받는다.
 
 </details>
 
