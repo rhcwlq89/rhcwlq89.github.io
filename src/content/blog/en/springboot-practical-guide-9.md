@@ -2,36 +2,39 @@
 title: "Spring Boot Practical Guide Part 9: Virtual Threads and Spring Boot 4 Runtime Tuning"
 description: "Concluding the series with Java 21/25 Virtual Threads, JEP 491 pinning resolution, HikariCP pool sizing, ScopedValue, Spring MVC + VT vs. WebFlux, container JVM tuning, and AWS/Datadog Continuous Profiler"
 pubDate: "2026-01-25T18:00:00+09:00"
+updatedDate: "2026-12-17T03:55:00+09:00"
 lang: en
 tags: ["Spring Boot", "Virtual Threads", "Java 21", "Java 25", "JVM", "Performance", "Backend", "Practical Guide"]
 heroImage: "../../../assets/SpringBootPracticalGuide9.png"
 ---
 
-## Series Navigation
+## Introduction
 
-| Previous | Current | Next |
-|:---:|:---:|:---:|
-| [Part 8: Production Verification](/en/blog/springboot-practical-guide-8) | **Part 9: Virtual Threads & Tuning** | - |
+Parts 1 through 8 covered concurrency, caching, Kafka Outbox, Resilience4j, database optimization, observability, structured logging, and production verification. This final installment tackles the runtime beneath it all: <strong>Java 21/25 Virtual Threads and Spring Boot 4 container tuning</strong>.
+
+Flipping `spring.threads.virtual.enabled: true` is not a magic 10x button. Without understanding <strong>HikariCP sizing, pinning, `ThreadLocal` memory growth, and container CPU/memory limits</strong>, turning on Virtual Threads can trigger new outages.
+
+See the [previous post](/en/blog/springboot-practical-guide-8) for Testcontainers, WireMock, ArchUnit, and k6 verification.
+
+- Part 1 — [Concurrency Control and Inventory Management](/en/blog/springboot-practical-guide-1)
+- Part 2 — [Caching Strategies and Redis / Valkey](/en/blog/springboot-practical-guide-2)
+- Part 3 — [Event-Driven Architecture](/en/blog/springboot-practical-guide-3)
+- Part 4 — [Resilience Patterns and Fault Isolation](/en/blog/springboot-practical-guide-4)
+- Part 5 — [Database Optimization and Query Strategies](/en/blog/springboot-practical-guide-5)
+- Part 6 — [Observability (Metrics, Traces, Health)](/en/blog/springboot-practical-guide-6)
+- Part 7 — [Structured Logging and Pipelines](/en/blog/springboot-practical-guide-7)
+- Part 8 — [Production Verification (Testcontainers, Chaos, Load Testing)](/en/blog/springboot-practical-guide-8)
+- <strong>Part 9 — Virtual Threads and Spring Boot 4 Concurrency (this post)</strong>
 
 ---
 
-## Introduction
+## TL;DR
 
-Parts 1 through 8 covered concurrency, caching, Kafka Outbox, Resilience4j, database optimization, observability, structured logging, and production verification. This final installment tackles the runtime beneath it all: **Java 21/25 Virtual Threads and Spring Boot 4 container tuning**.
-
-Flipping `spring.threads.virtual.enabled: true` is not a magic 10x button. Without understanding **HikariCP sizing, pinning, `ThreadLocal` memory growth, and container CPU/memory limits**, turning on Virtual Threads can trigger new outages.
-
-### Table of Contents
-
-- [1. Platform Threads vs. Virtual Threads](#1-platform-threads-vs-virtual-threads)
-- [2. Enabling Virtual Threads in Spring Boot 4](#2-enabling-virtual-threads-in-spring-boot-4)
-- [3. Java 21 Pinning vs. Java 24/25 JEP 491](#3-java-21-pinning-vs-java-2425-jep-491)
-- [4. The HikariCP Pool Sizing Paradox & Concurrency Guardrails](#4-the-hikaricp-pool-sizing-paradox--concurrency-guardrails)
-- [5. `ThreadLocal` Pitfalls and `ScopedValue`](#5-threadlocal-pitfalls-and-scopedvalue)
-- [6. Spring MVC + Virtual Threads vs. Spring WebFlux (2026 Verdict)](#6-spring-mvc--virtual-threads-vs-spring-webflux-2026-verdict)
-- [7. Container JVM Tuning & AWS / Datadog Profiling](#7-container-jvm-tuning--aws--datadog-profiling)
-- [8. FAQ (Interview Prep)](#8-faq-interview-prep)
-- [Series Wrap-Up (Parts 1–9)](#series-wrap-up-parts-19)
+- <strong>Virtual Threads accelerate I/O-bound concurrency, not CPU-bound compute</strong> — unmounting from carrier threads during network or DB waits unlocks throughput, while CPU math stays bound by physical cores.
+- <strong>Avoid blocking I/O inside `synchronized` on Java 21; Java 24+ removes pinning</strong> — use `ReentrantLock` on Java 21 LTS and consider Java 25 LTS for new services.
+- <strong>Keep HikariCP pools small even under Virtual Threads</strong> — size pools around database CPU cores and bound slow external calls separately with `@ConcurrencyLimit`.
+- <strong>Drop heavy `ThreadLocal` caches and adopt `ScopedValue`</strong> — thousands of Virtual Threads multiply `ThreadLocal` memory, whereas Java 25 `ScopedValue` is immutable and auto-released.
+- <strong>Default to Spring MVC + Virtual Threads for standard business APIs</strong> — reserve WebFlux for gateways and streaming, and tune container JVMs with `MaxRAMPercentage=75.0` plus continuous profiling.
 
 ---
 
